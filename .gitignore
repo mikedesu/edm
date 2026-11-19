@@ -1,0 +1,11 @@
+evildojo-intro
+evildojo-intro/
+evildojo-intro/*.mkv
+evildojo-intro/*.mp4
+reference/*.mp4
+reference/*.mkv
+
+
+# Added by cargo
+
+/target

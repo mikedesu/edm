@@ -1,0 +1,9 @@
+[package]
+name = "demors"
+version = "0.1.0"
+edition = "2024"
+description = "Terminal demo experiments: video as truecolour Unicode block glyphs, through notcurses"
+
+[dependencies]
+libc = "0.2"
+libnotcurses-sys = "3.11.0"

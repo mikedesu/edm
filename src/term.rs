@@ -1,0 +1,382 @@
+//! The terminal, through notcurses: cell grid, block-glyph blitting, keyboard.
+//!
+//! This is the only module that touches notcurses. Everything else deals in RGBA buffers, so a
+//! different output (a web canvas, a video encoder) can take its place later.
+
+use std::ffi::c_void;
+use std::ptr;
+
+use libnotcurses_sys::c_api::{self, ffi};
+
+use crate::Result;
+
+unsafe extern "C" {
+    /// Columns libc gives a character, or -1 if it does not know it as printable.
+    safe fn wcwidth(c: libc::wchar_t) -> libc::c_int;
+}
+
+/// Block-glyph sets, in order of increasing density.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Blitter {
+    Half,
+    Quadrant,
+    Sextant,
+    Octant,
+}
+
+impl Blitter {
+    /// Sub-pixels per cell as (columns, rows).
+    pub fn subpixels(self) -> (u32, u32) {
+        match self {
+            Self::Half => (1, 2),
+            Self::Quadrant => (2, 2),
+            Self::Sextant => (2, 3),
+            Self::Octant => (2, 4),
+        }
+    }
+
+    /// A character only this glyph set uses, for testing what will carry it.
+    pub fn sample(self) -> char {
+        match self {
+            Self::Half => '\u{2580}',
+            Self::Quadrant => '\u{259A}',
+            Self::Sextant => '\u{1FB17}',
+            Self::Octant => '\u{1CD00}',
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Half => "half-block",
+            Self::Quadrant => "quadrant",
+            Self::Sextant => "sextant",
+            Self::Octant => "octant",
+        }
+    }
+
+    fn ffi(self) -> ffi::ncblitter_e {
+        match self {
+            Self::Half => ffi::ncblitter_e_NCBLIT_2x1,
+            Self::Quadrant => ffi::ncblitter_e_NCBLIT_2x2,
+            Self::Sextant => ffi::ncblitter_e_NCBLIT_3x2,
+            Self::Octant => ffi::ncblitter_e_NCBLIT_4x2,
+        }
+    }
+}
+
+/// What notcurses believes the terminal can do.
+#[derive(Clone, Copy, Debug)]
+pub struct Caps {
+    pub rgb: bool,
+    pub quadrants: bool,
+    pub sextants: bool,
+    pub octants: bool,
+}
+
+impl Caps {
+    pub fn supports(&self, blitter: Blitter) -> bool {
+        match blitter {
+            Blitter::Half => true,
+            Blitter::Quadrant => self.quadrants,
+            Blitter::Sextant => self.sextants,
+            Blitter::Octant => self.octants,
+        }
+    }
+
+    /// Densest glyph set notcurses detected.
+    pub fn best(&self) -> Blitter {
+        [Blitter::Octant, Blitter::Sextant, Blitter::Quadrant]
+            .into_iter()
+            .find(|&blitter| self.supports(blitter))
+            .unwrap_or(Blitter::Half)
+    }
+}
+
+pub enum Key {
+    Char(char),
+    /// The terminal changed size.
+    Resize,
+    /// Input is closed.
+    Eof,
+    Other,
+}
+
+pub struct Term {
+    nc: *mut ffi::notcurses,
+    plane: *mut ffi::ncplane,
+}
+
+impl Term {
+    /// Take over the terminal. It is restored when the value is dropped.
+    pub fn new() -> Result<Self> {
+        let options = ffi::notcurses_options {
+            termtype: ptr::null(),
+            loglevel: ffi::ncloglevel_e_NCLOGLEVEL_SILENT,
+            margin_t: 0,
+            margin_r: 0,
+            margin_b: 0,
+            margin_l: 0,
+            flags: u64::from(ffi::NCOPTION_SUPPRESS_BANNERS),
+        };
+        // SAFETY: `options` outlives the call, and a null FILE* selects stdout. The core
+        // initialiser is enough: frames arrive already decoded, so notcurses' own media
+        // support is never used.
+        let nc = unsafe { ffi::notcurses_core_init(&options, ptr::null_mut()) };
+        if nc.is_null() {
+            return Err("notcurses could not start; demors needs an interactive terminal".into());
+        }
+        // SAFETY: `nc` is a live context, which always has a standard plane.
+        let plane = unsafe { ffi::notcurses_stdplane(nc) };
+        Ok(Self { nc, plane })
+    }
+
+    /// Terminal size as (columns, rows).
+    pub fn size(&self) -> (u32, u32) {
+        let (mut rows, mut cols) = (0, 0);
+        // SAFETY: the plane is live and both out-pointers are valid.
+        unsafe { ffi::ncplane_dim_yx(self.plane, &mut rows, &mut cols) };
+        (cols, rows)
+    }
+
+    /// Size of one cell in screen pixels as (width, height), if the terminal reports it.
+    pub fn cell_pixels(&self) -> Option<(u32, u32)> {
+        let (mut height, mut width) = (0, 0);
+        // SAFETY: the plane is live; the geometry arguments may be null.
+        unsafe {
+            ffi::ncplane_pixel_geom(
+                self.plane,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut height,
+                &mut width,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+        }
+        (width > 0 && height > 0).then_some((width, height))
+    }
+
+    pub fn caps(&self) -> Caps {
+        // SAFETY: the context is live and the returned pointer is valid for its lifetime.
+        let caps = unsafe { &*ffi::notcurses_capabilities(self.nc) };
+        Caps {
+            rgb: caps.rgb,
+            quadrants: caps.quadrants,
+            sextants: caps.sextants,
+            octants: caps.octants,
+        }
+    }
+
+    /// Whether libc counts `ch` as a printable character.
+    ///
+    /// tmux applies the same test, with the same libc, and silently discards what fails it.
+    pub fn libc_knows(&self, ch: char) -> bool {
+        // The answer depends on the process locale, which notcurses set from the environment
+        // when this value was created.
+        wcwidth(ch as libc::wchar_t) >= 0
+    }
+
+    /// Declare that the terminal can draw `blitter`, overriding detection.
+    ///
+    /// notcurses enables a glyph set only for terminals it knows to draw it well. Inside tmux it
+    /// sees tmux rather than the real terminal and allows half blocks only, and it withholds
+    /// octants unless libc knows Unicode 16. The user can see the screen; notcurses cannot.
+    pub fn force_blitter(&mut self, blitter: Blitter) {
+        // SAFETY: notcurses_capabilities() returns the address of the capability struct inside
+        // the context (`return &n->tcache.caps;` in notcurses 3.0.17), which this value owns
+        // exclusively. There is no public setter, so this leans on that implementation detail.
+        let caps = unsafe { &mut *ffi::notcurses_capabilities(self.nc).cast_mut() };
+        match blitter {
+            Blitter::Half => caps.halfblocks = true,
+            Blitter::Quadrant => caps.quadrants = true,
+            Blitter::Sextant => caps.sextants = true,
+            Blitter::Octant => caps.octants = true,
+        }
+    }
+
+    /// Draw an RGBA image with its top-left corner at cell (`x`, `y`), one image pixel per
+    /// sub-pixel. Nothing reaches the screen until `render`.
+    pub fn blit(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        x: u32,
+        y: u32,
+        blitter: Blitter,
+    ) -> Result<()> {
+        assert_eq!(
+            rgba.len(),
+            width as usize * height as usize * 4,
+            "buffer does not match its dimensions"
+        );
+        // SAFETY: the buffer holds `height` rows of `width` RGBA pixels, as asserted above;
+        // notcurses copies it.
+        let visual = unsafe {
+            ffi::ncvisual_from_rgba(
+                rgba.as_ptr().cast::<c_void>(),
+                height as i32,
+                (width * 4) as i32,
+                width as i32,
+            )
+        };
+        if visual.is_null() {
+            return Err("notcurses rejected the frame".into());
+        }
+        let options = ffi::ncvisual_options {
+            n: self.plane,
+            scaling: ffi::ncscale_e_NCSCALE_NONE,
+            y: y as i32,
+            x: x as i32,
+            begy: 0,
+            begx: 0,
+            leny: 0,
+            lenx: 0,
+            blitter: blitter.ffi(),
+            // Fail instead of silently falling back to a coarser glyph set: the frame was
+            // sized for this one.
+            flags: u64::from(ffi::NCVISUAL_OPTION_NODEGRADE),
+            transcolor: 0,
+            pxoffy: 0,
+            pxoffx: 0,
+        };
+        // SAFETY: context, visual and options are all live for the duration of the calls.
+        let drawn = unsafe {
+            let drawn = ffi::ncvisual_blit(self.nc, visual, &options);
+            ffi::ncvisual_destroy(visual);
+            drawn
+        };
+        if drawn.is_null() {
+            return Err(format!("notcurses cannot draw {} glyphs here", blitter.name()).into());
+        }
+        Ok(())
+    }
+
+    /// Write ASCII text at cell (`x`, `y`), white on black, clipped to the terminal.
+    pub fn put_text(&mut self, x: u32, y: u32, text: &str) {
+        let (cols, rows) = self.size();
+        if y >= rows {
+            return;
+        }
+        // SAFETY: the plane is live.
+        unsafe {
+            ffi::ncplane_set_fg_rgb8(self.plane, 255, 255, 255);
+            ffi::ncplane_set_bg_rgb8(self.plane, 0, 0, 0);
+        }
+        for (offset, ch) in text.chars().enumerate() {
+            let col = x + offset as u32;
+            if col >= cols {
+                break;
+            }
+            let mut glyph = [0u8; 5]; // one UTF-8 scalar and a terminating NUL
+            ch.encode_utf8(&mut glyph[..4]);
+            // SAFETY: `glyph` is NUL-terminated, and the byte-count out-pointer may be null.
+            unsafe {
+                ffi::ncplane_putegc_yx(
+                    self.plane,
+                    y as i32,
+                    col as i32,
+                    glyph.as_ptr().cast(),
+                    ptr::null_mut(),
+                )
+            };
+        }
+    }
+
+    /// Clear everything drawn so far.
+    pub fn erase(&mut self) {
+        // SAFETY: the plane is live.
+        unsafe { ffi::ncplane_erase(self.plane) };
+    }
+
+    /// Put everything drawn so far on screen.
+    pub fn render(&mut self) -> Result<()> {
+        // SAFETY: the plane is live.
+        let ok = unsafe {
+            ffi::ncpile_render(self.plane) == 0 && ffi::ncpile_rasterize(self.plane) == 0
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err("writing to the terminal failed".into())
+        }
+    }
+
+    /// Pick up a changed terminal size and repaint.
+    pub fn refresh(&mut self) -> Result<()> {
+        // SAFETY: the context is live; the size out-pointers may be null.
+        let ok = unsafe { ffi::notcurses_refresh(self.nc, ptr::null_mut(), ptr::null_mut()) == 0 };
+        if ok {
+            Ok(())
+        } else {
+            Err("repainting the terminal failed".into())
+        }
+    }
+
+    /// Next pending input event. Never blocks.
+    pub fn poll(&mut self) -> Option<Key> {
+        // notcurses takes an absolute deadline on the monotonic clock. Zero has always passed.
+        let deadline = ffi::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: ncinput is plain data, for which all-zero is a valid value.
+        let mut input: ffi::ncinput = unsafe { std::mem::zeroed() };
+        // SAFETY: the context is live and both pointers are valid for the call.
+        let id = unsafe { ffi::notcurses_get(self.nc, &deadline, &mut input) };
+        match id {
+            0 | u32::MAX => None, // nothing pending, or an input error
+            _ if input.evtype == ffi::ncintype_e_NCTYPE_RELEASE => Some(Key::Other),
+            c_api::NCKEY_RESIZE => Some(Key::Resize),
+            c_api::NCKEY_EOF => Some(Key::Eof),
+            // Synthesised keys lie above the Unicode range, so they are not chars.
+            _ => Some(char::from_u32(id).map_or(Key::Other, Key::Char)),
+        }
+    }
+}
+
+impl Drop for Term {
+    fn drop(&mut self) {
+        // SAFETY: `nc` came from notcurses_core_init and is stopped exactly once.
+        unsafe { ffi::notcurses_stop(self.nc) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn best_blitter_is_the_densest_detected() {
+        let mut caps = Caps {
+            rgb: true,
+            quadrants: false,
+            sextants: false,
+            octants: false,
+        };
+        assert_eq!(caps.best(), Blitter::Half);
+        caps.quadrants = true;
+        caps.sextants = true;
+        assert_eq!(caps.best(), Blitter::Sextant);
+        caps.octants = true;
+        assert_eq!(caps.best(), Blitter::Octant);
+    }
+
+    #[test]
+    fn half_blocks_are_always_supported() {
+        let caps = Caps {
+            rgb: false,
+            quadrants: false,
+            sextants: false,
+            octants: false,
+        };
+        assert!(caps.supports(Blitter::Half));
+        assert!(!caps.supports(Blitter::Sextant));
+    }
+
+    #[test]
+    fn denser_blitters_order_after_coarser_ones() {
+        assert!(Blitter::Half < Blitter::Quadrant);
+        assert!(Blitter::Sextant < Blitter::Octant);
+    }
+}
