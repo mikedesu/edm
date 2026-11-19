@@ -1,39 +1,31 @@
 //! Media clock: where playback is, in seconds of media time.
 //!
-//! The clock free-runs on the monotonic clock. When an audio player is attached it steers the
-//! clock with the positions it reports, so video follows what is actually heard.
+//! The clock free-runs on the monotonic clock. When sound is playing, the sound output steers
+//! the clock with the position of what is being heard, so pictures follow the sound.
 
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 /// A report further than this from the current estimate is a jump, not jitter.
 const SNAP_THRESHOLD: f64 = 0.1;
 
-/// Share of each report blended into the estimate. Reports arrive rounded to 10 ms, so a single
-/// one is too coarse to follow directly.
+/// Share of each report blended into the estimate. The delay a sound device reports wobbles by
+/// a few milliseconds from one buffer to the next, so a single report is too coarse to follow.
 const BLEND: f64 = 0.1;
 
-/// Reports are ignored for this long after a resume, while the audio player still extrapolates
-/// across the time it was stopped.
-const SETTLE: Duration = Duration::from_millis(250);
-
-#[derive(Default)]
-struct State {
-    /// Media time minus seconds since the origin. `None` until the clock is started.
-    offset: Option<f64>,
-    ignore_reports_until: Option<Instant>,
-}
+/// Media time minus seconds since the origin. `None` until the clock is started.
+type Offset = Arc<Mutex<Option<f64>>>;
 
 pub struct Clock {
     origin: Instant,
-    state: Arc<Mutex<State>>,
+    offset: Offset,
     frozen: Option<f64>,
 }
 
 /// Handle that lets another thread steer the clock.
 pub struct Reporter {
     origin: Instant,
-    state: Arc<Mutex<State>>,
+    offset: Offset,
 }
 
 impl Clock {
@@ -41,7 +33,7 @@ impl Clock {
     pub fn new() -> Self {
         Self {
             origin: Instant::now(),
-            state: Arc::default(),
+            offset: Arc::default(),
             frozen: None,
         }
     }
@@ -49,7 +41,7 @@ impl Clock {
     pub fn reporter(&self) -> Reporter {
         Reporter {
             origin: self.origin,
-            state: Arc::clone(&self.state),
+            offset: Arc::clone(&self.offset),
         }
     }
 
@@ -58,13 +50,13 @@ impl Clock {
         if self.frozen.is_some() {
             return self.frozen;
         }
-        let offset = self.state.lock().unwrap().offset?;
+        let offset = (*lock(&self.offset))?;
         Some(self.origin.elapsed().as_secs_f64() + offset)
     }
 
     /// Start, or restart, the clock so that it reads `media_time` now.
     pub fn start_at(&mut self, media_time: f64) {
-        self.state.lock().unwrap().offset = Some(media_time - self.origin.elapsed().as_secs_f64());
+        *lock(&self.offset) = Some(media_time - self.origin.elapsed().as_secs_f64());
     }
 
     pub fn pause(&mut self) {
@@ -73,24 +65,35 @@ impl Clock {
 
     pub fn resume(&mut self) {
         if let Some(media_time) = self.frozen.take() {
-            let mut state = self.state.lock().unwrap();
-            state.offset = Some(media_time - self.origin.elapsed().as_secs_f64());
-            state.ignore_reports_until = Some(Instant::now() + SETTLE);
+            self.start_at(media_time);
         }
     }
 }
 
 impl Reporter {
-    /// Report that playback is at `media_time` now.
+    /// Report that playback is at `media_time` now, continuing from earlier reports. The
+    /// difference from the current estimate is smoothed in, unless it is too large to be jitter.
     pub fn report(&self, media_time: f64) {
-        let now = Instant::now();
-        let measured = media_time - now.duration_since(self.origin).as_secs_f64();
-        let mut state = self.state.lock().unwrap();
-        if state.ignore_reports_until.is_some_and(|until| now < until) {
-            return;
-        }
-        state.offset = Some(steer(state.offset, measured));
+        let measured = self.measure(media_time);
+        let mut offset = lock(&self.offset);
+        *offset = Some(steer(*offset, measured));
     }
+
+    /// Report that playback is at `media_time` now, and that this does not continue from
+    /// earlier reports: playback has just started, moved, or stalled. It is adopted as it is.
+    pub fn restart(&self, media_time: f64) {
+        *lock(&self.offset) = Some(self.measure(media_time));
+    }
+
+    fn measure(&self, media_time: f64) -> f64 {
+        media_time - self.origin.elapsed().as_secs_f64()
+    }
+}
+
+/// The sound device's thread reports through this lock, so a panic elsewhere must not take the
+/// clock down with it. The value is a plain number and is never left half-written.
+fn lock(offset: &Offset) -> std::sync::MutexGuard<'_, Option<f64>> {
+    offset.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Blend a newly measured offset into the current one, or adopt it outright after a jump.
@@ -106,6 +109,7 @@ fn steer(current: Option<f64>, measured: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn first_report_is_adopted() {
@@ -154,5 +158,23 @@ mod tests {
         clock.reporter().report(7.0);
         let now = clock.now().expect("report starts the clock");
         assert!((7.0..7.5).contains(&now), "got {now}");
+    }
+
+    #[test]
+    fn a_report_close_to_the_estimate_only_nudges_it() {
+        let mut clock = Clock::new();
+        clock.start_at(10.0);
+        clock.reporter().report(10.05);
+        let now = clock.now().expect("started");
+        assert!((10.0..10.03).contains(&now), "got {now}");
+    }
+
+    #[test]
+    fn a_restart_is_adopted_even_when_close_to_the_estimate() {
+        let mut clock = Clock::new();
+        clock.start_at(10.0);
+        clock.reporter().restart(10.05);
+        let now = clock.now().expect("started");
+        assert!((10.05..10.08).contains(&now), "got {now}");
     }
 }

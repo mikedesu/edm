@@ -1,4 +1,5 @@
-//! Video input: stream facts from `ffprobe`, raw frames from an `ffmpeg` child process.
+//! Media input: stream facts from `ffprobe`, raw frames and samples from `ffmpeg` child
+//! processes.
 
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
@@ -56,8 +57,6 @@ pub struct MediaInfo {
     /// Display width over height, with non-square source pixels accounted for.
     pub aspect: f64,
     pub rate: FrameRate,
-    /// Timestamp of the start of the file, in seconds. Usually zero.
-    pub start_time: f64,
     pub has_audio: bool,
 }
 
@@ -65,7 +64,7 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
     let video = ffprobe(
         path,
         "v:0",
-        "stream=width,height,sample_aspect_ratio,r_frame_rate,avg_frame_rate:format=start_time",
+        "stream=width,height,sample_aspect_ratio,r_frame_rate,avg_frame_rate",
     )?;
     let has_audio = ffprobe(path, "a:0", "stream=codec_type")?.contains("codec_type=audio");
     parse_probe(&video, has_audio)
@@ -93,13 +92,9 @@ fn parse_probe(video: &str, has_audio: bool) -> Option<MediaInfo> {
         .into_iter()
         .find_map(|name| FrameRate::parse(field(name)?))
         .unwrap_or(FALLBACK_RATE);
-    let start_time = field("start_time")
-        .and_then(|t| t.parse().ok())
-        .unwrap_or(0.0);
     Some(MediaInfo {
         aspect: width * pixel_aspect / height,
         rate,
-        start_time,
         has_audio,
     })
 }
@@ -148,24 +143,10 @@ impl VideoPipe {
             "fps={}/{},scale={width}:{height}:flags=bicubic,setsar=1",
             rate.num, rate.den
         );
-        let mut command = Command::new("ffmpeg");
-        command.args(["-v", "error", "-nostdin"]);
-        if start > 0.0 {
-            command.args(["-ss", &format!("{start:.6}")]);
-        }
-        command.arg("-i").arg(path);
+        let mut command = ffmpeg_reading(path, start);
         command.args(["-map", "0:v:0", "-an", "-sn", "-vf", &filter]);
         command.args(["-pix_fmt", "rgba", "-f", "rawvideo", "-"]);
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        die_with_parent(&mut command);
-
-        let mut child = command
-            .spawn()
-            .map_err(|e| format!("cannot run ffmpeg ({e}); is it installed?"))?;
-        let frames = child.stdout.take().expect("stdout was piped");
+        let (child, frames) = spawn_piped(command)?;
         // A larger pipe is an optimisation only, so a refusal is ignored.
         // SAFETY: fcntl on a descriptor this function owns.
         unsafe { libc::fcntl(frames.as_raw_fd(), libc::F_SETPIPE_SZ, PIPE_BYTES) };
@@ -189,9 +170,77 @@ impl Drop for VideoPipe {
     }
 }
 
+/// An `ffmpeg` process that decodes the first audio stream of a file to raw samples:
+/// interleaved stereo, 32-bit little-endian floats.
+pub struct PcmPipe {
+    child: Child,
+    samples: Option<ChildStdout>,
+}
+
+impl PcmPipe {
+    /// Decode the sound of `path` from `start` seconds, resampled to `rate` Hz.
+    pub fn spawn(path: &Path, start: f64, rate: u32) -> Result<Self> {
+        let mut command = ffmpeg_reading(path, start);
+        // Downstream, a count of samples stands in for time, so the stream must have no holes.
+        // `first_pts=0` pads or trims the beginning so that the first sample is the sound at
+        // `start`, and `async=1` fills gaps with silence.
+        command.args(["-map", "0:a:0", "-af", "aresample=async=1:first_pts=0"]);
+        command.args(["-ar", &rate.to_string(), "-ac", "2", "-f", "f32le", "-"]);
+        let (child, samples) = spawn_piped(command)?;
+        Ok(Self {
+            child,
+            samples: Some(samples),
+        })
+    }
+
+    /// The decoded samples. They can be taken once, for another thread to read while this value
+    /// stays behind to stop the decoder.
+    pub fn take_samples(&mut self) -> Option<ChildStdout> {
+        self.samples.take()
+    }
+
+    /// Stop decoding. Whoever is reading the samples sees the end of the stream.
+    pub fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for PcmPipe {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// An `ffmpeg` command that reads `path` from `start` seconds, prints nothing but errors and
+/// leaves the keyboard alone.
+fn ffmpeg_reading(path: &Path, start: f64) -> Command {
+    let mut command = Command::new("ffmpeg");
+    command.args(["-v", "error", "-nostdin"]);
+    if start > 0.0 {
+        command.args(["-ss", &format!("{start:.6}")]);
+    }
+    command.arg("-i").arg(path);
+    command
+}
+
+/// Start `command` with its output on a pipe, tied to the life of this process.
+fn spawn_piped(mut command: Command) -> Result<(Child, ChildStdout)> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    die_with_parent(&mut command);
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("cannot run ffmpeg ({e}); is it installed?"))?;
+    let output = child.stdout.take().expect("stdout was piped");
+    Ok((child, output))
+}
+
 /// Have the kernel terminate the child when this process dies, however it dies, so that no
-/// orphan keeps decoding or playing sound.
-pub fn die_with_parent(command: &mut Command) {
+/// orphan keeps decoding.
+fn die_with_parent(command: &mut Command) {
     // SAFETY: the closure runs between fork and exec and makes one async-signal-safe syscall.
     unsafe {
         command.pre_exec(|| {
@@ -233,11 +282,10 @@ mod tests {
     #[test]
     fn probe_output_becomes_media_info() {
         let video = "width=1920\nheight=1080\nsample_aspect_ratio=1:1\nr_frame_rate=60/1\n\
-                     avg_frame_rate=60/1\nstart_time=-0.007000\n";
+                     avg_frame_rate=60/1\n";
         let info = parse_probe(video, true).expect("video stream");
         assert!((info.aspect - 16.0 / 9.0).abs() < 1e-9);
         assert_eq!(info.rate, FrameRate { num: 60, den: 1 });
-        assert_eq!(info.start_time, -0.007);
         assert!(info.has_audio);
     }
 
@@ -268,6 +316,7 @@ mod tests {
 
     #[test]
     fn file_without_video_is_rejected() {
-        assert!(parse_probe("start_time=0.000000\n", true).is_none());
+        assert!(parse_probe("", true).is_none());
+        assert!(parse_probe("codec_type=audio\n", true).is_none());
     }
 }

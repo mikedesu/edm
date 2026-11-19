@@ -1,7 +1,8 @@
 //! demors: plays a video in the terminal as truecolour Unicode block glyphs.
 //!
 //! An `ffmpeg` child decodes and scales frames into plain RGBA buffers. notcurses turns each
-//! buffer into glyphs as the last step. Frames are paced against the position of the sound.
+//! buffer into glyphs as the last step. A second `ffmpeg` child decodes the sound, which is
+//! played from this process. Frames are paced against the position of the sound.
 
 mod audio;
 mod clock;
@@ -46,7 +47,7 @@ Keys: q quit, space pause, s stats
 /// Cell proportions assumed when the terminal does not report pixel sizes.
 const DEFAULT_CELL_PX: (u32, u32) = (1, 2);
 
-/// How long the audio player has to report a first position before video runs on its own clock.
+/// How long the sound has to start playing before video runs on its own clock.
 const AUDIO_START_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Longest single sleep while a frame is not yet due, so keys stay responsive.
@@ -261,6 +262,8 @@ struct Report {
     layout: Layout,
     terminal: (u32, u32),
     clock: &'static str,
+    /// The sound device and how it behaved, if sound was played.
+    sound: Option<String>,
     notes: Vec<String>,
 }
 
@@ -306,6 +309,9 @@ impl fmt::Display for Report {
             draw_worst.as_secs_f64() * 1e3,
             self.clock
         )?;
+        if let Some(sound) = &self.sound {
+            writeln!(f, "  sound: {sound}")?;
+        }
         self.notes
             .iter()
             .try_for_each(|note| writeln!(f, "note: {note}"))
@@ -346,6 +352,20 @@ fn run(options: &Options) -> Result<Report> {
         .and_then(|client| tmux_colour_note(&client))
         .into_iter()
         .collect();
+
+    // The sound device is opened before the terminal is taken over, so that anything the
+    // sound libraries print lands on an ordinary screen.
+    let mut clock = Clock::new();
+    let mut audio = None;
+    if options.audio && info.has_audio {
+        match Audio::open(clock.reporter()) {
+            Ok(player) => {
+                player.set_volume(options.volume);
+                audio = Some(player);
+            }
+            Err(e) => notes.push(format!("no sound: {e}")),
+        }
+    }
 
     let mut term = Term::new()?;
     let caps = term.caps();
@@ -392,22 +412,9 @@ fn run(options: &Options) -> Result<Report> {
     )?;
     let mut frame = vec![0u8; layout.frame_bytes()];
 
-    let mut clock = Clock::new();
-    let mut audio = None;
-    if options.audio && info.has_audio {
-        match Audio::spawn(
-            &options.path,
-            options.start,
-            options.volume,
-            info.start_time,
-            clock.reporter(),
-        ) {
-            Ok(player) => audio = Some(player),
-            Err(e) => notes.push(format!("no sound: cannot run ffplay ({e})")),
-        }
-    }
     let mut clock_source = if audio.is_some() { "audio" } else { "wall" };
-    let audio_deadline = Instant::now() + AUDIO_START_TIMEOUT;
+    let mut sound_started = false;
+    let mut audio_deadline = Instant::now() + AUDIO_START_TIMEOUT;
 
     let mut stats = Stats::default();
     let mut meter = Meter::new(options.stats, fps);
@@ -422,7 +429,7 @@ fn run(options: &Options) -> Result<Report> {
                 Key::Char('q' | 'Q') | Key::Eof => break 'play,
                 Key::Char(' ') => {
                     paused = !paused;
-                    if let Some(player) = audio.as_mut() {
+                    if let Some(player) = audio.as_ref() {
                         player.set_paused(paused);
                     }
                     if paused {
@@ -473,6 +480,19 @@ fn run(options: &Options) -> Result<Report> {
             draw(&mut term, &frame, &layout, blitter, meter.line())?;
             picture_up = true;
         }
+        if !sound_started {
+            // The sound starts once the first picture is up. Its decoder is the quicker of the
+            // two to get going, and sound that ran ahead would cost the first frames.
+            sound_started = true;
+            audio_deadline = Instant::now() + AUDIO_START_TIMEOUT;
+            if let Some(player) = audio.as_mut()
+                && let Err(e) = player.play(&options.path, options.start)
+            {
+                notes.push(format!("no sound: {e}"));
+                audio = None;
+                clock_source = "wall";
+            }
+        }
         if paused {
             thread::sleep(IDLE_POLL);
             continue;
@@ -480,16 +500,14 @@ fn run(options: &Options) -> Result<Report> {
 
         let due = index as f64 / fps;
         let Some(now) = clock.now() else {
-            // With sound, the clock starts at the audio player's first position report.
-            let player_alive = audio.as_mut().is_some_and(|player| !player.has_exited());
-            if player_alive && Instant::now() < audio_deadline {
+            // With sound, the clock starts when the first samples reach the device.
+            let failure = audio.as_ref().and_then(Audio::failure);
+            if audio.is_some() && failure.is_none() && Instant::now() < audio_deadline {
                 thread::sleep(IDLE_POLL);
             } else {
                 if audio.is_some() {
-                    notes.push(
-                        "the audio player reported no position, so video ran on its own clock"
-                            .into(),
-                    );
+                    let reason = failure.unwrap_or_else(|| "the sound did not start".into());
+                    notes.push(format!("no sound: {reason}; video ran on its own clock"));
                     clock_source = "wall";
                 }
                 clock.start_at(due);
@@ -517,6 +535,12 @@ fn run(options: &Options) -> Result<Report> {
         index += 1;
     }
 
+    let sound = audio.as_ref().map(Audio::summary);
+    if clock_source == "audio"
+        && let Some(reason) = audio.as_ref().and_then(Audio::failure)
+    {
+        notes.push(format!("the sound stopped: {reason}"));
+    }
     if reached_end && let Some(player) = audio.take() {
         player.finish(AUDIO_TAIL);
     }
@@ -532,6 +556,7 @@ fn run(options: &Options) -> Result<Report> {
         layout,
         terminal,
         clock: clock_source,
+        sound,
         notes,
     })
 }
@@ -807,14 +832,23 @@ mod tests {
             },
             terminal: (190, 50),
             clock: "audio",
+            sound: Some("alsa:default, 48000 Hz, 30 ms latency".into()),
             notes: vec!["something worth knowing".into()],
         };
         let expected = "\
 demors: 90 frames shown, 30 dropped (45.0 of 60.0 fps)
   sextant glyphs: 356x150 sub-pixels in 178x50 of 190x50 cells
   draw 5.0 ms average, 12.0 ms worst; clock: audio
+  sound: alsa:default, 48000 Hz, 30 ms latency
 note: something worth knowing
 ";
         assert_eq!(report.to_string(), expected);
+
+        let silent = Report {
+            sound: None,
+            notes: Vec::new(),
+            ..report
+        };
+        assert_eq!(silent.to_string().lines().count(), 3);
     }
 }
