@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+use crate::library::Entry;
 use crate::playlist::Scroll;
 use crate::tags::Tags;
 use crate::term::{self, PanelId, Rgb8, Term};
@@ -19,6 +20,10 @@ const PLAYED: Rgb8 = [255, 70, 150];
 const CURSOR: Rgb8 = [44, 44, 74];
 /// A file that cannot be played.
 const BAD: Rgb8 = [160, 95, 105];
+/// A folder, where files are listed with folders.
+const FOLDER: Rgb8 = [130, 170, 255];
+/// Something that has been marked.
+const MARKED: Rgb8 = [255, 200, 90];
 
 /// A length of time as minutes and seconds, with hours when there are any.
 pub fn clock_text(seconds: f64) -> String {
@@ -106,10 +111,18 @@ impl<'a> Line<'a> {
         let taken = self.term.text(self.x, self.y, &shown, colour, self.ground);
         self.x = (self.x + taken).min(self.end);
     }
+
+    /// Put text after what is there already, losing its start if there is not the room.
+    fn put_tail(&mut self, text: &str, colour: Rgb8) {
+        let shown = term::fit_tail(text, (self.end - self.x) as usize);
+        let taken = self.term.text(self.x, self.y, &shown, colour, self.ground);
+        self.x = (self.x + taken).min(self.end);
+    }
 }
 
-/// Draw the heading: the name of the program, `left` after it, and `right` at the right edge.
-pub fn draw_heading(term: &mut Term, frame: &Frame, left: &str, right: &str) {
+/// Draw the heading: the name of the program, then `what` is on screen, then the `place`
+/// on disk it shows if it shows one, and `right` at the right edge.
+pub fn draw_heading(term: &mut Term, frame: &Frame, what: &str, place: Option<&str>, right: &str) {
     let Some(y) = frame.heading else {
         return;
     };
@@ -117,7 +130,11 @@ pub fn draw_heading(term: &mut Term, frame: &Frame, left: &str, right: &str) {
     let mut line = Line::new(term, y, GROUND);
     line.right(&format!("  {right} "), DETAIL);
     line.put(" demors  ", PLAYED);
-    line.put(left, TITLE);
+    line.put(what, TITLE);
+    if let Some(place) = place {
+        line.put("  ", TITLE);
+        line.put_tail(place, DETAIL);
+    }
     term.text(0, y + 1, &"─".repeat(cols as usize), DIM, GROUND);
 }
 
@@ -199,6 +216,47 @@ pub fn draw_list(term: &mut Term, frame: &Frame, list: &List) {
         };
         line.put(&format!(" {mark} {:>digits$}  ", index + 1), lesser);
         line.put(&list.tags.title(path), colour);
+    }
+}
+
+/// A folder as the browser is to show it.
+pub struct Folder<'a> {
+    pub entries: &'a [Entry],
+    /// What has been marked, here and in other folders.
+    pub marked: &'a [PathBuf],
+    pub scroll: Scroll,
+    /// What to say in place of the folder when there is nothing in it to show.
+    pub empty: &'a [&'a str],
+}
+
+/// Draw the part of a folder that is on screen: a line for each folder in it and each
+/// music file, with a mark before those that have been marked.
+pub fn draw_folder(term: &mut Term, frame: &Frame, folder: &Folder) {
+    let (first, height) = frame.list;
+    if folder.entries.is_empty() {
+        draw_centred(term, frame, folder.empty);
+        return;
+    }
+    for row in 0..height {
+        let index = folder.scroll.top + row as usize;
+        let Some(entry) = folder.entries.get(index) else {
+            break;
+        };
+        let on_cursor = index == folder.scroll.cursor;
+        let marked = folder.marked.contains(&entry.path);
+        let colour = match (marked, entry.folder, on_cursor) {
+            (true, _, _) => MARKED,
+            (_, true, _) => FOLDER,
+            (_, _, true) => TITLE,
+            _ => DETAIL,
+        };
+        let ground = if on_cursor { CURSOR } else { GROUND };
+        let mut line = Line::new(term, first + row, ground);
+        line.put(if marked { " ● " } else { "   " }, MARKED);
+        line.put(&entry.name, colour);
+        if entry.folder {
+            line.put("/", colour);
+        }
     }
 }
 

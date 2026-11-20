@@ -36,6 +36,13 @@ impl Playlist {
         self.tracks.get(index).map(PathBuf::as_path)
     }
 
+    /// Put `files` at the end of the list. Returns the place of the first of them.
+    pub fn add(&mut self, files: Vec<PathBuf>) -> usize {
+        let first = self.tracks.len();
+        self.tracks.extend(files);
+        first
+    }
+
     /// The place in the list of the file that is playing, if one is.
     pub fn playing(&self) -> Option<usize> {
         self.playing
@@ -118,6 +125,20 @@ mod tests {
         playlist.set_playing(Some(0));
         playlist.set_playing(None);
         assert_eq!(playlist.playing(), None);
+    }
+
+    #[test]
+    fn files_are_added_at_the_end_and_what_plays_goes_on() {
+        let mut playlist = list(2);
+        playlist.set_playing(Some(1));
+        let first = playlist.add(vec!["/n/a.ogg".into(), "/m/0.mp3".into()]);
+        assert_eq!(first, 2);
+        assert_eq!(playlist.len(), 4);
+        assert_eq!(playlist.playing(), Some(1));
+        assert_eq!(playlist.get(2), Some(Path::new("/n/a.ogg")));
+        // A file can be in the list twice.
+        assert_eq!(playlist.get(3), playlist.get(0));
+        assert_eq!(playlist.add(Vec::new()), 4);
     }
 
     #[test]

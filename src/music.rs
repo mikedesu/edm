@@ -9,9 +9,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::analysis::Analyzer;
 use crate::audio::{Audio, Failure};
+use crate::browser::Browser;
 use crate::canvas::Canvas;
 use crate::clock::Clock;
 use crate::effects::{self, Scene};
+use crate::library::{self, Places};
 use crate::playlist::{Playlist, Scroll};
 use crate::tags::{self, Tag, Tags};
 use crate::term::{Blitter, Key, PanelId, Term};
@@ -46,13 +48,33 @@ const SKIPS_NAMED: usize = 12;
 const LIST_KEYS: &[(&str, &str)] = &[
     ("enter", "play"),
     ("space", "pause"),
+    ("a", "add"),
     ("tab", "visual"),
     ("- +", "volume"),
     ("q", "quit"),
 ];
 
+/// What the keys do while the browser is up.
+const BROWSER_KEYS: &[(&str, &str)] = &[
+    ("↑ ↓", "move"),
+    ("→", "open, mark"),
+    ("←", "back"),
+    ("m", "mark"),
+    ("enter", "add"),
+    ("esc", "leave"),
+];
+
 /// What to say where the playlist would be when there is nothing in it.
-const EMPTY_LIST: &[&str] = &["The playlist is empty."];
+const EMPTY_LIST: &[&str] = &[
+    "The playlist is empty.",
+    "Enter brings up the folders on disk, to add music from.",
+];
+
+/// What to say in the browser for a folder with nothing in it to show.
+const EMPTY_FOLDER: &[&str] = &[
+    "There is no music in this folder, and no folder to go into.",
+    "The left arrow goes back out of it.",
+];
 
 /// How far past the sound being heard the analysis looks, in seconds. A spectrum is taken
 /// from a stretch of sound and tells most about the middle of it, and a picture takes a
@@ -189,10 +211,23 @@ struct Player {
     news: Option<(String, Instant)>,
     /// Something on screen is out of date: another file plays, or none does.
     changed: bool,
+    /// A visual fills the terminal, in place of the playlist.
+    visual: bool,
+    /// What lies over the playlist and takes the keys, if anything does.
+    over: Over,
+    places: Places,
+    /// It has been noted that the folder of the browser could not be remembered.
+    forgetful: bool,
 }
 
 impl Player {
-    fn new(deck: Deck, mut tags: Tags, tracks: Vec<PathBuf>, notes: Vec<String>) -> Self {
+    fn new(
+        deck: Deck,
+        mut tags: Tags,
+        places: Places,
+        tracks: Vec<PathBuf>,
+        notes: Vec<String>,
+    ) -> Self {
         tags.want(tracks.iter().map(PathBuf::as_path));
         Self {
             deck,
@@ -205,6 +240,114 @@ impl Player {
             notes,
             news: None,
             changed: true,
+            visual: false,
+            over: Over::Nothing,
+            places,
+            forgetful: false,
+        }
+    }
+
+    /// What fills the terminal and takes the keys.
+    fn at(&self) -> At {
+        match (&self.over, self.visual) {
+            (Over::Browser(_), _) => At::Browser,
+            (Over::Nothing, true) => At::Visual,
+            (Over::Nothing, false) => At::List,
+        }
+    }
+
+    /// Bring up the browser, in the folder it was last in.
+    fn open_browser(&mut self) {
+        self.over = Over::Browser(Browser::open(&self.places.browse_from()));
+        self.changed = true;
+    }
+
+    /// Put the browser away, and note the folder it was in for the next time.
+    fn close_browser(&mut self) {
+        let Over::Browser(browser) = std::mem::replace(&mut self.over, Over::Nothing) else {
+            return;
+        };
+        self.changed = true;
+        if let Err(e) = self.places.note_folder(browser.folder())
+            && !self.forgetful
+        {
+            // Said once, at the end: it is no more than a convenience lost.
+            self.forgetful = true;
+            self.notes
+                .push(format!("the folder last looked in could not be noted: {e}"));
+        }
+    }
+
+    /// Hand a key to the browser. Returns `false` if the browser is not up, or the key is
+    /// not one of its own: the space bar stops the sound here as it does anywhere.
+    fn browser_key(&mut self, key: Key) -> bool {
+        let page = self.page as isize;
+        let Over::Browser(browser) = &mut self.over else {
+            return false;
+        };
+        match key {
+            Key::Up | Key::Char('k') => browser.step(-1),
+            Key::Down | Key::Char('j') => browser.step(1),
+            Key::PageUp => browser.step(-page),
+            Key::PageDown => browser.step(page),
+            Key::Home | Key::Char('g') => browser.step(isize::MIN),
+            Key::End | Key::Char('G') => browser.step(isize::MAX),
+            Key::Right | Key::Char('l') => browser.forward(),
+            Key::Left | Key::Char('h') => browser.back(),
+            Key::Char('m') => browser.mark(),
+            Key::Enter => self.add_chosen(),
+            Key::Escape => self.close_browser(),
+            // Tab would show a visual and leave the browser up behind it.
+            Key::Tab => {}
+            _ => return false,
+        }
+        self.changed = true;
+        true
+    }
+
+    /// Add what is chosen in the browser to the playlist, and put the browser away. With
+    /// nothing found to add, the browser stays up for another try.
+    fn add_chosen(&mut self) {
+        let Over::Browser(browser) = &self.over else {
+            return;
+        };
+        let chosen = browser.chosen();
+        let (files, mut said) = library::expand(&chosen);
+        if files.is_empty() {
+            // Said with the folder as the heading shows it: there is more room that way.
+            let nothing = match chosen.as_slice() {
+                [] => "there is nothing here to add".into(),
+                [one] => format!("there is no music in {}", self.places.shown(one)),
+                _ => "there is no music in what is marked".into(),
+            };
+            self.say(nothing);
+            return;
+        }
+        said.insert(0, format!("added {}", count_of(files.len(), "file")));
+        self.close_browser();
+        self.add(files);
+        self.say(said.join("; "));
+    }
+
+    /// Put `files` at the end of the playlist, with the cursor on the first of them. If
+    /// nothing is playing, the first of them that will play starts.
+    fn add(&mut self, files: Vec<PathBuf>) {
+        self.tags.want(files.iter().map(PathBuf::as_path));
+        let first = self.list.add(files);
+        self.scroll.cursor = first;
+        if self.deck.loaded.is_none() {
+            self.start_from(first as isize, 1, 0.0);
+        }
+        self.changed = true;
+    }
+
+    /// Enter in the playlist: play the file under the cursor. In an empty playlist there
+    /// is none, and the way to get one comes up.
+    fn enter(&mut self) {
+        if self.list.len() == 0 {
+            self.open_browser();
+        } else {
+            self.play(self.scroll.cursor);
         }
     }
 
@@ -395,7 +538,7 @@ fn draw_playlist(term: &mut Term, bar: PanelId, player: &mut Player) {
     player.tags.want_first(on_screen.map(PathBuf::as_path));
 
     term.erase();
-    views::draw_heading(term, &frame, "playlist", &player.summary());
+    views::draw_heading(term, &frame, "playlist", None, &player.summary());
     let list = views::List {
         tracks: player.list.tracks(),
         tags: &player.tags,
@@ -418,6 +561,51 @@ fn draw_playlist(term: &mut Term, bar: PanelId, player: &mut Player) {
     }
 }
 
+/// Draw the browser and everything around it.
+fn draw_browser(term: &mut Term, bar: PanelId, player: &mut Player) {
+    let (_, rows) = term.size();
+    let frame = Frame::of(rows);
+    player.page = frame.list.1 as usize;
+    let Over::Browser(browser) = &mut player.over else {
+        return;
+    };
+    browser.scroll.settle(browser.entries().len(), player.page);
+
+    term.erase();
+    let place = player.places.shown(browser.folder());
+    let marked = match browser.marked().len() {
+        0 => String::new(),
+        count => format!("{count} marked"),
+    };
+    views::draw_heading(term, &frame, "add music from", Some(&place), &marked);
+    let unread = [
+        "This folder cannot be read.",
+        browser.trouble().unwrap_or(""),
+    ];
+    let folder = views::Folder {
+        entries: browser.entries(),
+        marked: browser.marked(),
+        scroll: browser.scroll,
+        empty: if browser.trouble().is_some() {
+            &unread
+        } else {
+            EMPTY_FOLDER
+        },
+    };
+    views::draw_folder(term, &frame, &folder);
+    let note = match &player.news {
+        Some((news, _)) => Note::News(news),
+        None => Note::Keys(BROWSER_KEYS),
+    };
+    views::draw_note(term, &frame, &note);
+    if frame.bar {
+        let details = format!("vol {}", player.deck.volume);
+        views::draw_bar(term, bar, &player.deck.bar(&details));
+    } else {
+        term.hide_panel(bar);
+    }
+}
+
 /// What comes after the time in the bar while a visual shows: the volume, the visual, and
 /// the place in the playlist of the file that is playing.
 fn visual_details(player: &Player, visual: &str) -> String {
@@ -430,13 +618,22 @@ fn visual_details(player: &Player, visual: &str) -> String {
     details
 }
 
-/// What fills the terminal.
+/// What lies over the playlist and takes the keys while it is there.
+enum Over {
+    Nothing,
+    /// The folders on disk, to add music from.
+    Browser(Browser),
+}
+
+/// What fills the terminal and takes the keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Screen {
+enum At {
     /// The playlist.
     List,
     /// A visual that moves to the sound.
     Visual,
+    /// The folders on disk, over the playlist.
+    Browser,
 }
 
 /// Changes the visual by itself. Each one is shown for a time, and the change is then held
@@ -668,14 +865,6 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
         .duration_since(UNIX_EPOCH)
         .map_or(0x9E37_79B9, |since| since.subsec_nanos());
     let mut auto = Auto::new(options.auto, seed);
-    // The playlist is what the player shows. A visual shows from the start only when the
-    // command line asked for one.
-    let mut screen = if options.effect.is_some() || options.auto.is_some() {
-        Screen::Visual
-    } else {
-        Screen::List
-    };
-
     let deck = Deck {
         analyzer: Analyzer::new(audio.rate()),
         audio,
@@ -685,7 +874,10 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
         loaded: None,
     };
     notes.extend(start.said.iter().cloned());
-    let mut player = Player::new(deck, Tags::new(), start.tracks, notes);
+    let mut player = Player::new(deck, Tags::new(), Places::from_env(), start.tracks, notes);
+    // The playlist is what the player shows. A visual shows from the start only when the
+    // command line asked for one.
+    player.visual = options.effect.is_some() || options.auto.is_some();
     player.start_from(0, 1, options.start);
     // What went wrong with finding the files is worth more than a file that was skipped.
     if !start.said.is_empty() {
@@ -735,7 +927,12 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
             }
             stale = true;
             bar_until = Instant::now() + BAR_LINGER;
-            match (key, screen) {
+            // The browser has first say: the arrows that seek elsewhere go through the
+            // folders there.
+            if player.browser_key(key) {
+                continue;
+            }
+            match (key, player.at()) {
                 // Keys that mean the same whatever is showing.
                 (Key::Char('q' | 'Q'), _) => break 'play,
                 (Key::Char(' '), _) => player.toggle(),
@@ -747,33 +944,34 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
                 (Key::Right, _) => player.deck.seek_by(SEEK_STEP),
                 (Key::Char('+' | '='), _) => player.deck.change_volume(true),
                 (Key::Char('-' | '_'), _) => player.deck.change_volume(false),
-                (Key::Tab, Screen::List) => {
-                    screen = Screen::Visual;
+                (Key::Tab, At::List) => {
+                    player.visual = true;
                     afresh = true;
                     // The picture covers the playlist, but for a terminal with no room
                     // for a picture at all.
                     term.erase();
                 }
-                (Key::Tab | Key::Escape, Screen::Visual) => screen = Screen::List,
+                (Key::Tab | Key::Escape, At::Visual) => player.visual = false,
 
-                (Key::Char('v' | 'V'), Screen::Visual) => {
+                (Key::Char('v' | 'V'), At::Visual) => {
                     effect = (effect + 1) % effects.len();
                     afresh = true;
                     auto.restart();
                 }
-                (Key::Char('a' | 'A'), Screen::Visual) => auto.toggle(),
-                (Key::Up, Screen::Visual) => player.deck.change_volume(true),
-                (Key::Down, Screen::Visual) => player.deck.change_volume(false),
-                (Key::Char('i' | 'I'), Screen::Visual) => bar_pinned = !bar_pinned,
-                (Key::Char('s' | 'S'), Screen::Visual) => show_pace = !show_pace,
+                (Key::Char('a' | 'A'), At::Visual) => auto.toggle(),
+                (Key::Up, At::Visual) => player.deck.change_volume(true),
+                (Key::Down, At::Visual) => player.deck.change_volume(false),
+                (Key::Char('i' | 'I'), At::Visual) => bar_pinned = !bar_pinned,
+                (Key::Char('s' | 'S'), At::Visual) => show_pace = !show_pace,
 
-                (Key::Up | Key::Char('k'), Screen::List) => player.move_cursor(-1),
-                (Key::Down | Key::Char('j'), Screen::List) => player.move_cursor(1),
-                (Key::PageUp, Screen::List) => player.move_cursor(-(player.page as isize)),
-                (Key::PageDown, Screen::List) => player.move_cursor(player.page as isize),
-                (Key::Home | Key::Char('g'), Screen::List) => player.move_cursor(isize::MIN),
-                (Key::End | Key::Char('G'), Screen::List) => player.move_cursor(isize::MAX),
-                (Key::Enter, Screen::List) => player.play(player.scroll.cursor),
+                (Key::Up | Key::Char('k'), At::List) => player.move_cursor(-1),
+                (Key::Down | Key::Char('j'), At::List) => player.move_cursor(1),
+                (Key::PageUp, At::List) => player.move_cursor(-(player.page as isize)),
+                (Key::PageDown, At::List) => player.move_cursor(player.page as isize),
+                (Key::Home | Key::Char('g'), At::List) => player.move_cursor(isize::MIN),
+                (Key::End | Key::Char('G'), At::List) => player.move_cursor(isize::MAX),
+                (Key::Enter, At::List) => player.enter(),
+                (Key::Char('a'), At::List) => player.open_browser(),
                 _ => {}
             }
         }
@@ -800,20 +998,25 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
         let step = frame_start.duration_since(last_frame);
         last_frame = frame_start;
         let paused = player.deck.paused;
-        match screen {
-            Screen::List => {
+        let at = player.at();
+        match at {
+            At::List | At::Browser => {
                 // The time in the bar moves on while a file plays. Nothing else changes by
                 // itself.
                 let moving = player.deck.loaded.is_some() && !paused;
                 if stale || (moving && list_drawn.elapsed() >= LIST_PERIOD) {
-                    draw_playlist(&mut term, bar, &mut player);
+                    if at == At::Browser {
+                        draw_browser(&mut term, bar, &mut player);
+                    } else {
+                        draw_playlist(&mut term, bar, &mut player);
+                    }
                     term.render()?;
                     stale = false;
                     list_drawn = Instant::now();
                 }
                 thread::sleep(IDLE_POLL);
             }
-            Screen::Visual => {
+            At::Visual => {
                 if paused && !stale {
                     thread::sleep(IDLE_POLL);
                     continue;
@@ -877,6 +1080,8 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
     let sound = player.deck.audio.summary();
     let terminal = term.size();
     drop(term); // restore the terminal before anything is printed
+    // A browser that is still up has a folder to be remembered.
+    player.close_browser();
     let mut notes = player.notes;
     if player.skipped > SKIPS_NAMED {
         let more = count_of(player.skipped - SKIPS_NAMED, "more file");
@@ -899,6 +1104,7 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::testing::Scratch;
     use std::sync::Arc;
 
     /// Tags made up from the name of a file: it is called by its name in capitals and is a
@@ -931,7 +1137,7 @@ mod tests {
             .map(|name| PathBuf::from(format!("/m/{name}.mp3")))
             .collect();
         let tags = Tags::reading_with(Arc::new(made_up), 0);
-        Player::new(deck, tags, tracks, Vec::new())
+        Player::new(deck, tags, Places::default(), tracks, Vec::new())
     }
 
     /// The title of the file that is loaded.
@@ -1124,6 +1330,143 @@ mod tests {
         player.give_up_on_playing();
         assert_eq!(player.list.playing(), None);
         assert_eq!(player.skipped, 3);
+    }
+
+    /// A player whose home folder is `scratch`, with music in it to find.
+    fn player_at_home(scratch: &Scratch, names: &[&str]) -> Player {
+        for name in [
+            "Music/album/1 one.mp3",
+            "Music/album/2 two.mp3",
+            "Music/album/bad.mp3",
+            "Music/album/cover.jpg",
+            "Music/loose.ogg",
+        ] {
+            scratch.file(name);
+        }
+        scratch.folder("Music/empty");
+        let mut player = player(names);
+        player.places = Places {
+            state: Some(scratch.path().join("state")),
+            home: Some(scratch.path().to_path_buf()),
+        };
+        player
+    }
+
+    fn keys(player: &mut Player, keys: &[Key]) {
+        for &key in keys {
+            assert!(player.browser_key(key), "the browser did not take {key:?}");
+        }
+    }
+
+    #[test]
+    fn enter_on_an_empty_playlist_brings_up_the_folders_and_music_from_them_plays() {
+        let scratch = Scratch::new();
+        let mut player = player_at_home(&scratch, &[]);
+        assert_eq!(player.at(), At::List);
+        player.enter();
+        assert_eq!(player.at(), At::Browser);
+        // It starts where music is most likely to be. Into the album, mark two files there,
+        // back out, and mark the loose file too.
+        keys(
+            &mut player,
+            &[
+                Key::Right,
+                Key::Right,
+                Key::Right,
+                Key::Left,
+                Key::End,
+                Key::Char('m'),
+            ],
+        );
+        keys(&mut player, &[Key::Enter]);
+        assert_eq!(player.at(), At::List);
+        let music = scratch.path().join("Music");
+        assert_eq!(
+            player.list.tracks(),
+            [
+                music.join("album/1 one.mp3"),
+                music.join("album/2 two.mp3"),
+                music.join("loose.ogg")
+            ]
+        );
+        // With nothing playing, what was added starts at once.
+        assert_eq!(loaded(&player), Some("1 ONE"));
+        assert_eq!(news(&player), Some("added 3 files"));
+        assert_eq!(player.places.last_folder(), Some(music));
+    }
+
+    #[test]
+    fn music_added_while_a_file_plays_goes_to_the_end_and_waits_its_turn() {
+        let scratch = Scratch::new();
+        let mut player = player_at_home(&scratch, &["a", "b"]);
+        player.start_from(0, 1, 0.0);
+        // Enter plays in a playlist that has files, so another key brings up the folders.
+        player.enter();
+        assert_eq!(player.at(), At::List);
+        player.open_browser();
+        // A folder under the cursor is taken whole when nothing is marked.
+        keys(&mut player, &[Key::Enter]);
+        assert_eq!(player.list.len(), 5);
+        assert_eq!(loaded(&player), Some("A"), "what was playing was cut off");
+        assert_eq!(
+            player.scroll.cursor, 2,
+            "the cursor is not on what was added"
+        );
+        assert_eq!(news(&player), Some("added 3 files"));
+        assert_eq!(
+            player.list.get(4),
+            Some(scratch.path().join("Music/album/bad.mp3").as_path())
+        );
+    }
+
+    #[test]
+    fn a_folder_without_music_adds_nothing_and_the_browser_stays() {
+        let scratch = Scratch::new();
+        let mut player = player_at_home(&scratch, &[]);
+        player.open_browser();
+        keys(&mut player, &[Key::Down, Key::Enter]);
+        assert_eq!(player.at(), At::Browser);
+        assert_eq!(player.list.len(), 0);
+        assert_eq!(news(&player), Some("there is no music in ~/Music/empty"));
+        // Inside it there is nothing under the cursor at all.
+        keys(&mut player, &[Key::Right, Key::Enter]);
+        assert_eq!(news(&player), Some("there is nothing here to add"));
+        // Escape leaves without adding, and where the browser was is remembered all the same.
+        keys(&mut player, &[Key::Escape]);
+        assert_eq!(player.at(), At::List);
+        assert_eq!(
+            player.places.last_folder(),
+            Some(scratch.path().join("Music/empty"))
+        );
+        player.open_browser();
+        let Over::Browser(browser) = &player.over else {
+            panic!("the browser is not up");
+        };
+        assert_eq!(browser.folder(), scratch.path().join("Music/empty"));
+    }
+
+    #[test]
+    fn the_browser_leaves_the_keys_of_the_player_alone() {
+        let scratch = Scratch::new();
+        let mut player = player_at_home(&scratch, &["a"]);
+        // With no browser up, no key is the browser's.
+        assert!(!player.browser_key(Key::Up));
+        player.open_browser();
+        for key in [
+            Key::Char(' '),
+            Key::Char('n'),
+            Key::Char('q'),
+            Key::Char('+'),
+        ] {
+            assert!(!player.browser_key(key), "the browser took {key:?}");
+        }
+        // Tab is taken and does nothing: a visual would leave the browser up behind it.
+        keys(&mut player, &[Key::Tab]);
+        assert_eq!(player.at(), At::Browser);
+        // A visual and the browser are never up together.
+        keys(&mut player, &[Key::Escape]);
+        player.visual = true;
+        assert_eq!(player.at(), At::Visual);
     }
 
     #[test]

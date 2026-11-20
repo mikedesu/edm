@@ -3,9 +3,12 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::iter::Peekable;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{self, Path, PathBuf};
 use std::str::Chars;
@@ -23,6 +26,10 @@ const MUSIC: &[&str] = &[
 /// of a hundred thousand files stays well under it, and a search set off on the whole disk by
 /// mistake is over in about a second.
 const SEARCH_LIMIT: usize = 500_000;
+
+/// The file, in the folder for what is remembered, that holds the folder the browser was
+/// last in.
+const LAST_FOLDER: &str = "folder";
 
 /// Whether the file at `path` is music, going by its name.
 pub fn is_music(path: &Path) -> bool {
@@ -89,8 +96,13 @@ pub struct Entry {
 }
 
 /// What is in `folder` that matters here: the folders, then the music files, each in the
-/// order a person would put them in. Hidden ones are left out. `looked_at` goes up by the
-/// number of names in the folder, wanted or not.
+/// order a person would put them in. Hidden ones are left out.
+pub fn contents(folder: &Path) -> io::Result<Vec<Entry>> {
+    read_folder(folder, &mut 0)
+}
+
+/// What [`contents`] gives. `looked_at` goes up by the number of names in the folder, wanted
+/// or not.
 fn read_folder(folder: &Path, looked_at: &mut usize) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(folder)? {
@@ -205,6 +217,79 @@ pub fn expand(named: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
         files.extend(found.files);
     }
     (files, said)
+}
+
+/// Where things are kept on this machine.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Places {
+    /// The folder for what is remembered from one run to the next. It is no loss if it goes.
+    pub state: Option<PathBuf>,
+    /// The folder of whoever is at the keyboard.
+    pub home: Option<PathBuf>,
+}
+
+impl Places {
+    /// Where the environment says things go, the way most programs read it: a folder
+    /// named by `XDG_STATE_HOME` if that is set, else `.local/state` under the home folder,
+    /// with a folder for this program in it.
+    pub fn from_env() -> Self {
+        Self::from(env::var_os("HOME"), env::var_os("XDG_STATE_HOME"))
+    }
+
+    fn from(home: Option<OsString>, state: Option<OsString>) -> Self {
+        // A path that does not start at the root is no use: it would mean a different
+        // place every time the program is started somewhere else.
+        let whole =
+            |path: Option<OsString>| path.map(PathBuf::from).filter(|path| path.is_absolute());
+        let home = whole(home);
+        let state = whole(state).or_else(|| Some(home.as_ref()?.join(".local/state")));
+        Self {
+            state: state.map(|state| state.join("demors")),
+            home,
+        }
+    }
+
+    /// The folder the browser was last in, if that was noted and the folder is still there.
+    pub fn last_folder(&self) -> Option<PathBuf> {
+        let noted = fs::read(self.state.as_ref()?.join(LAST_FOLDER)).ok()?;
+        let noted = noted.strip_suffix(b"\n").unwrap_or(&noted);
+        let folder = PathBuf::from(OsStr::from_bytes(noted));
+        (folder.is_absolute() && folder.is_dir()).then_some(folder)
+    }
+
+    /// Note the folder the browser is in, for the next time.
+    pub fn note_folder(&self, folder: &Path) -> io::Result<()> {
+        let Some(state) = &self.state else {
+            return Ok(());
+        };
+        fs::create_dir_all(state)?;
+        let mut noted = folder.as_os_str().as_bytes().to_vec();
+        noted.push(b'\n');
+        fs::write(state.join(LAST_FOLDER), noted)
+    }
+
+    /// Where the browser starts: in the folder it was last in, else where music is most
+    /// likely to be, else at home, else at the top of the disk.
+    pub fn browse_from(&self) -> PathBuf {
+        let music = self.home.as_ref().map(|home| home.join("Music"));
+        self.last_folder()
+            .or(music.filter(|music| music.is_dir()))
+            .or(self.home.clone().filter(|home| home.is_dir()))
+            .unwrap_or_else(|| PathBuf::from("/"))
+    }
+
+    /// `path` as it is shown: with `~` for the home folder at its start.
+    pub fn shown(&self, path: &Path) -> String {
+        match self
+            .home
+            .as_ref()
+            .and_then(|home| path.strip_prefix(home).ok())
+        {
+            Some(inside) if inside.as_os_str().is_empty() => "~".into(),
+            Some(inside) => format!("~/{}", inside.display()),
+            None => path.display().to_string(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -467,6 +552,101 @@ mod tests {
             ]
         );
         assert_eq!(said, [format!("there is no music in {}", empty.display())]);
+    }
+
+    #[test]
+    fn a_folder_lists_its_folders_first_and_then_its_music() {
+        let scratch = Scratch::new();
+        for name in ["b.mp3", "A.mp3", "zz/x.mp3", "cover.jpg", ".hidden.mp3"] {
+            scratch.file(name);
+        }
+        scratch.folder("Albums");
+        let entries = contents(scratch.path()).unwrap();
+        let listed: Vec<(&str, bool)> = entries
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.folder))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("Albums", true),
+                ("zz", true),
+                ("A.mp3", false),
+                ("b.mp3", false)
+            ]
+        );
+        assert_eq!(entries[2].path, scratch.path().join("A.mp3"));
+        assert!(contents(&scratch.path().join("not there")).is_err());
+    }
+
+    fn places(home: &str, state: Option<&str>) -> Places {
+        Places::from(Some(home.into()), state.map(OsString::from))
+    }
+
+    #[test]
+    fn what_is_remembered_goes_where_the_environment_says() {
+        let usual = places("/home/someone", None);
+        assert_eq!(usual.home.as_deref(), Some(Path::new("/home/someone")));
+        assert_eq!(
+            usual.state.as_deref(),
+            Some(Path::new("/home/someone/.local/state/demors"))
+        );
+        let moved = places("/home/someone", Some("/var/state"));
+        assert_eq!(moved.state.as_deref(), Some(Path::new("/var/state/demors")));
+        // A path that does not start at the root is not taken.
+        let odd = places("/home/someone", Some("state"));
+        assert_eq!(odd.state, usual.state);
+        assert_eq!(Places::from(None, None), Places::default());
+        assert_eq!(Places::from(Some("here".into()), None), Places::default());
+    }
+
+    #[test]
+    fn the_folder_the_browser_was_in_is_remembered() {
+        let scratch = Scratch::new();
+        let places = Places {
+            state: Some(scratch.path().join("state/demors")),
+            home: Some(scratch.path().join("home")),
+        };
+        // Nothing is noted yet, and there is no home folder: the top of the disk it is.
+        assert_eq!(places.last_folder(), None);
+        assert_eq!(places.browse_from(), Path::new("/"));
+        let home = scratch.folder("home");
+        assert_eq!(places.browse_from(), home);
+        let music = scratch.folder("home/Music");
+        assert_eq!(places.browse_from(), music);
+
+        let album = scratch.folder("home/Music/an album, with a comma");
+        places.note_folder(&album).unwrap();
+        assert_eq!(places.last_folder(), Some(album.clone()));
+        assert_eq!(places.browse_from(), album);
+        // A folder that has gone since is not gone back to.
+        fs::remove_dir(&album).unwrap();
+        assert_eq!(places.last_folder(), None);
+        assert_eq!(places.browse_from(), music);
+    }
+
+    #[test]
+    fn with_nowhere_to_keep_it_nothing_is_remembered_and_nothing_fails() {
+        let places = Places::default();
+        places.note_folder(Path::new("/tmp")).unwrap();
+        assert_eq!(places.last_folder(), None);
+        assert_eq!(places.browse_from(), Path::new("/"));
+    }
+
+    #[test]
+    fn a_path_under_home_is_shown_short() {
+        let places = places("/home/someone", None);
+        assert_eq!(places.shown(Path::new("/home/someone")), "~");
+        assert_eq!(
+            places.shown(Path::new("/home/someone/Music/album")),
+            "~/Music/album"
+        );
+        assert_eq!(
+            places.shown(Path::new("/home/someone else")),
+            "/home/someone else"
+        );
+        assert_eq!(places.shown(Path::new("/mnt/music")), "/mnt/music");
+        assert_eq!(Places::default().shown(Path::new("/mnt")), "/mnt");
     }
 
     #[test]

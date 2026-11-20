@@ -522,6 +522,29 @@ pub fn fit(text: &str, width: usize) -> String {
     shown
 }
 
+/// `text` made fit to show in `width` columns as [`fit`] does, but cut at its start where it
+/// is too long: the end of a path tells more than its beginning.
+pub fn fit_tail(text: &str, width: usize) -> String {
+    let whole = fit(text, usize::MAX);
+    if columns(&whole) <= width {
+        return whole;
+    }
+    if width == 0 {
+        return String::new();
+    }
+    // One column is the ellipsis. The rest are filled from the end backwards.
+    let (mut used, mut from) = (0, whole.len());
+    for (at, ch) in whole.char_indices().rev() {
+        let wide = wcwidth(ch as libc::wchar_t).max(0) as usize;
+        if used + wide >= width {
+            break;
+        }
+        used += wide;
+        from = at;
+    }
+    format!("…{}", &whole[from..])
+}
+
 /// Write `text` on `plane` from cell (`x`, `y`), one grapheme cluster at a time, until it ends
 /// or the plane does. Returns the columns written. notcurses decides what a cluster is and how
 /// wide it is, so wide and combined characters come out right.
@@ -602,6 +625,20 @@ mod tests {
         assert_eq!(fit("Voodoo People", 0), "");
         for width in 0..20 {
             assert!(fit("Voodoo People", width).chars().count() <= width);
+        }
+    }
+
+    #[test]
+    fn a_path_that_is_too_long_keeps_its_end() {
+        assert_eq!(fit_tail("~/Music/album", 13), "~/Music/album");
+        assert_eq!(fit_tail("~/Music/album", 12), "…Music/album");
+        assert_eq!(fit_tail("~/Music/album", 6), "…album");
+        assert_eq!(fit_tail("~/Music/album", 1), "…");
+        assert_eq!(fit_tail("~/Music/album", 0), "");
+        assert_eq!(fit_tail("", 4), "");
+        assert_eq!(fit_tail("a\nb", 3), "a b");
+        for width in 0..20 {
+            assert!(fit_tail("~/Music/album", width).chars().count() <= width);
         }
     }
 

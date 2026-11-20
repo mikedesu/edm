@@ -9,6 +9,7 @@
 
 mod analysis;
 mod audio;
+mod browser;
 mod canvas;
 mod clock;
 mod effects;
@@ -68,7 +69,11 @@ Keys: q quit, space pause, s stats
 With music: space start and stop the sound, n next file, p previous file,
             left and right seek, - and + volume, tab to the visual and back
 In the playlist: up and down or j and k move, page up, page down, home and end
-            too, enter play the file under the cursor
+            too, enter play the file under the cursor, a add music from the
+            folders on disk, which enter does too while the playlist is empty
+Adding music: up and down move, right go into a folder or mark a file, left go
+            back out, m mark a file or a whole folder, enter add what is
+            marked, or what is under the cursor when nothing is, escape leave
 In a visual: v next visual, a let the visual change by itself,
             up and down volume, i keep the bar up, escape back to the playlist
 ";
