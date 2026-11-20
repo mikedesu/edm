@@ -112,6 +112,9 @@ struct State {
     feed: Feed,
     /// The file lined up to play after it, with nothing between the two.
     next: Option<Feed>,
+    /// The emptied feed of the file before, from a join until the owner of the sound clears
+    /// it away. The thread of the device does not give memory back.
+    spent: Option<Feed>,
     /// Counts decodes, so that each has a number of its own.
     decodes: u64,
     /// Frames handed to the device since the sound was last stopped. The sound kept for
@@ -170,7 +173,7 @@ impl State {
         let Some(next) = self.next.take() else {
             return;
         };
-        self.feed = next;
+        self.spent = Some(std::mem::replace(&mut self.feed, next));
         // The clock is not taken along. It tells what is heard, and for a moment yet that is
         // the file before.
         self.leaving.get_or_insert(self.line);
@@ -197,6 +200,7 @@ impl Shared {
         let state = State {
             feed: Feed::new(0),
             next: None,
+            spent: None,
             decodes: 0,
             handed: 0,
             line: Timeline {
@@ -533,7 +537,8 @@ impl Audio {
 
     /// An output for tests of what goes on around the sound: which file is played next, and
     /// when. Nothing takes its samples and nothing is decoded, so no file has to be there
-    /// and no `ffmpeg` either.
+    /// and no `ffmpeg` either. A file that is played counts as having begun, and stays where
+    /// it is until the test says otherwise with `pretend_decoded` and `hand_over`.
     #[cfg(test)]
     pub fn open_deaf() -> Self {
         Self {
@@ -550,6 +555,10 @@ impl Audio {
         self.stop();
         #[cfg(test)]
         if matches!(self._output, Output::Deaf) {
+            // As if the device had taken the first frame of it.
+            let mut state = self.shared.lock();
+            state.line.origin = start;
+            state.handed = 1;
             return Ok(());
         }
         let pipe = PcmPipe::spawn(path, start, self.shared.rate)?;
@@ -574,10 +583,6 @@ impl Audio {
     ///
     /// Once the sound has gone over to a file, nothing more can be lined up until
     /// `gone_over` has said so.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the player does not line files up yet")
-    )]
     pub fn play_next(&mut self, path: &Path) -> Result<()> {
         if !self.drop_next() {
             return Err(
@@ -593,14 +598,19 @@ impl Audio {
         } else {
             Some(PcmPipe::spawn(path, 0.0, self.shared.rate)?)
         };
+        // Room for all the queue will hold, so that it does not have to grow while the
+        // device waits for the state.
+        let room = self.shared.samples_in(QUEUE_SECONDS) + READ_FRAMES * CHANNELS;
+        let mut feed = Feed::new(0);
+        feed.queue.reserve(room);
         let generation = {
             let mut state = self.shared.lock();
             state.decodes += 1;
-            let generation = state.decodes;
-            state.next = Some(Feed::new(generation));
+            feed.generation = state.decodes;
+            state.next = Some(feed);
             // A file that has just run out is not over after all: this one follows it.
             state.ended_at = None;
-            generation
+            state.decodes
         };
         self.next_decode = pipe.map(|pipe| self.read(pipe, generation));
         Ok(())
@@ -620,18 +630,15 @@ impl Audio {
     /// Let go of the file that was lined up to play next. Returns `false` when it is too
     /// late for that: the device has been handed the first of it, so it is the file that
     /// is playing now, though the clock has not gone over to it yet.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the player does not line files up yet")
-    )]
     pub fn drop_next(&mut self) -> bool {
-        {
+        let dropped = {
             let mut state = self.shared.lock();
             if state.leaving.is_some() {
                 return false;
             }
-            state.next = None;
-        }
+            state.next.take()
+        };
+        drop(dropped);
         // Its reader may be waiting for room in a queue that is no longer there.
         self.shared.room.notify_all();
         self.next_decode = None;
@@ -643,12 +650,8 @@ impl Audio {
     /// still playing, and with this call it is taken over to the time of the new file.
     ///
     /// The clock given must be the one this output reports to.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the player does not line files up yet")
-    )]
     pub fn gone_over(&mut self, clock: &mut Clock) -> bool {
-        {
+        let spent = {
             let mut state = self.shared.lock();
             let Some(leaving) = state.leaving else {
                 return false;
@@ -665,31 +668,66 @@ impl Audio {
             // after this.
             clock.shift(state.line.origin - joined_at);
             state.leaving = None;
-        }
-        // The decoder of the file before has nothing left to do. It is let go here, and not
-        // on the thread of the device, which must not wait for anything.
+            state.spent.take()
+        };
+        // The file before has nothing left to do. Its queue and its decoder are let go of
+        // here, and not on the thread of the device, which must not wait for anything.
+        drop(spent);
         self.decode = self.next_decode.take();
         true
+    }
+
+    /// Whether any of the file that is playing has gone to the device yet.
+    pub fn begun(&self) -> bool {
+        self.shared.lock().played() > 0
+    }
+
+    /// Whether the decoder has delivered the whole of the file that is playing. What is
+    /// left to hear of it is then no more than what waits in the queue.
+    pub fn decoded_all(&self) -> bool {
+        self.shared.lock().feed.decoded_all
+    }
+
+    /// As if the decoder had delivered the whole of the file that is playing.
+    #[cfg(test)]
+    pub fn pretend_decoded(&self) {
+        self.shared.lock().feed.decoded_all = true;
+    }
+
+    /// As if the file had played up to `at` seconds and ended there, and the device had been
+    /// handed the first of the file that was lined up. With nothing lined up, nothing
+    /// happens.
+    #[cfg(test)]
+    pub fn hand_over(&self, at: f64) {
+        let mut state = self.shared.lock();
+        if state.next.is_none() {
+            return;
+        }
+        let handed = state.line.count_at(at, self.shared.rate).max(1) as u64;
+        state.join(handed);
+        // And one frame of the new file, so that it has begun.
+        state.handed = handed + 1;
     }
 
     /// Stop the current decode, if there is one, and forget what it queued, and the file
     /// that was lined up with it. The output goes on, playing silence, until something else
     /// is played.
     pub fn stop(&mut self) {
-        {
+        let dropped = {
             let mut state = self.shared.lock();
             state.decodes += 1;
             state.feed.generation = state.decodes;
             state.feed.queue.clear();
             state.feed.decoded_all = false;
-            state.next = None;
             state.handed = 0;
             state.line.base = 0;
             state.leaving = None;
             state.resync = true;
             state.ended_at = None;
             state.history.fill([0.0; CHANNELS]);
-        }
+            (state.next.take(), state.spent.take())
+        };
+        drop(dropped);
         self.shared.room.notify_all();
         self.decode = None;
         self.next_decode = None;
@@ -1138,6 +1176,10 @@ mod tests {
         );
         assert_eq!(state.starved, 0, "a join is not a dry queue");
         assert_eq!(state.ended_at, None);
+        assert!(
+            state.spent.is_some(),
+            "the queue of the first file is kept for its owner to clear away"
+        );
     }
 
     #[test]
@@ -1201,6 +1243,7 @@ mod tests {
             "the clock reads {now} of the second file"
         );
         assert!(!audio.gone_over(&mut clock), "it says so once");
+        assert!(audio.shared.lock().spent.is_none());
 
         // From here on the device tells the time of the second file.
         audio.shared.lock().resync = true;
@@ -1449,7 +1492,7 @@ mod tests {
             assert!(!audio.shared.push(0, &ramp(0, 1)));
             {
                 let state = audio.shared.lock();
-                assert!(state.next.is_none());
+                assert!(state.next.is_none() && state.spent.is_none());
                 assert_eq!((state.leaving, state.handed), (None, 0));
             }
             assert_eq!(render(&audio.shared, 5, 0.0, &clock), [0.0; 10]);

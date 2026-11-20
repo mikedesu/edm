@@ -38,7 +38,10 @@ pub(crate) type Read = Arc<dyn Fn(&Path) -> Tag + Send + Sync>;
 /// The files waiting to be read.
 #[derive(Default)]
 struct Wanted {
-    /// Those on screen, which go first.
+    /// The file that plays next, which goes before all others: with its tags in, it can
+    /// follow the file that is playing without a gap.
+    next: Option<PathBuf>,
+    /// Those on screen, which go first of the rest.
     first: VecDeque<PathBuf>,
     later: VecDeque<PathBuf>,
     /// Every file a reader has begun on. A file can be asked for many times over, and is read
@@ -70,6 +73,8 @@ pub struct Tags {
     read: Read,
     /// What was last asked to be read first, to tell when that changes.
     on_screen: Vec<PathBuf>,
+    /// The file that was last asked for as the one that plays next.
+    coming: Option<PathBuf>,
 }
 
 impl Tags {
@@ -92,6 +97,7 @@ impl Tags {
             answers,
             read,
             on_screen: Vec::new(),
+            coming: None,
         }
     }
 
@@ -173,6 +179,17 @@ impl Tags {
         self.on_screen = unread;
     }
 
+    /// Have this file read before any other: it is the one that plays next. This is asked
+    /// every time round the player's loop, and nearly always for the same file as before.
+    pub fn want_next(&mut self, path: &Path) {
+        if self.coming.as_deref() == Some(path) || self.known.contains_key(path) {
+            return;
+        }
+        self.queue.lock().next = Some(path.to_path_buf());
+        self.queue.more.notify_all();
+        self.coming = Some(path.to_path_buf());
+    }
+
     /// Take in what the readers have read since the last time. Returns whether there was
     /// anything.
     pub fn collect(&mut self) -> bool {
@@ -206,8 +223,9 @@ fn work(queue: &Queue, answers: &Sender<(PathBuf, Tag)>, read: &dyn Fn(&Path) ->
                     return;
                 }
                 let next = wanted
-                    .first
-                    .pop_front()
+                    .next
+                    .take()
+                    .or_else(|| wanted.first.pop_front())
                     .or_else(|| wanted.later.pop_front());
                 match next {
                     Some(path) if wanted.begun.insert(path.clone()) => break path,
@@ -380,9 +398,14 @@ mod tests {
         assert_eq!(tags.bad(song), Some("ffmpeg found no sound to decode"));
     }
 
-    #[test]
-    fn files_on_screen_are_read_before_the_rest_and_each_file_once() {
-        // One reader, held at the first file until everything else has been asked for.
+    fn path(name: &str) -> PathBuf {
+        PathBuf::from(format!("/m/{name}.mp3"))
+    }
+
+    /// One reader, which notes the names of the files it reads in their order. It has begun
+    /// on a file called `gate`, and is held there until it is sent word to go on: whatever
+    /// is asked for meanwhile is read after that.
+    fn reader_at_the_gate() -> (Tags, Arc<Mutex<Vec<String>>>, Sender<()>) {
         let order = Arc::new(Mutex::new(Vec::new()));
         let (started, has_started) = channel();
         let (go, may_go) = channel::<()>();
@@ -399,10 +422,14 @@ mod tests {
             })
         };
         let mut tags = Tags::reading_with(read, 1);
-        let path = |name: &str| PathBuf::from(format!("/m/{name}.mp3"));
-
         tags.want([path("gate").as_path()]);
         has_started.recv().unwrap();
+        (tags, order, go)
+    }
+
+    #[test]
+    fn files_on_screen_are_read_before_the_rest_and_each_file_once() {
+        let (mut tags, order, go) = reader_at_the_gate();
         let rest = ["a", "b", "c", "d", "b"].map(path);
         tags.want(rest.iter().map(PathBuf::as_path));
         // Line `x` was on screen for a moment, and then `d` and `c` were.
@@ -420,6 +447,29 @@ mod tests {
             None,
             "a line no longer on screen was read"
         );
+    }
+
+    #[test]
+    fn the_file_that_plays_next_is_read_before_those_on_screen() {
+        let (mut tags, order, go) = reader_at_the_gate();
+        let rest = ["a", "b", "c", "d"].map(path);
+        tags.want(rest.iter().map(PathBuf::as_path));
+        tags.want_first([path("d").as_path(), path("c").as_path()]);
+        // For a moment `a` was to play next, and then `b` was. It is asked for every time
+        // round the loop.
+        tags.want_next(&path("a"));
+        tags.want_next(&path("b"));
+        tags.want_next(&path("b"));
+        go.send(()).unwrap();
+
+        collect_until(&mut tags, |tags| {
+            rest.iter().all(|path| tags.get(path).is_some())
+        });
+        assert_eq!(*order.lock().unwrap(), ["gate", "b", "d", "c", "a"]);
+
+        // A file whose tags are in is not asked for again.
+        tags.want_next(&path("c"));
+        assert!(tags.queue.lock().next.is_none());
     }
 
     #[test]

@@ -184,11 +184,27 @@ const PACE_PERIOD: Duration = Duration::from_millis(500);
 const AUTO_EVERY: f32 = 20.0;
 const AUTO_WAIT: f32 = 2.0;
 
-/// The file that is loaded.
+/// How long before the end of a file the one that follows it is lined up, in seconds, so
+/// that the two play with no gap between them. A decoder needs a tenth of a second to
+/// deliver its first sound. The rest is to spare, for a disk that has to wake up first.
+const LINE_UP_AHEAD: f64 = 5.0;
+
+/// A file that is loaded, or about to be.
 struct Loaded {
     path: PathBuf,
     title: String,
     duration: Option<f64>,
+}
+
+/// The file that is to follow the loaded one with no gap between them.
+enum LinedUp {
+    /// None yet.
+    Nothing,
+    /// This one. It is being decoded already.
+    File(Loaded),
+    /// None, and none will be for as long as this file is loaded: lining one up failed.
+    /// What comes next starts once this file has ended, the way it would have anyway.
+    GivenUp,
 }
 
 /// What plays a file: the sound output, the clock that follows it, and the analysis of what
@@ -200,11 +216,14 @@ struct Deck {
     paused: bool,
     volume: u8,
     loaded: Option<Loaded>,
+    lined_up: LinedUp,
 }
 
 impl Deck {
     /// Start the file at `path` at `at` seconds, in place of what was playing.
     fn load(&mut self, path: &Path, title: String, duration: Option<f64>, at: f64) -> Result<()> {
+        // Whether or not the file starts, what was lined up is let go of.
+        self.lined_up = LinedUp::Nothing;
         self.audio.play(path, at)?;
         self.clock.seek(at);
         self.analyzer.reset();
@@ -221,6 +240,7 @@ impl Deck {
         self.audio.stop();
         self.analyzer.reset();
         self.loaded = None;
+        self.lined_up = LinedUp::Nothing;
         self.set_paused(false);
     }
 
@@ -242,9 +262,61 @@ impl Deck {
             .duration
             .map_or(f64::INFINITY, |end| (end - 1.0).max(0.0));
         let to = (self.position() + seconds).clamp(0.0, last);
+        // The sound starts afresh, and what was lined up behind it is let go of with it.
+        self.lined_up = LinedUp::Nothing;
         if self.audio.play(&loaded.path, to).is_ok() {
             self.clock.seek(to);
             self.analyzer.reset();
+        }
+    }
+
+    /// Whether it is time to line up the file that follows the loaded one: none is, this
+    /// one has begun to sound, and its end is near. For a file that does not say how long
+    /// it is, or says it wrong, the end is near once its decoder is done.
+    fn wants_next(&self) -> bool {
+        let (LinedUp::Nothing, Some(loaded)) = (&self.lined_up, &self.loaded) else {
+            return false;
+        };
+        let near = |end: f64| end - self.position() <= LINE_UP_AHEAD;
+        self.audio.begun() && (loaded.duration.is_some_and(near) || self.audio.decoded_all())
+    }
+
+    /// Line the file at `path` up to follow the loaded one with no gap between them.
+    fn line_up(&mut self, path: &Path, title: String, duration: Option<f64>) {
+        self.lined_up = match self.audio.play_next(path) {
+            Ok(()) => LinedUp::File(Loaded {
+                path: path.to_path_buf(),
+                title,
+                duration,
+            }),
+            Err(_) => LinedUp::GivenUp,
+        };
+    }
+
+    /// Let go of the file that was lined up. Returns `false` when it is too late for that:
+    /// the sound device has the first of it already.
+    fn drop_lined_up(&mut self) -> bool {
+        if !self.audio.drop_next() {
+            return false;
+        }
+        self.lined_up = LinedUp::Nothing;
+        true
+    }
+
+    /// Whether what is heard has gone over to the file that was lined up. It says so once,
+    /// and from then on that is the file loaded. Nothing stops for it: the sound runs
+    /// through, the clock goes on from the start of the new file, and the analysis keeps
+    /// what it has heard.
+    fn gone_over(&mut self) -> bool {
+        if !self.audio.gone_over(&mut self.clock) {
+            return false;
+        }
+        match std::mem::replace(&mut self.lined_up, LinedUp::Nothing) {
+            LinedUp::File(next) => {
+                self.loaded = Some(next);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -816,22 +888,83 @@ impl Player {
         };
         match begun {
             Ok(()) => {
-                // The cursor goes along with the file that is playing while it is on it.
-                let was = self.list.playing();
-                if (was.is_none() || was == self.under_cursor())
-                    && let Some(row) = self.row_of(index)
-                {
-                    self.scroll.cursor = row;
-                }
-                self.list.set_playing(Some(index));
-                self.heard.insert(path);
-                self.changed = true;
+                self.now_playing(index);
                 true
             }
             Err(reason) => {
                 self.skip(&path, &reason);
                 false
             }
+        }
+    }
+
+    /// The file at place `index` of the playlist is the one that plays from now on: the
+    /// mark goes to it.
+    fn now_playing(&mut self, index: usize) {
+        // The cursor goes along with the file that is playing while it is on it.
+        let was = self.list.playing();
+        if (was.is_none() || was == self.under_cursor())
+            && let Some(row) = self.row_of(index)
+        {
+            self.scroll.cursor = row;
+        }
+        self.list.set_playing(Some(index));
+        if let Some(path) = self.list.get(index) {
+            self.heard.insert(path.to_path_buf());
+        }
+        self.changed = true;
+    }
+
+    /// The place in the playlist of the file that comes after the one playing: the next
+    /// one that shows. It is the one that starts when this one is over, if it will play.
+    fn coming(&self) -> Option<usize> {
+        let after = self.list.playing()? + 1;
+        match &self.shown {
+            Some(shown) => shown
+                .get(shown.partition_point(|&place| place < after))
+                .copied(),
+            None => (after < self.list.len()).then_some(after),
+        }
+    }
+
+    /// See to it that the file which comes next follows the one playing with no gap. Near
+    /// the end of the file playing it is lined up, so that the sound runs from one into the
+    /// other. It is let go of when something else comes next after all. And when the sound
+    /// has gone over to it, the player goes over too. This is done every time round the
+    /// loop, before the end of a file is looked for.
+    ///
+    /// Only a file whose tags are in, and say that it will play, is lined up: reading them
+    /// here would hold up the picture. Any other starts once this one has ended, as every
+    /// file did before, with a moment of silence in between.
+    fn follow(&mut self) {
+        let coming = self.coming();
+        let path = coming.and_then(|place| self.list.get(place));
+        if let LinedUp::File(lined) = &self.deck.lined_up
+            && Some(lined.path.as_path()) != path
+        {
+            // A file was removed or moved, or a filter has changed what shows.
+            if !self.deck.drop_lined_up() {
+                // Too late: the sound device has the first of that file. The file before
+                // it is over, then, and this goes on from it to what comes next now.
+                self.go_on();
+            }
+            return;
+        }
+        if self.deck.gone_over() {
+            if let Some(place) = coming {
+                self.now_playing(place);
+            }
+            return;
+        }
+        let Some(path) = path else {
+            return;
+        };
+        self.tags.want_next(path);
+        if self.deck.wants_next()
+            && let Some(Tag::Sound { duration, .. }) = self.tags.get(path)
+        {
+            let title = self.tags.title(path).into_owned();
+            self.deck.line_up(path, title, *duration);
         }
     }
 
@@ -1483,6 +1616,7 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
         paused: false,
         volume: options.volume,
         loaded: None,
+        lined_up: LinedUp::Nothing,
     };
     notes.extend(start.said.iter().cloned());
     let places = Places::from_env();
@@ -1604,6 +1738,7 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
         if player.collect_tags() {
             stale = true;
         }
+        player.follow();
         match player.deck.audio.failure() {
             Some(Failure::Device(reason)) => {
                 player
@@ -1736,6 +1871,7 @@ mod tests {
 
     /// Tags made up from the name of a file: it is called by its name in capitals and is a
     /// hundred seconds long, unless the name starts with `bad`: that one cannot be played.
+    /// One whose name starts with `endless` does not say how long it is.
     fn made_up(path: &Path) -> Tag {
         let name = tags::stem(path);
         if name.starts_with("bad") {
@@ -1743,7 +1879,7 @@ mod tests {
         }
         Tag::Sound {
             title: Some(name.to_uppercase()),
-            duration: Some(100.0),
+            duration: (!name.starts_with("endless")).then_some(100.0),
         }
     }
 
@@ -1758,6 +1894,7 @@ mod tests {
             paused: false,
             volume: 100,
             loaded: None,
+            lined_up: LinedUp::Nothing,
         };
         let tracks = names
             .iter()
@@ -1778,6 +1915,31 @@ mod tests {
 
     fn news(player: &Player) -> Option<&str> {
         player.news.as_ref().map(|(news, _)| news.as_str())
+    }
+
+    /// The title of the file that is lined up to follow the loaded one.
+    fn lined_up(player: &Player) -> Option<&str> {
+        match &player.deck.lined_up {
+            LinedUp::File(next) => Some(next.title.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Have the tags of every file in the playlist in, as the readers would by and by.
+    fn read_tags(player: &mut Player) {
+        for path in player.list.tracks().to_vec() {
+            player.tags.get_now(&path);
+        }
+    }
+
+    /// A player with these files and their tags, in which the first has played for 96 of
+    /// its 100 seconds.
+    fn near_the_end(names: &[&str]) -> Player {
+        let mut player = player(names);
+        read_tags(&mut player);
+        player.play(0);
+        player.deck.clock.seek(96.0);
+        player
     }
 
     #[test]
@@ -1957,6 +2119,236 @@ mod tests {
         player.give_up_on_playing();
         assert_eq!(player.list.playing(), None);
         assert_eq!(player.skipped, 3);
+    }
+
+    #[test]
+    fn near_its_end_a_file_has_the_next_lined_up_and_the_player_goes_over_with_the_sound() {
+        let mut player = player(&["a", "b", "c"]);
+        read_tags(&mut player);
+        player.play(0);
+        player.follow();
+        assert_eq!(lined_up(&player), None, "the end is a long way off");
+
+        player.deck.clock.seek(96.0);
+        player.follow();
+        assert_eq!(lined_up(&player), Some("B"));
+        assert_eq!(loaded(&player), Some("A"));
+        player.take_changed();
+
+        // The sound device is handed the first of the next file while the last of this one
+        // is still to be heard.
+        player.deck.audio.hand_over(100.0);
+        player.deck.clock.seek(99.98);
+        player.follow();
+        assert_eq!(loaded(&player), Some("A"));
+        assert_eq!(player.list.playing(), Some(0));
+        assert!(!player.take_changed());
+
+        player.deck.clock.seek(100.01);
+        player.follow();
+        assert_eq!(loaded(&player), Some("B"));
+        assert_eq!(player.list.playing(), Some(1));
+        assert_eq!(
+            player.scroll.cursor, 1,
+            "the cursor was on the file that played"
+        );
+        let position = player.deck.position();
+        assert!((0.01..1.0).contains(&position), "at {position}");
+        assert_eq!(player.heard.len(), 2);
+        assert_eq!(lined_up(&player), None);
+        assert!(player.take_changed(), "the screen has to show it");
+
+        // And so on down the list, to the last file, which has nothing after it.
+        player.move_cursor(-1);
+        player.deck.clock.seek(97.0);
+        player.follow();
+        assert_eq!(lined_up(&player), Some("C"));
+        player.deck.audio.hand_over(100.0);
+        player.deck.clock.seek(100.0);
+        player.follow();
+        assert_eq!(loaded(&player), Some("C"));
+        assert_eq!(player.list.playing(), Some(2));
+        assert_eq!(player.scroll.cursor, 0, "the cursor had been moved off it");
+        player.deck.clock.seek(97.0);
+        player.follow();
+        assert_eq!(lined_up(&player), None);
+        assert_eq!(player.heard.len(), 3);
+    }
+
+    #[test]
+    fn a_pause_holds_through_the_change_of_file() {
+        let mut player = near_the_end(&["a", "b"]);
+        player.follow();
+        player.deck.audio.hand_over(100.0);
+        // Paused in the moment between the last of one file and the first of the next.
+        player.deck.clock.seek(100.0);
+        player.toggle();
+        player.follow();
+        assert_eq!(loaded(&player), Some("B"));
+        assert!(player.deck.paused);
+        let position = player.deck.position();
+        assert!(position < 0.01, "at {position}");
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(player.deck.position(), position, "the clock ran on");
+    }
+
+    #[test]
+    fn what_is_lined_up_is_let_go_of_when_something_else_comes_next() {
+        let mut player = near_the_end(&["a", "b", "c", "d"]);
+        player.follow();
+        assert_eq!(lined_up(&player), Some("B"));
+
+        // It is removed, and the file after it comes next now.
+        player.move_cursor(1);
+        player.remove_under_cursor();
+        player.follow();
+        assert_eq!(lined_up(&player), None);
+        player.follow();
+        assert_eq!(lined_up(&player), Some("C"));
+
+        // That one is moved down a place, past the last.
+        player.shift_under_cursor(true);
+        assert_eq!(names(&player), ["a", "d", "c"]);
+        player.follow();
+        player.follow();
+        assert_eq!(lined_up(&player), Some("D"));
+
+        // A filter leaves it out, and the file that plays as well.
+        type_filter(&mut player, "c");
+        player.follow();
+        player.follow();
+        assert_eq!(lined_up(&player), Some("C"));
+        player.end_filter();
+        player.follow();
+        player.follow();
+        assert_eq!(lined_up(&player), Some("D"));
+
+        // A seek starts the sound afresh, and here it goes too far back for the end to
+        // be near.
+        player.deck.seek_by(-50.0);
+        assert_eq!(lined_up(&player), None);
+        player.follow();
+        assert_eq!(lined_up(&player), None);
+
+        // So does going on to another file by hand.
+        player.deck.clock.seek(96.0);
+        player.follow();
+        assert_eq!(lined_up(&player), Some("D"));
+        assert!(player.next());
+        assert_eq!(loaded(&player), Some("D"));
+        assert_eq!(lined_up(&player), None);
+        player.follow();
+        assert_eq!(lined_up(&player), None);
+
+        // And stopping.
+        player.deck.clock.seek(96.0);
+        player.follow();
+        assert_eq!(lined_up(&player), Some("C"));
+        player.stop();
+        assert_eq!(lined_up(&player), None);
+        player.follow();
+        assert_eq!(lined_up(&player), None);
+    }
+
+    #[test]
+    fn a_file_is_lined_up_only_if_its_tags_are_in_and_say_it_will_play() {
+        let mut player = player(&["a", "b", "bad", "d"]);
+        // Playing a file reads its tags, and those of no other.
+        player.play(0);
+        player.deck.clock.seek(96.0);
+        player.follow();
+        assert_eq!(lined_up(&player), None, "nobody has read the tags of b");
+        // It starts when the file before it has ended, as it always did.
+        player.go_on();
+        assert_eq!(loaded(&player), Some("B"));
+
+        read_tags(&mut player);
+        player.deck.clock.seek(96.0);
+        player.follow();
+        assert_eq!(lined_up(&player), None, "the file after b will not play");
+        player.go_on();
+        assert_eq!(loaded(&player), Some("D"));
+        assert_eq!(player.skipped, 1);
+    }
+
+    #[test]
+    fn a_file_that_does_not_say_how_long_it_is_has_the_next_lined_up_once_it_is_decoded() {
+        let mut player = player(&["endless", "b"]);
+        read_tags(&mut player);
+        player.play(0);
+        player.deck.clock.seek(500.0);
+        player.follow();
+        assert_eq!(lined_up(&player), None);
+        player.deck.audio.pretend_decoded();
+        player.follow();
+        assert_eq!(lined_up(&player), Some("B"));
+    }
+
+    #[test]
+    fn with_a_filter_on_the_next_file_that_shows_is_the_one_lined_up() {
+        let mut player = player(&["apple", "berry", "apricot"]);
+        read_tags(&mut player);
+        type_filter(&mut player, "ap");
+        assert_eq!(showing(&player), ["apple", "apricot"]);
+        player.play(0);
+        player.deck.clock.seek(96.0);
+        player.follow();
+        assert_eq!(lined_up(&player), Some("APRICOT"));
+
+        player.deck.audio.hand_over(100.0);
+        player.deck.clock.seek(100.5);
+        player.follow();
+        assert_eq!(loaded(&player), Some("APRICOT"));
+        assert_eq!(player.list.playing(), Some(2));
+        assert_eq!(player.scroll.cursor, 1, "its line in what shows");
+    }
+
+    #[test]
+    fn a_file_whose_sound_has_begun_cannot_be_let_go_of_and_gives_way_to_what_comes_next() {
+        let mut player = near_the_end(&["a", "b", "c"]);
+        player.follow();
+        assert_eq!(lined_up(&player), Some("B"));
+        // The sound device has the first of b, and b is removed before that is heard.
+        player.deck.audio.hand_over(100.0);
+        player.move_cursor(1);
+        player.remove_under_cursor();
+        player.follow();
+        assert_eq!(loaded(&player), Some("C"));
+        assert_eq!(player.list.playing(), Some(1));
+        assert_eq!(lined_up(&player), None);
+        let position = player.deck.position();
+        assert!(position < 1.0, "at {position}");
+
+        // With nothing after it, the playing stops there.
+        let mut player = near_the_end(&["a", "b"]);
+        player.follow();
+        player.deck.audio.hand_over(100.0);
+        player.move_cursor(1);
+        player.remove_under_cursor();
+        player.follow();
+        assert_eq!(loaded(&player), None);
+        assert_eq!(player.list.playing(), None);
+        assert_eq!(lined_up(&player), None);
+    }
+
+    #[test]
+    fn lining_up_that_fails_is_not_tried_again_for_the_same_file() {
+        let mut player = near_the_end(&["a", "b"]);
+        player.follow();
+        // The sound has gone over and the clock has not: the output takes no other file
+        // then, as it would not if ffmpeg could not be started.
+        player.deck.audio.hand_over(100.0);
+        player.deck.lined_up = LinedUp::Nothing;
+        assert!(player.deck.wants_next());
+        player.follow();
+        assert!(matches!(player.deck.lined_up, LinedUp::GivenUp));
+        assert!(!player.deck.wants_next());
+        player.follow();
+        assert!(matches!(player.deck.lined_up, LinedUp::GivenUp));
+
+        // Another file starts with a clean sheet.
+        player.play(1);
+        assert!(matches!(player.deck.lined_up, LinedUp::Nothing));
     }
 
     /// A player whose home folder is `scratch`, with music in it to find.
