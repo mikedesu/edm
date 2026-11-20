@@ -69,22 +69,25 @@ Options:
       --stats           Show the frame rate while playing
   -h, --help            Print this help
 
-Keys: q quit, space pause, s stats
-With music: space start and stop the sound, n next file, p previous file,
-            left and right seek, - and + volume, tab to the visual and back
-In the playlist: up and down or j and k move, page up, page down, home and end
-            too, enter play the file under the cursor, a add music from the
-            folders on disk, which enter does too while the playlist is empty,
-            d remove the file under the cursor, J and K move it down and up,
-            / show only the files with what is typed then in their title or
-            path, where enter keeps that filter and escape ends it,
-            w save the playlist under a name, o open a saved one
-Adding music: up and down move, right go into a folder or mark a file, left go
-            back out, m mark a file or a whole folder, enter add what is
-            marked, or what is under the cursor when nothing is, escape leave
-In a visual: v next visual, a let the visual change by itself,
-            up and down volume, i keep the bar up, escape back to the playlist
+Keys while a video plays: q quit, space pause, s show the frame rate
+Keys while music plays: ? lists them all, and they are these.
 ";
+
+/// The help: how to start the program, and then what the keys of the music player do, from
+/// the same list the player itself shows.
+fn usage() -> String {
+    let mut usage = String::from(USAGE);
+    for (place, keys) in music::KEYS {
+        usage += &format!("\n{place}:\n");
+        for (key, does) in *keys {
+            // The names of keys are padded by hand: an arrow is one column wide and
+            // three bytes long.
+            let pad = 12usize.saturating_sub(key.chars().count());
+            usage += &format!("  {key}{}  {does}\n", " ".repeat(pad));
+        }
+    }
+    usage
+}
 
 /// Cell proportions assumed when the terminal does not report pixel sizes.
 const DEFAULT_CELL_PX: (u32, u32) = (1, 2);
@@ -732,11 +735,11 @@ fn main() -> ExitCode {
     let options = match parse_args(env::args().skip(1)) {
         Ok(Some(options)) => options,
         Ok(None) => {
-            print!("{USAGE}");
+            print!("{}", usage());
             return ExitCode::SUCCESS;
         }
         Err(e) => {
-            eprintln!("demors: {e}\n\n{USAGE}");
+            eprintln!("demors: {e}\n\n{}", usage());
             return ExitCode::from(2);
         }
     };
@@ -867,6 +870,27 @@ mod tests {
             unknown.starts_with("unknown visual 'lasers'; there are bars, vortex, scope, fall"),
             "{unknown}"
         );
+    }
+
+    #[test]
+    fn the_help_lists_the_keys_of_the_music_player() {
+        let usage = usage();
+        assert!(usage.starts_with("Play a video"));
+        for (place, keys) in music::KEYS {
+            assert!(usage.contains(&format!("\n{place}:\n")), "{place}");
+            for (key, does) in *keys {
+                assert!(usage.contains(does), "{key} is not explained");
+            }
+        }
+        assert!(usage.contains("\n  space         start and stop the sound\n"));
+        assert!(
+            usage.contains("\n  ← →           "),
+            "an arrow is one column wide"
+        );
+        // Nothing runs past the edge of a terminal of the usual width.
+        for line in usage.lines() {
+            assert!(line.chars().count() <= 84, "too long: {line}");
+        }
     }
 
     #[test]

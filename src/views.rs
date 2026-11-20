@@ -313,6 +313,47 @@ pub fn draw_lines(
     }
 }
 
+/// A line of the screen that lists the keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelpLine<'a> {
+    /// Where the keys under it do what they do.
+    Title(&'a str),
+    /// A key, and what it does.
+    Key(&'a str, &'a str),
+    Blank,
+}
+
+/// How wide the names of keys are set, in columns, on the screen that lists them.
+const KEY_WIDTH: usize = 12;
+
+/// Draw the list of keys from line `top` of it on, its columns side by side.
+pub fn draw_help(term: &mut Term, frame: &Frame, columns: &[Vec<HelpLine>], top: usize) {
+    let (first, height) = frame.list;
+    let (cols, _) = term.size();
+    let width = cols / columns.len().max(1) as u32;
+    for (column, lines) in columns.iter().enumerate() {
+        let x = column as u32 * width;
+        let room = width as usize;
+        for (row, line) in lines.iter().skip(top).take(height as usize).enumerate() {
+            let y = first + row as u32;
+            match line {
+                HelpLine::Title(place) => {
+                    term.text(x, y, &term::fit(&format!(" {place}"), room), PLAYED, GROUND);
+                }
+                HelpLine::Key(key, does) => {
+                    // Padded by hand: an arrow is one column wide and three bytes long.
+                    let pad = KEY_WIDTH.saturating_sub(term::columns(key));
+                    let key = format!("   {key}{}", " ".repeat(pad));
+                    let taken = term.text(x, y, &term::fit(&key, room), TITLE, GROUND);
+                    let room = room.saturating_sub(taken as usize + 1);
+                    term.text(x + taken, y, &term::fit(does, room), DETAIL, GROUND);
+                }
+                HelpLine::Blank => {}
+            }
+        }
+    }
+}
+
 /// Write `lines` in the middle of where the list goes.
 fn draw_centred(term: &mut Term, frame: &Frame, lines: &[&str]) {
     let (first, height) = frame.list;

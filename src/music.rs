@@ -17,7 +17,7 @@ use crate::library::{self, Places, Saved};
 use crate::playlist::{self, Playlist, Scroll};
 use crate::tags::{self, Tag, Tags};
 use crate::term::{Blitter, Key, PanelId, Term};
-use crate::views::{self, Bar, Frame, Note};
+use crate::views::{self, Bar, Frame, HelpLine, Note};
 use crate::{DEFAULT_CELL_PX, IDLE_POLL, Options, Result};
 
 /// Pictures drawn each second, unless `--fps` asks for fewer.
@@ -44,20 +44,79 @@ const LIST_PERIOD: Duration = Duration::from_millis(100);
 /// The most files that the report at the end names as skipped. The rest are counted.
 const SKIPS_NAMED: usize = 12;
 
-/// What the keys do while the playlist is showing, for the note line.
+/// What every key does, by where it does it: for the screen that lists the keys, and for
+/// the help on the command line.
+pub const KEYS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Anywhere",
+        &[
+            ("space", "start and stop the sound"),
+            ("n  p", "next file, previous file"),
+            ("← →", "seek back and forward"),
+            ("-  +", "volume down, up"),
+            ("tab", "show a visual, and the playlist again"),
+            ("?", "list these keys"),
+            ("q", "quit"),
+        ],
+    ),
+    (
+        "In the playlist",
+        &[
+            ("↑ ↓  j k", "move, as page up, page down, home and end do"),
+            ("enter", "play the file under the cursor"),
+            ("a", "add music from the folders on disk"),
+            ("d", "remove the file under the cursor"),
+            ("J  K", "move it down, up"),
+            ("/", "show only files with what is typed in title or path"),
+            ("esc", "end the filter"),
+            ("w", "save the playlist under a name"),
+            ("o", "open a saved playlist"),
+        ],
+    ),
+    (
+        "Adding music",
+        &[
+            ("↑ ↓", "move"),
+            ("→", "go into a folder, or mark a file"),
+            ("←", "go back out of the folder"),
+            ("m", "mark a file, or a folder with all that is in it"),
+            ("enter", "add what is marked, or else what the cursor is on"),
+            ("esc", "leave without adding"),
+        ],
+    ),
+    (
+        "In a visual",
+        &[
+            ("v", "next visual"),
+            ("a", "let the visual change by itself"),
+            ("↑ ↓", "volume up, down"),
+            ("i", "keep the bar with the title up"),
+            ("s", "show the frame rate"),
+            ("esc", "back to the playlist"),
+        ],
+    ),
+];
+
+/// The narrowest terminal that shows the keys in two columns side by side: twice the
+/// longest line of them.
+const TWO_COLUMNS_FROM: u32 = 140;
+
+/// What the keys do while the playlist is showing, for the note line: the ones wanted
+/// most, since the line is short. The rest are a key away.
 const LIST_KEYS: &[(&str, &str)] = &[
     ("enter", "play"),
     ("space", "pause"),
     ("a", "add"),
-    ("d", "remove"),
-    ("J K", "move"),
     ("/", "filter"),
     ("w", "save"),
     ("o", "open"),
     ("tab", "visual"),
-    ("- +", "volume"),
+    ("?", "keys"),
     ("q", "quit"),
 ];
+
+/// What the keys do while the list of keys is up.
+const HELP_KEYS: &[(&str, &str)] = &[("any key", "back")];
 
 /// What the keys do while the saved playlists are up.
 const PICKER_KEYS: &[(&str, &str)] = &[("↑ ↓", "move"), ("enter", "open"), ("esc", "leave")];
@@ -251,6 +310,9 @@ struct Player {
     visual: bool,
     /// What lies over the playlist and takes the keys, if anything does.
     over: Over,
+    /// The list of keys is up, over everything else, scrolled this far. Whatever was up
+    /// when it was asked for is still there when it goes.
+    help: Option<usize>,
     places: Places,
     /// It has been noted that the folder of the browser could not be remembered.
     forgetful: bool,
@@ -283,6 +345,7 @@ impl Player {
             changed: true,
             visual: false,
             over: Over::Nothing,
+            help: None,
             places,
             forgetful: false,
         }
@@ -290,6 +353,9 @@ impl Player {
 
     /// What fills the terminal and takes the keys.
     fn at(&self) -> At {
+        if self.help.is_some() {
+            return At::Help;
+        }
         match (&self.over, self.visual) {
             (Over::Browser(_), _) => At::Browser,
             (Over::Filter, _) => At::Filter,
@@ -298,6 +364,25 @@ impl Player {
             (Over::Nothing, true) => At::Visual,
             (Over::Nothing, false) => At::List,
         }
+    }
+
+    /// Hand a key to the list of keys. Returns `false` if it is not up. While it is, the
+    /// keys that move through a list move through it, and any other key puts it away and
+    /// does nothing else, whatever it does elsewhere.
+    fn help_key(&mut self, key: Key) -> bool {
+        let Some(top) = &mut self.help else {
+            return false;
+        };
+        match key {
+            Key::Up | Key::Char('k') => *top = top.saturating_sub(1),
+            Key::Down | Key::Char('j') => *top += 1,
+            Key::PageUp => *top = top.saturating_sub(self.page),
+            Key::PageDown => *top += self.page,
+            Key::Home => *top = 0,
+            _ => self.help = None,
+        }
+        self.changed = true;
+        true
     }
 
     /// Bring up the browser, in the folder it was last in.
@@ -1049,6 +1134,59 @@ fn draw_picker(term: &mut Term, bar: PanelId, player: &mut Player) {
     }
 }
 
+/// The keys set out for a terminal of `cols` columns: in one column, or in two side by side
+/// where there is room, with what is used most on the left.
+fn help_columns(cols: u32) -> Vec<Vec<HelpLine<'static>>> {
+    let set_out = |places: &'static [(&str, &[(&str, &str)])]| {
+        let mut lines = Vec::new();
+        for (place, keys) in places {
+            if !lines.is_empty() {
+                lines.push(HelpLine::Blank);
+            }
+            lines.push(HelpLine::Title(place));
+            lines.extend(keys.iter().map(|(key, does)| HelpLine::Key(key, does)));
+        }
+        lines
+    };
+    if cols >= TWO_COLUMNS_FROM {
+        let (left, right) = KEYS.split_at(KEYS.len() / 2);
+        vec![set_out(left), set_out(right)]
+    } else {
+        vec![set_out(KEYS)]
+    }
+}
+
+/// Draw the list of keys and everything around it.
+fn draw_help(term: &mut Term, bar: PanelId, player: &mut Player) {
+    let (cols, rows) = term.size();
+    let frame = Frame::of(rows);
+    player.page = frame.list.1 as usize;
+    let columns = help_columns(cols);
+    // It scrolls no further than it takes to show its last line.
+    let longest = columns.iter().map(Vec::len).max().unwrap_or(0);
+    let top = player
+        .help
+        .unwrap_or(0)
+        .min(longest.saturating_sub(player.page));
+    player.help = Some(top);
+
+    term.erase();
+    let more = if longest > player.page {
+        "↑ ↓ show the rest"
+    } else {
+        ""
+    };
+    views::draw_heading(term, &frame, "keys", None, more);
+    views::draw_help(term, &frame, &columns, top);
+    views::draw_note(term, &frame, &Note::Keys(HELP_KEYS));
+    if frame.bar {
+        let details = format!("vol {}", player.deck.volume);
+        views::draw_bar(term, bar, &player.deck.bar(&details));
+    } else {
+        term.hide_panel(bar);
+    }
+}
+
 /// What comes after the time in the bar while a visual shows: the volume, the visual, and
 /// the place in the playlist of the file that is playing.
 fn visual_details(player: &Player, visual: &str) -> String {
@@ -1099,6 +1237,8 @@ enum At {
     Save,
     /// The saved playlists, over the playlist.
     Picker,
+    /// The list of keys, over everything.
+    Help,
 }
 
 /// Changes the visual by itself. Each one is shown for a time, and the change is then held
@@ -1398,7 +1538,8 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
             bar_until = Instant::now() + BAR_LINGER;
             // The browser has first say: the arrows that seek elsewhere go through the
             // folders there.
-            let taken = player.browser_key(key)
+            let taken = player.help_key(key)
+                || player.browser_key(key)
                 || player.filter_key(key)
                 || player.save_key(key)
                 || player.picker_key(key);
@@ -1417,6 +1558,7 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
                 (Key::Right, _) => player.deck.seek_by(SEEK_STEP),
                 (Key::Char('+' | '='), _) => player.deck.change_volume(true),
                 (Key::Char('-' | '_'), _) => player.deck.change_volume(false),
+                (Key::Char('?'), _) => player.help = Some(0),
                 (Key::Tab, At::List) => {
                     player.visual = true;
                     afresh = true;
@@ -1480,7 +1622,7 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
         let paused = player.deck.paused;
         let at = player.at();
         match at {
-            At::List | At::Browser | At::Filter | At::Save | At::Picker => {
+            At::List | At::Browser | At::Filter | At::Save | At::Picker | At::Help => {
                 // The time in the bar moves on while a file plays. Nothing else changes by
                 // itself.
                 let moving = player.deck.loaded.is_some() && !paused;
@@ -1488,6 +1630,7 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
                     match at {
                         At::Browser => draw_browser(&mut term, bar, &mut player),
                         At::Picker => draw_picker(&mut term, bar, &mut player),
+                        At::Help => draw_help(&mut term, bar, &mut player),
                         _ => draw_playlist(&mut term, bar, &mut player),
                     }
                     term.render()?;
@@ -2450,6 +2593,72 @@ mod tests {
         // It is there to be filled: Enter brings up the folders, as in any empty playlist.
         player.enter();
         assert_eq!(player.at(), At::Browser);
+    }
+
+    #[test]
+    fn the_list_of_keys_goes_over_anything_and_any_key_puts_it_away() {
+        let scratch = Scratch::new();
+        let mut player = player_at_home(&scratch, &["a"]);
+        assert!(!player.help_key(Key::Char('x')), "it is not up yet");
+        // Over the browser, with a mark made in it.
+        player.open_browser();
+        keys(&mut player, &[Key::Right, Key::Right]);
+        player.help = Some(0);
+        assert_eq!(player.at(), At::Help);
+        // The keys that move through a list move through it.
+        player.page = 5;
+        for key in [Key::Down, Key::PageDown, Key::Up, Key::Char('j')] {
+            assert!(player.help_key(key));
+        }
+        assert_eq!(player.help, Some(6));
+        assert!(player.help_key(Key::Home));
+        assert!(player.help_key(Key::PageUp));
+        assert_eq!(player.help, Some(0));
+        // Any other key puts it away and does nothing else: not even q quits from here.
+        assert!(player.help_key(Key::Char('q')));
+        assert_eq!(player.at(), At::Browser);
+        let Over::Browser(browser) = &player.over else {
+            panic!("the browser is gone");
+        };
+        assert_eq!(browser.marked().len(), 1, "the mark was lost");
+        // Over a visual, it goes back to the visual.
+        player.close_browser();
+        player.visual = true;
+        player.help = Some(0);
+        assert_eq!(player.at(), At::Help);
+        player.help_key(Key::Escape);
+        assert_eq!(player.at(), At::Visual);
+    }
+
+    #[test]
+    fn the_keys_are_set_out_in_one_column_or_two() {
+        let narrow = help_columns(80);
+        assert_eq!(narrow.len(), 1);
+        let wide = help_columns(190);
+        assert_eq!(wide.len(), 2);
+        // Every key is in both, and the same number of them.
+        let count = |columns: &[Vec<HelpLine>]| -> usize {
+            let lines = columns.iter().flatten();
+            lines
+                .filter(|line| matches!(line, HelpLine::Key(..)))
+                .count()
+        };
+        let keys: usize = KEYS.iter().map(|(_, keys)| keys.len()).sum();
+        assert_eq!(count(&narrow), keys);
+        assert_eq!(count(&wide), keys);
+        // A column starts with where its keys are for, and has no empty line at its ends.
+        for column in narrow.iter().chain(&wide) {
+            assert!(matches!(column[0], HelpLine::Title(_)));
+            assert_ne!(column.last(), Some(&HelpLine::Blank));
+        }
+        // No line is longer than half of the narrowest terminal with two columns.
+        for (_, keys) in KEYS {
+            for (key, does) in *keys {
+                let long = 3 + 12 + does.chars().count();
+                assert!(key.chars().count() <= 12, "{key}");
+                assert!(long as u32 * 2 <= TWO_COLUMNS_FROM, "{key}: {does}");
+            }
+        }
     }
 
     #[test]
