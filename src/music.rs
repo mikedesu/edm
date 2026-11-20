@@ -1284,6 +1284,12 @@ impl Player {
                 // has a key each already.
                 MouseDid::Down(Button::Left) => Some(Key::Char('v')),
                 MouseDid::Down(Button::Right) => Some(Key::Escape),
+                // A button that went down on the playlist and comes up here, a key
+                // having brought the visual up meanwhile, holds nothing any more.
+                MouseDid::Up(Button::Left) => {
+                    self.grab = None;
+                    None
+                }
                 _ => None,
             };
         }
@@ -1510,6 +1516,11 @@ impl Player {
     /// Pull the file that the mouse holds at an edge of the playlist a line further, if
     /// it is time to. This is done every time round the loop.
     fn pull_along(&mut self) {
+        // Only while the playlist is what shows: a key may have put something over it
+        // with the button still down.
+        if self.at() != At::List {
+            return;
+        }
         if let Some(grab) = &mut self.grab
             && let Some(pull) = &mut grab.pull
             && pull.last.elapsed() >= PULL_PERIOD
@@ -3571,6 +3582,39 @@ mod tests {
         player.pull_along();
         assert_eq!(player.scroll.cursor, 10);
         assert_eq!(loaded(&player), None, "a file that was moved was played");
+    }
+
+    #[test]
+    fn a_file_is_pulled_no_further_once_something_else_shows() {
+        let names_of: Vec<String> = (0..40).map(|n| format!("file{n}")).collect();
+        let names_of: Vec<&str> = names_of.iter().map(String::as_str).collect();
+        let mut player = player(&names_of);
+        player.page = 10;
+        // A file is held at the lower edge, and a key brings up a visual.
+        mouse(&mut player, MouseDid::Down(Button::Left), 10, 6);
+        mouse(&mut player, MouseDid::Dragged(Button::Left), 10, 11);
+        assert!(player.grab.expect("held").pull.is_some());
+        player.visual = true;
+        let overdue = |player: &mut Player| {
+            let pull = player.grab.as_mut().expect("held").pull.as_mut();
+            pull.expect("pulled").last = Instant::now() - PULL_PERIOD;
+            player.pull_along();
+        };
+        overdue(&mut player);
+        assert_eq!(player.scroll.cursor, 4, "it went on behind the visual");
+        // The button comes up over the visual, and that is the end of it.
+        mouse(&mut player, MouseDid::Up(Button::Left), 10, 11);
+        assert_eq!(player.grab, None);
+        player.visual = false;
+        player.pull_along();
+        assert_eq!(player.scroll.cursor, 4);
+
+        // The same with the list of keys over the playlist.
+        mouse(&mut player, MouseDid::Down(Button::Left), 10, 6);
+        mouse(&mut player, MouseDid::Dragged(Button::Left), 10, 11);
+        player.help = Some(0);
+        overdue(&mut player);
+        assert_eq!(player.scroll.cursor, 4);
     }
 
     #[test]
