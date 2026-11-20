@@ -8,6 +8,7 @@ mod fall;
 mod fire;
 mod plasma;
 mod ridges;
+mod ring;
 mod scope;
 mod smoke;
 mod tunnel;
@@ -53,6 +54,7 @@ pub fn all() -> Vec<Box<dyn Effect>> {
         Box::new(tunnel::Tunnel::default()),
         Box::new(ridges::Ridges::default()),
         Box::new(burst::Burst::default()),
+        Box::new(ring::Ring::default()),
     ]
 }
 

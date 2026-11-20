@@ -45,7 +45,7 @@ Options:
                         Naming a set uses it even where it was not detected
   -e, --effect <NAME>   Visual that music starts with: bars, vortex, scope, fall,
                         fire, smoke, bars3d, whirlpool, plasma, tunnel,
-                        ridges or burst
+                        ridges, burst or ring
       --fps <N>         Draw at most N pictures per second
       --start <SECS>    Start this far into the first file
       --volume <0-100>  Sound volume in percent [default: 100]
