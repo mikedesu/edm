@@ -8,6 +8,7 @@ mod fire;
 mod scope;
 mod smoke;
 mod vortex;
+mod whirlpool;
 
 use crate::analysis::Analysis;
 use crate::canvas::Canvas;
@@ -42,6 +43,7 @@ pub fn all() -> Vec<Box<dyn Effect>> {
         Box::new(fire::Fire::default()),
         Box::new(smoke::Smoke::default()),
         Box::new(bars3d::Bars3d::default()),
+        Box::new(whirlpool::Whirlpool::default()),
     ]
 }
 
