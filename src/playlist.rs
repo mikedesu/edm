@@ -43,6 +43,39 @@ impl Playlist {
         first
     }
 
+    /// Take the file at place `index` out of the list, and return it. If it was the one
+    /// playing, no file of the list is playing after this: what comes of the sound is for
+    /// the caller to say.
+    pub fn remove(&mut self, index: usize) -> Option<PathBuf> {
+        if index >= self.tracks.len() {
+            return None;
+        }
+        self.playing = match self.playing {
+            Some(playing) if playing == index => None,
+            Some(playing) if playing > index => Some(playing - 1),
+            playing => playing,
+        };
+        Some(self.tracks.remove(index))
+    }
+
+    /// Move the file at place `index` one place down the list, or up it. Returns its new
+    /// place, or `None` if it is at the end of the list that way already. The file that is
+    /// playing goes on being the one playing, wherever it ends up.
+    pub fn shift(&mut self, index: usize, down: bool) -> Option<usize> {
+        let to = if down {
+            index.checked_add(1).filter(|&to| to < self.tracks.len())?
+        } else {
+            index.checked_sub(1).filter(|_| index < self.tracks.len())?
+        };
+        self.tracks.swap(index, to);
+        self.playing = match self.playing {
+            Some(playing) if playing == index => Some(to),
+            Some(playing) if playing == to => Some(index),
+            playing => playing,
+        };
+        Some(to)
+    }
+
     /// The place in the list of the file that is playing, if one is.
     pub fn playing(&self) -> Option<usize> {
         self.playing
@@ -52,6 +85,22 @@ impl Playlist {
     pub fn set_playing(&mut self, playing: Option<usize>) {
         self.playing = playing.filter(|&index| index < self.tracks.len());
     }
+}
+
+/// The words of a filter as it was typed, ready for [`matches`]: in small letters.
+pub fn filter_words(typed: &str) -> Vec<String> {
+    typed.split_whitespace().map(str::to_lowercase).collect()
+}
+
+/// Whether a file passes a filter: every word of the filter has to be somewhere in its
+/// title or its path, in capitals or not. The path counts so that the name of an album's
+/// folder finds its songs, and no words at all are a filter that everything passes.
+pub fn matches(words: &[String], title: &str, path: &Path) -> bool {
+    if words.is_empty() {
+        return true;
+    }
+    let text = format!("{title}\n{}", path.to_string_lossy()).to_lowercase();
+    words.iter().all(|word| text.contains(word.as_str()))
 }
 
 /// A place in a list that may be too long to show whole: the line the cursor is on, and the
@@ -139,6 +188,98 @@ mod tests {
         // A file can be in the list twice.
         assert_eq!(playlist.get(3), playlist.get(0));
         assert_eq!(playlist.add(Vec::new()), 4);
+    }
+
+    fn names(playlist: &Playlist) -> Vec<&str> {
+        let stems = playlist.tracks().iter().map(|path| path.file_stem());
+        stems.map(|stem| stem.unwrap().to_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn removing_a_file_keeps_track_of_the_one_playing() {
+        let mut playlist = list(5);
+        playlist.set_playing(Some(2));
+        // After it: nothing changes for the one playing.
+        assert_eq!(playlist.remove(4), Some(PathBuf::from("/m/4.mp3")));
+        assert_eq!(playlist.playing(), Some(2));
+        // Before it: it moves up a place with the rest.
+        assert_eq!(playlist.remove(0), Some(PathBuf::from("/m/0.mp3")));
+        assert_eq!(playlist.playing(), Some(1));
+        assert_eq!(names(&playlist), ["1", "2", "3"]);
+        // The one playing itself: then none of the list is.
+        assert_eq!(playlist.remove(1), Some(PathBuf::from("/m/2.mp3")));
+        assert_eq!(playlist.playing(), None);
+        assert_eq!(names(&playlist), ["1", "3"]);
+        // A place there is no file at.
+        assert_eq!(playlist.remove(2), None);
+        assert_eq!(playlist.len(), 2);
+        playlist.remove(0);
+        playlist.remove(0);
+        assert_eq!(playlist.remove(0), None);
+    }
+
+    #[test]
+    fn a_file_moves_a_place_at_a_time_and_stops_at_the_ends() {
+        let mut playlist = list(4);
+        assert_eq!(playlist.shift(1, true), Some(2));
+        assert_eq!(names(&playlist), ["0", "2", "1", "3"]);
+        assert_eq!(playlist.shift(2, true), Some(3));
+        assert_eq!(playlist.shift(3, true), None, "past the end of the list");
+        assert_eq!(names(&playlist), ["0", "2", "3", "1"]);
+        assert_eq!(playlist.shift(1, false), Some(0));
+        assert_eq!(playlist.shift(0, false), None, "past the start of the list");
+        assert_eq!(names(&playlist), ["2", "0", "3", "1"]);
+        // Places there is no file at.
+        assert_eq!(playlist.shift(4, false), None);
+        assert_eq!(playlist.shift(9, true), None);
+        assert_eq!(playlist.shift(usize::MAX, true), None);
+        assert_eq!(Playlist::default().shift(0, true), None);
+        assert_eq!(names(&playlist), ["2", "0", "3", "1"]);
+    }
+
+    #[test]
+    fn the_file_that_plays_is_the_same_one_wherever_it_is_moved() {
+        let mut playlist = list(3);
+        playlist.set_playing(Some(1));
+        // Moved itself.
+        playlist.shift(1, true);
+        assert_eq!(playlist.playing(), Some(2));
+        assert_eq!(playlist.get(2), Some(Path::new("/m/1.mp3")));
+        // Another one moved past it.
+        playlist.shift(1, true);
+        assert_eq!(playlist.playing(), Some(1));
+        assert_eq!(playlist.get(1), Some(Path::new("/m/1.mp3")));
+        // Two others changing places.
+        let mut playlist = list(4);
+        playlist.set_playing(Some(3));
+        playlist.shift(0, true);
+        assert_eq!(playlist.playing(), Some(3));
+    }
+
+    #[test]
+    fn a_filter_wants_every_word_somewhere_in_the_title_or_the_path() {
+        let path = Path::new("/music/Hackers OST/104 Voodoo People.flac");
+        let title = "The Prodigy - Voodoo People";
+        let passes = |typed: &str| matches(&filter_words(typed), title, path);
+        assert!(passes(""));
+        assert!(passes("   "));
+        assert!(passes("voodoo"));
+        assert!(passes("PRODIGY"));
+        assert!(passes("people prodigy"), "words in another order");
+        assert!(passes("hackers"), "the folder of the album");
+        assert!(passes("104"));
+        assert!(passes("vo pro ost"));
+        assert!(passes(".flac"));
+        assert!(!passes("orbital"));
+        assert!(!passes("voodoo orbital"), "one word of two is not enough");
+        assert!(!passes("voodoopeople"));
+    }
+
+    #[test]
+    fn a_filter_knows_capitals_in_other_alphabets_too() {
+        let words = filter_words("ÉTÉ  Über");
+        assert_eq!(words, ["été", "über"]);
+        assert!(matches(&words, "Un été ÜBER alles", Path::new("/m/x.mp3")));
     }
 
     #[test]

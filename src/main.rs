@@ -70,7 +70,10 @@ With music: space start and stop the sound, n next file, p previous file,
             left and right seek, - and + volume, tab to the visual and back
 In the playlist: up and down or j and k move, page up, page down, home and end
             too, enter play the file under the cursor, a add music from the
-            folders on disk, which enter does too while the playlist is empty
+            folders on disk, which enter does too while the playlist is empty,
+            d remove the file under the cursor, J and K move it down and up,
+            / show only the files with what is typed then in their title or
+            path, where enter keeps that filter and escape ends it
 Adding music: up and down move, right go into a folder or mark a file, left go
             back out, m mark a file or a whole folder, enter add what is
             marked, or what is under the cursor when nothing is, escape leave

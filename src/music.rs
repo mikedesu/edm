@@ -14,7 +14,7 @@ use crate::canvas::Canvas;
 use crate::clock::Clock;
 use crate::effects::{self, Scene};
 use crate::library::{self, Places};
-use crate::playlist::{Playlist, Scroll};
+use crate::playlist::{self, Playlist, Scroll};
 use crate::tags::{self, Tag, Tags};
 use crate::term::{Blitter, Key, PanelId, Term};
 use crate::views::{self, Bar, Frame, Note};
@@ -49,8 +49,22 @@ const LIST_KEYS: &[(&str, &str)] = &[
     ("enter", "play"),
     ("space", "pause"),
     ("a", "add"),
+    ("d", "remove"),
+    ("J K", "move"),
+    ("/", "filter"),
     ("tab", "visual"),
     ("- +", "volume"),
+    ("q", "quit"),
+];
+
+/// What the keys do while the playlist is showing with a filter on it.
+const FILTERED_KEYS: &[(&str, &str)] = &[
+    ("esc", "end the filter"),
+    ("enter", "play"),
+    ("space", "pause"),
+    ("d", "remove"),
+    ("/", "change the filter"),
+    ("tab", "visual"),
     ("q", "quit"),
 ];
 
@@ -68,6 +82,12 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
 const EMPTY_LIST: &[&str] = &[
     "The playlist is empty.",
     "Enter brings up the folders on disk, to add music from.",
+];
+
+/// What to say where the playlist would be when no file in it passes the filter.
+const NOTHING_PASSES: &[&str] = &[
+    "No file in the playlist has all of that in its title or its path.",
+    "Escape ends the filter.",
 ];
 
 /// What to say in the browser for a folder with nothing in it to show.
@@ -197,7 +217,12 @@ struct Player {
     deck: Deck,
     list: Playlist,
     tags: Tags,
-    /// Where the cursor is in the playlist.
+    /// What was typed to show only some of the playlist. Empty when all of it shows.
+    filter: String,
+    /// The places in the playlist of the files that pass the filter, in order. `None`
+    /// while there is no filter, and every file shows.
+    shown: Option<Vec<usize>>,
+    /// Where the cursor is in the playlist, counted in the lines that show.
     scroll: Scroll,
     /// Lines of the playlist that fit on screen, as of the last time it was drawn.
     page: usize,
@@ -233,6 +258,8 @@ impl Player {
             deck,
             list: Playlist::new(tracks),
             tags,
+            filter: String::new(),
+            shown: None,
             scroll: Scroll::default(),
             page: 0,
             heard: HashSet::new(),
@@ -251,6 +278,7 @@ impl Player {
     fn at(&self) -> At {
         match (&self.over, self.visual) {
             (Over::Browser(_), _) => At::Browser,
+            (Over::Filter, _) => At::Filter,
             (Over::Nothing, true) => At::Visual,
             (Over::Nothing, false) => At::List,
         }
@@ -330,9 +358,12 @@ impl Player {
     }
 
     /// Put `files` at the end of the playlist, with the cursor on the first of them. If
-    /// nothing is playing, the first of them that will play starts.
+    /// nothing is playing, the first of them that will play starts. A filter ends: what
+    /// was added is to be seen.
     fn add(&mut self, files: Vec<PathBuf>) {
         self.tags.want(files.iter().map(PathBuf::as_path));
+        self.filter.clear();
+        self.shown = None;
         let first = self.list.add(files);
         self.scroll.cursor = first;
         if self.deck.loaded.is_none() {
@@ -341,13 +372,152 @@ impl Player {
         self.changed = true;
     }
 
+    /// How many lines the playlist has on screen: one for each file, or with a filter on
+    /// one for each file that passes it.
+    fn rows(&self) -> usize {
+        self.shown.as_ref().map_or(self.list.len(), Vec::len)
+    }
+
+    /// The place in the playlist of the file on line `row`.
+    fn track_at(&self, row: usize) -> Option<usize> {
+        match &self.shown {
+            Some(shown) => shown.get(row).copied(),
+            None => (row < self.list.len()).then_some(row),
+        }
+    }
+
+    /// The line that the file at place `track` of the playlist is on, if it shows.
+    fn row_of(&self, track: usize) -> Option<usize> {
+        match &self.shown {
+            Some(shown) => shown.binary_search(&track).ok(),
+            None => (track < self.list.len()).then_some(track),
+        }
+    }
+
+    /// The place in the playlist of the file under the cursor.
+    fn under_cursor(&self) -> Option<usize> {
+        self.track_at(self.scroll.cursor)
+    }
+
+    /// Work out which files pass the filter as it stands.
+    fn sift(&mut self) {
+        let words = playlist::filter_words(&self.filter);
+        self.shown = (!words.is_empty()).then(|| {
+            let tracks = self.list.tracks().iter().enumerate();
+            let passing =
+                tracks.filter(|(_, path)| playlist::matches(&words, &self.tags.title(path), path));
+            passing.map(|(place, _)| place).collect()
+        });
+        self.changed = true;
+    }
+
+    /// Work out which files pass the filter after something other than the filter has
+    /// changed, and keep the cursor on the file it was on. If that file no longer shows,
+    /// the cursor goes to the next one that does.
+    fn sift_in_place(&mut self) {
+        let on = self.under_cursor();
+        self.sift();
+        self.scroll.cursor = match (on, &self.shown) {
+            (Some(track), Some(shown)) => shown.partition_point(|&place| place < track),
+            (Some(track), None) => track,
+            (None, _) => 0,
+        };
+        self.scroll.cursor = self.scroll.cursor.min(self.rows().saturating_sub(1));
+    }
+
+    /// End the filter, and show the whole playlist again with the cursor where it was.
+    fn end_filter(&mut self) {
+        self.over = Over::Nothing;
+        self.filter.clear();
+        self.sift_in_place();
+    }
+
+    /// Hand a key to the filter that is being typed. Returns `false` if none is. While one
+    /// is, every key is its own: `q` is a letter here and the space bar a space.
+    fn filter_key(&mut self, key: Key) -> bool {
+        if !matches!(self.over, Over::Filter) {
+            return false;
+        }
+        let page = self.page as isize;
+        match key {
+            // The list narrows with every letter, and the cursor goes to the first file
+            // that still shows.
+            Key::Char(typed) => {
+                self.filter.push(typed);
+                self.sift();
+                self.scroll = Scroll::default();
+            }
+            Key::Backspace => {
+                self.filter.pop();
+                self.sift();
+                self.scroll = Scroll::default();
+            }
+            // The filter stays, and the keys are the playlist's again.
+            Key::Enter => self.over = Over::Nothing,
+            Key::Escape => self.end_filter(),
+            Key::Up => self.move_cursor(-1),
+            Key::Down => self.move_cursor(1),
+            Key::PageUp => self.move_cursor(-page),
+            Key::PageDown => self.move_cursor(page),
+            _ => {}
+        }
+        self.changed = true;
+        true
+    }
+
+    /// Take in the tags that have been read since the last time. Returns whether there
+    /// were any. A title that has just come in may be one the filter was waiting for.
+    fn collect_tags(&mut self) -> bool {
+        let any = self.tags.collect();
+        if any && self.shown.is_some() {
+            self.sift_in_place();
+        }
+        any
+    }
+
+    /// Take the file under the cursor out of the playlist. If it was the one playing, the
+    /// next one plays in its place, and with none to come the playing stops.
+    fn remove_under_cursor(&mut self) {
+        let (row, Some(track)) = (self.scroll.cursor, self.under_cursor()) else {
+            return;
+        };
+        let was_playing = self.list.playing() == Some(track);
+        let Some(path) = self.list.remove(track) else {
+            return;
+        };
+        // Every file after it is a place further up now. The cursor stays on its line,
+        // where the next file has come to be.
+        self.sift();
+        self.scroll.cursor = row.min(self.rows().saturating_sub(1));
+        if was_playing && !self.start_from(track as isize, 1, 0.0) {
+            self.stop();
+        }
+        self.say(format!("removed {}", self.tags.title(&path)));
+    }
+
+    /// Move the file under the cursor one place down the playlist, or up it, and the
+    /// cursor with it.
+    fn shift_under_cursor(&mut self, down: bool) {
+        // With a filter on, the place next to a file is mostly one that does not show.
+        if self.shown.is_some() {
+            self.say(
+                "a file is moved with the whole playlist showing: escape ends the filter".into(),
+            );
+            return;
+        }
+        if let Some(to) = self.list.shift(self.scroll.cursor, down) {
+            self.scroll.cursor = to;
+            self.changed = true;
+        }
+    }
+
     /// Enter in the playlist: play the file under the cursor. In an empty playlist there
     /// is none, and the way to get one comes up.
     fn enter(&mut self) {
         if self.list.len() == 0 {
             self.open_browser();
-        } else {
-            self.play(self.scroll.cursor);
+        } else if let Some(track) = self.under_cursor() {
+            self.play(track);
         }
     }
 
@@ -373,8 +543,10 @@ impl Player {
             Ok(()) => {
                 // The cursor goes along with the file that is playing while it is on it.
                 let was = self.list.playing();
-                if was.is_none() || was == Some(self.scroll.cursor) {
-                    self.scroll.cursor = index;
+                if (was.is_none() || was == self.under_cursor())
+                    && let Some(row) = self.row_of(index)
+                {
+                    self.scroll.cursor = row;
                 }
                 self.list.set_playing(Some(index));
                 self.heard.insert(path);
@@ -390,11 +562,11 @@ impl Player {
 
     /// Start the nearest file that will play, trying `from` first and going on `step` files
     /// at a time. Only `from` itself starts at `at` seconds. Returns `false` when no file that
-    /// way will play.
+    /// way will play. With a filter on, only the files that show are played.
     fn start_from(&mut self, from: isize, step: isize, mut at: f64) -> bool {
         let mut index = from;
         while (0..self.list.len() as isize).contains(&index) {
-            if self.start(index as usize, at) {
+            if self.row_of(index as usize).is_some() && self.start(index as usize, at) {
                 return true;
             }
             index += step;
@@ -432,8 +604,8 @@ impl Player {
     fn toggle(&mut self) {
         if self.deck.loaded.is_some() {
             self.deck.set_paused(!self.deck.paused);
-        } else {
-            self.start_from(self.scroll.cursor as isize, 1, 0.0);
+        } else if let Some(track) = self.under_cursor() {
+            self.start_from(track as isize, 1, 0.0);
         }
     }
 
@@ -463,7 +635,8 @@ impl Player {
         }
         // The list has been played through. A cursor that came along with the playing goes
         // back to the top, where the space bar starts it all again.
-        if self.list.playing() == Some(self.scroll.cursor) {
+        let playing = self.list.playing();
+        if playing.is_some() && playing == self.under_cursor() {
             self.scroll.cursor = 0;
         }
         self.stop();
@@ -488,7 +661,7 @@ impl Player {
     }
 
     fn move_cursor(&mut self, by: isize) {
-        self.scroll.step(by, self.list.len());
+        self.scroll.step(by, self.rows());
     }
 
     /// Whether something on screen has gone out of date since this was last asked.
@@ -506,6 +679,10 @@ impl Player {
     /// file in it is known. Files that cannot be played count for no time.
     fn summary(&self) -> String {
         let tracks = self.list.tracks();
+        // With a filter on, how much of the list shows says more than how long all of it is.
+        if let Some(shown) = &self.shown {
+            return format!("{} of {}", shown.len(), count_of(tracks.len(), "file"));
+        }
         let mut summary = match tracks.len() {
             0 => return String::new(),
             1 => "1 file".to_string(),
@@ -531,26 +708,45 @@ fn draw_playlist(term: &mut Term, bar: PanelId, player: &mut Player) {
     let (_, rows) = term.size();
     let frame = Frame::of(rows);
     player.page = frame.list.1 as usize;
-    player.scroll.settle(player.list.len(), player.page);
+    player.scroll.settle(player.rows(), player.page);
     // The files on screen are the ones whose tags are wanted soonest.
-    let on_screen = player.list.tracks().iter();
-    let on_screen = on_screen.skip(player.scroll.top).take(player.page);
+    let (tracks, shown) = (player.list.tracks(), player.shown.as_deref());
+    let lines = player.scroll.top..player.scroll.top + player.page;
+    let on_screen = lines.filter_map(|row| match shown {
+        Some(shown) => tracks.get(*shown.get(row)?),
+        None => tracks.get(row),
+    });
     player.tags.want_first(on_screen.map(PathBuf::as_path));
 
     term.erase();
-    views::draw_heading(term, &frame, "playlist", None, &player.summary());
+    let filter = format!("/{}", player.filter);
+    let only = player.shown.is_some().then_some(filter.as_str());
+    views::draw_heading(term, &frame, "playlist", only, &player.summary());
     let list = views::List {
         tracks: player.list.tracks(),
+        shown: player.shown.as_deref(),
         tags: &player.tags,
         playing: player.list.playing(),
         paused: player.deck.paused,
         scroll: player.scroll,
-        empty: EMPTY_LIST,
+        empty: if player.shown.is_some() {
+            NOTHING_PASSES
+        } else {
+            EMPTY_LIST
+        },
     };
     views::draw_list(term, &frame, &list);
-    let note = match &player.news {
-        Some((news, _)) => Note::News(news),
-        None => Note::Keys(LIST_KEYS),
+    let passing = format!("{} of {}", player.rows(), player.list.len());
+    let note = match (&player.over, &player.news) {
+        // What is being typed is not to be covered by news.
+        (Over::Filter, _) => Note::Prompt {
+            label: "filter:",
+            typed: &player.filter,
+            hint: &passing,
+        },
+        (_, Some((news, _))) => Note::News(news),
+        (_, None) if player.shown.is_some() => Note::Keys(FILTERED_KEYS),
+        (_, None) => Note::Keys(LIST_KEYS),
     };
     views::draw_note(term, &frame, &note);
     if frame.bar {
@@ -623,6 +819,8 @@ enum Over {
     Nothing,
     /// The folders on disk, to add music from.
     Browser(Browser),
+    /// The filter of the playlist is being typed.
+    Filter,
 }
 
 /// What fills the terminal and takes the keys.
@@ -634,6 +832,8 @@ enum At {
     Visual,
     /// The folders on disk, over the playlist.
     Browser,
+    /// The playlist, with its filter being typed.
+    Filter,
 }
 
 /// Changes the visual by itself. Each one is shown for a time, and the change is then held
@@ -929,7 +1129,7 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
             bar_until = Instant::now() + BAR_LINGER;
             // The browser has first say: the arrows that seek elsewhere go through the
             // folders there.
-            if player.browser_key(key) {
+            if player.browser_key(key) || player.filter_key(key) {
                 continue;
             }
             match (key, player.at()) {
@@ -972,11 +1172,16 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
                 (Key::End | Key::Char('G'), At::List) => player.move_cursor(isize::MAX),
                 (Key::Enter, At::List) => player.enter(),
                 (Key::Char('a'), At::List) => player.open_browser(),
+                (Key::Char('d') | Key::Delete, At::List) => player.remove_under_cursor(),
+                (Key::Char('J'), At::List) => player.shift_under_cursor(true),
+                (Key::Char('K'), At::List) => player.shift_under_cursor(false),
+                (Key::Char('/'), At::List) => player.over = Over::Filter,
+                (Key::Escape, At::List) => player.end_filter(),
                 _ => {}
             }
         }
 
-        if player.tags.collect() {
+        if player.collect_tags() {
             stale = true;
         }
         match player.deck.audio.failure() {
@@ -1000,7 +1205,7 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
         let paused = player.deck.paused;
         let at = player.at();
         match at {
-            At::List | At::Browser => {
+            At::List | At::Browser | At::Filter => {
                 // The time in the bar moves on while a file plays. Nothing else changes by
                 // itself.
                 let moving = player.deck.loaded.is_some() && !paused;
@@ -1467,6 +1672,266 @@ mod tests {
         keys(&mut player, &[Key::Escape]);
         player.visual = true;
         assert_eq!(player.at(), At::Visual);
+    }
+
+    /// The names of the files in the playlist, in order.
+    fn names(player: &Player) -> Vec<String> {
+        let tracks = player.list.tracks().iter();
+        tracks.map(|path| tags::stem(path).into_owned()).collect()
+    }
+
+    /// The names of the files that show, in order.
+    fn showing(player: &Player) -> Vec<String> {
+        let places = (0..player.rows()).filter_map(|row| player.track_at(row));
+        let paths = places.filter_map(|place| player.list.get(place));
+        paths.map(|path| tags::stem(path).into_owned()).collect()
+    }
+
+    fn type_filter(player: &mut Player, typed: &str) {
+        player.over = Over::Filter;
+        for letter in typed.chars() {
+            assert!(player.filter_key(Key::Char(letter)));
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_removed_leaves_the_cursor_on_the_one_that_came_after() {
+        let mut player = player(&["a", "b", "c", "d"]);
+        player.start_from(0, 1, 0.0);
+        player.move_cursor(2);
+        player.remove_under_cursor();
+        assert_eq!(names(&player), ["a", "b", "d"]);
+        assert_eq!(player.under_cursor(), Some(2), "the cursor is not on d");
+        assert_eq!(loaded(&player), Some("A"), "what was playing was cut off");
+        assert_eq!(news(&player), Some("removed c"));
+        // The last line of the list: the cursor has to come up with the list.
+        player.remove_under_cursor();
+        assert_eq!(names(&player), ["a", "b"]);
+        assert_eq!(player.under_cursor(), Some(1));
+        // A file before the one playing: that one moves up and plays on.
+        player.play(1);
+        player.move_cursor(-1);
+        player.remove_under_cursor();
+        assert_eq!(names(&player), ["b"]);
+        assert_eq!(player.list.playing(), Some(0));
+        assert_eq!(loaded(&player), Some("B"));
+    }
+
+    #[test]
+    fn removing_the_file_that_plays_goes_on_to_the_next_that_will() {
+        let mut player = player(&["a", "b", "bad", "d"]);
+        player.play(1);
+        player.remove_under_cursor();
+        assert_eq!(names(&player), ["a", "bad", "d"]);
+        // The bad one that moved up into its place is passed over.
+        assert_eq!(loaded(&player), Some("D"));
+        assert_eq!(player.list.playing(), Some(2));
+        assert_eq!(
+            player.under_cursor(),
+            Some(2),
+            "the cursor did not go along"
+        );
+        // A pause is kept: the next one is loaded and waits.
+        player.toggle();
+        player.move_cursor(-2);
+        player.play(0);
+        player.toggle();
+        assert!(player.deck.paused);
+        player.remove_under_cursor();
+        assert_eq!(names(&player), ["bad", "d"]);
+        assert_eq!(loaded(&player), Some("D"));
+        assert!(player.deck.paused);
+        // The cursor went along to `d`. With that gone too there is nothing after it that
+        // will play, and the playing stops, pause and all.
+        player.remove_under_cursor();
+        assert_eq!(names(&player), ["bad"]);
+        assert_eq!(loaded(&player), None);
+        assert_eq!(player.list.playing(), None);
+        assert!(!player.deck.paused);
+    }
+
+    #[test]
+    fn removing_the_last_file_that_plays_stops_the_sound() {
+        let mut player = player(&["a", "b"]);
+        player.play(1);
+        player.remove_under_cursor();
+        assert_eq!(names(&player), ["a"]);
+        assert_eq!(player.list.playing(), None);
+        assert_eq!(loaded(&player), None);
+        // And the very last file of all.
+        player.play(0);
+        player.remove_under_cursor();
+        assert!(names(&player).is_empty());
+        assert_eq!(loaded(&player), None);
+        assert_eq!(player.under_cursor(), None);
+        // There is nothing left to remove, and nothing comes of trying.
+        player.remove_under_cursor();
+        player.shift_under_cursor(true);
+        assert_eq!(player.rows(), 0);
+    }
+
+    #[test]
+    fn a_file_is_moved_with_the_cursor_on_it_and_goes_on_playing() {
+        let mut player = player(&["a", "b", "c"]);
+        player.play(0);
+        player.shift_under_cursor(true);
+        assert_eq!(names(&player), ["b", "a", "c"]);
+        assert_eq!(player.scroll.cursor, 1);
+        assert_eq!(player.list.playing(), Some(1));
+        assert_eq!(loaded(&player), Some("A"));
+        player.shift_under_cursor(true);
+        player.shift_under_cursor(true);
+        assert_eq!(names(&player), ["b", "c", "a"], "past the end of the list");
+        assert_eq!(player.scroll.cursor, 2);
+        // What plays after it is what comes after it now: nothing.
+        assert!(!player.next());
+        player.shift_under_cursor(false);
+        assert_eq!(names(&player), ["b", "a", "c"]);
+        assert!(player.next());
+        assert_eq!(loaded(&player), Some("C"));
+    }
+
+    #[test]
+    fn typing_a_filter_narrows_the_playlist_with_every_letter() {
+        let mut player = player(&["voodoo people", "cowgirl", "open up", "people get ready"]);
+        player.move_cursor(2);
+        type_filter(&mut player, "peo");
+        assert_eq!(player.at(), At::Filter);
+        assert_eq!(showing(&player), ["voodoo people", "people get ready"]);
+        assert_eq!(
+            player.scroll.cursor, 0,
+            "the cursor is not on the first that passes"
+        );
+        assert_eq!(player.summary(), "2 of 4 files");
+        // A second word narrows it further, wherever in the name it is.
+        type_filter(&mut player, " voo");
+        assert_eq!(showing(&player), ["voodoo people"]);
+        // Taking letters back widens it again.
+        for _ in 0..4 {
+            player.filter_key(Key::Backspace);
+        }
+        assert_eq!(player.filter, "peo");
+        assert_eq!(showing(&player), ["voodoo people", "people get ready"]);
+        // Letters that are keys elsewhere are letters here.
+        type_filter(&mut player, "q d");
+        assert_eq!(player.filter, "peoq d");
+        assert!(showing(&player).is_empty());
+        assert_eq!(player.under_cursor(), None);
+        assert_eq!(
+            player.list.len(),
+            4,
+            "a letter of the filter removed a file"
+        );
+    }
+
+    #[test]
+    fn enter_keeps_the_filter_and_escape_ends_it() {
+        let mut player = player(&["a1", "b", "a2", "c", "a3"]);
+        type_filter(&mut player, "a");
+        player.filter_key(Key::Down);
+        player.filter_key(Key::Enter);
+        // The keys are the playlist's again, and the list stays narrowed.
+        assert_eq!(player.at(), At::List);
+        assert!(
+            !player.filter_key(Key::Char('x')),
+            "the filter is still taking keys"
+        );
+        assert_eq!(showing(&player), ["a1", "a2", "a3"]);
+        assert_eq!(player.under_cursor(), Some(2));
+        // Enter then plays what the cursor is on, as it does without a filter.
+        player.enter();
+        assert_eq!(loaded(&player), Some("A2"));
+        // Escape shows everything again, with the cursor on the file it was on.
+        player.end_filter();
+        assert_eq!(showing(&player).len(), 5);
+        assert_eq!(player.under_cursor(), Some(2));
+        assert_eq!(player.filter, "");
+        assert_eq!(player.summary(), "5 files");
+
+        // Escape while typing ends it too.
+        type_filter(&mut player, "zzz");
+        player.filter_key(Key::Escape);
+        assert_eq!(player.at(), At::List);
+        assert_eq!(showing(&player).len(), 5);
+        // And a filter of nothing but spaces is no filter.
+        type_filter(&mut player, "  ");
+        player.filter_key(Key::Enter);
+        assert_eq!(player.shown, None);
+    }
+
+    #[test]
+    fn with_a_filter_on_only_what_shows_is_played() {
+        let mut player = player(&["a1", "b", "a2", "c", "a3", "d"]);
+        player.start_from(1, 1, 0.0);
+        type_filter(&mut player, "a");
+        player.filter_key(Key::Enter);
+        // From `b`, which does not show, the next is the first after it that does.
+        assert!(player.next());
+        assert_eq!(loaded(&player), Some("A2"));
+        assert!(player.next());
+        assert_eq!(loaded(&player), Some("A3"));
+        assert!(!player.next(), "d does not show");
+        player.previous();
+        assert_eq!(loaded(&player), Some("A2"));
+        // The last that shows ends, and that is the end of the playing.
+        player.next();
+        player.go_on();
+        assert_eq!(loaded(&player), None);
+        // The space bar starts again from the cursor, among what shows.
+        player.toggle();
+        assert_eq!(loaded(&player), Some("A1"));
+        // With the filter gone the whole list plays again.
+        player.end_filter();
+        assert!(player.next());
+        assert_eq!(loaded(&player), Some("B"));
+    }
+
+    #[test]
+    fn a_file_is_removed_from_a_filtered_list_and_not_moved_in_one() {
+        let mut player = player(&["a1", "b", "a2", "c"]);
+        type_filter(&mut player, "a");
+        player.filter_key(Key::Enter);
+        player.move_cursor(1);
+        player.shift_under_cursor(false);
+        assert_eq!(names(&player), ["a1", "b", "a2", "c"]);
+        assert!(
+            news(&player)
+                .unwrap()
+                .starts_with("a file is moved with the whole")
+        );
+        // The file under the cursor goes, not the one on that line of the whole list.
+        player.remove_under_cursor();
+        assert_eq!(names(&player), ["a1", "b", "c"]);
+        assert_eq!(showing(&player), ["a1"]);
+        assert_eq!(player.under_cursor(), Some(0));
+    }
+
+    #[test]
+    fn a_title_that_comes_in_late_is_filtered_like_the_rest() {
+        let mut player = player(&["x", "y"]);
+        // Nothing is read yet: the files go by their names, in small letters.
+        type_filter(&mut player, "Y");
+        player.filter_key(Key::Enter);
+        assert_eq!(showing(&player), ["y"]);
+        // Once its tags are read, a file passes by its title too.
+        player
+            .tags
+            .set_bad(Path::new("/m/x.mp3"), "it is bad".into());
+        player.sift_in_place();
+        assert_eq!(showing(&player), ["y"]);
+        assert_eq!(player.under_cursor(), Some(1));
+    }
+
+    #[test]
+    fn adding_music_ends_a_filter_so_that_it_can_be_seen() {
+        let mut player = player(&["a", "b"]);
+        type_filter(&mut player, "b");
+        player.filter_key(Key::Enter);
+        player.add(vec!["/m/new.mp3".into()]);
+        assert_eq!(player.shown, None);
+        assert_eq!(player.filter, "");
+        assert_eq!(player.under_cursor(), Some(2));
+        assert_eq!(loaded(&player), Some("NEW"));
     }
 
     #[test]

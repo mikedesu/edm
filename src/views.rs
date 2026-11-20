@@ -144,6 +144,13 @@ pub enum Note<'a> {
     Keys(&'a [(&'a str, &'a str)]),
     /// Something that has just happened.
     News(&'a str),
+    /// Something that is being typed: what it is, what has been typed so far, and what
+    /// there is to say about that, which goes at the right edge.
+    Prompt {
+        label: &'a str,
+        typed: &'a str,
+        hint: &'a str,
+    },
 }
 
 /// Draw the note line.
@@ -160,18 +167,26 @@ pub fn draw_note(term: &mut Term, frame: &Frame, note: &Note) {
             }
         }
         Note::News(news) => line.put(&format!(" {news}"), TITLE),
+        Note::Prompt { label, typed, hint } => {
+            line.right(&format!("  {hint} "), DETAIL);
+            line.put(&format!(" {label} "), PLAYED);
+            // When there is more than fits, the end is what is being typed.
+            line.put_tail(&format!("{typed}█"), TITLE);
+        }
     }
 }
 
 /// The playlist as it is to be shown.
 pub struct List<'a> {
     pub tracks: &'a [PathBuf],
+    /// The places in `tracks` of the files to show, when not all of them are.
+    pub shown: Option<&'a [usize]>,
     pub tags: &'a Tags,
     /// The place in the list of the file that is playing, and whether it is paused.
     pub playing: Option<usize>,
     pub paused: bool,
     pub scroll: Scroll,
-    /// What to say in place of the list when it is empty.
+    /// What to say in place of the list when there is nothing in it to show.
     pub empty: &'a [&'a str],
 }
 
@@ -180,17 +195,23 @@ pub struct List<'a> {
 pub fn draw_list(term: &mut Term, frame: &Frame, list: &List) {
     let (first, height) = frame.list;
     let (cols, _) = term.size();
-    if list.tracks.is_empty() {
+    let lines = list.shown.map_or(list.tracks.len(), <[usize]>::len);
+    if lines == 0 {
         draw_centred(term, frame, list.empty);
         return;
     }
     let digits = list.tracks.len().to_string().len();
     for row in 0..height {
-        let index = list.scroll.top + row as usize;
-        let Some(path) = list.tracks.get(index) else {
+        let line = list.scroll.top + row as usize;
+        let index = match list.shown {
+            Some(shown) => shown.get(line).copied(),
+            None => Some(line),
+        };
+        let Some((index, path)) = index.and_then(|index| Some((index, list.tracks.get(index)?)))
+        else {
             break;
         };
-        let on_cursor = index == list.scroll.cursor;
+        let on_cursor = line == list.scroll.cursor;
         let playing = list.playing == Some(index);
         let bad = list.tags.bad(path);
         let (colour, lesser) = match (playing, bad.is_some(), on_cursor) {
