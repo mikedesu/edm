@@ -73,7 +73,9 @@ for _ in $(seq 1 500); do
     sleep 0.02
 done
 sleep "$settle"
-"${private_tmux[@]}" capture-pane -p -e -t shot >"$work/capture"
+# -N keeps the blank cells at the end of each line. They can have a background colour, and
+# without them a stretch of plain colour at the right edge would come out black.
+"${private_tmux[@]}" capture-pane -p -e -N -t shot >"$work/capture"
 
 if [ -e "$work/status" ]; then
     echo "the program exited before the capture" >&2

@@ -1,19 +1,26 @@
-//! demors: plays a video in the terminal as truecolour Unicode block glyphs.
+//! demors: plays video, and music with visuals, in the terminal as truecolour Unicode block
+//! glyphs.
 //!
-//! An `ffmpeg` child decodes and scales frames into plain RGBA buffers. notcurses turns each
-//! buffer into glyphs as the last step. A second `ffmpeg` child decodes the sound, which is
-//! played from this process. Frames are paced against the position of the sound.
+//! Pictures are plain RGBA buffers until the last step, where notcurses turns them into
+//! glyphs. For a video an `ffmpeg` child decodes and scales the frames. For music an effect
+//! draws them from what the sound is doing. Either way a second `ffmpeg` child decodes the
+//! sound, this process plays it, and pictures are paced against its position.
 
+mod analysis;
 mod audio;
+mod canvas;
 mod clock;
+mod effects;
+mod fft;
 mod layout;
 mod media;
+mod music;
 mod term;
 
 use std::env;
 use std::fmt;
 use std::io::{self, IsTerminal};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,27 +28,32 @@ use std::time::{Duration, Instant};
 use audio::Audio;
 use clock::Clock;
 use layout::Layout;
-use media::VideoPipe;
+use media::{VideoInfo, VideoPipe};
 use term::{Blitter, Caps, Key, Term};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const USAGE: &str = "\
-Play a video in the terminal as truecolour block glyphs.
+Play a video, or music with visuals, in the terminal as truecolour block glyphs.
 
-Usage: demors [OPTIONS] <VIDEO>
+Usage: demors [OPTIONS] <FILE>...
+
+A video plays alone. Music files play one after another.
 
 Options:
   -b, --blitter <SET>   Glyph set: auto, half, quad, sex or oct [default: auto]
                         Naming a set uses it even where it was not detected
-      --fps <N>         Draw at most N frames per second
-      --start <SECS>    Start this far into the video
+  -e, --effect <NAME>   Visual that music starts with: bars, vortex, scope or fall
+      --fps <N>         Draw at most N pictures per second
+      --start <SECS>    Start this far into the first file
       --volume <0-100>  Sound volume in percent [default: 100]
       --no-audio        Play without sound
-      --stats           Show frame rate and drops while playing
+      --stats           Show the frame rate while playing
   -h, --help            Print this help
 
 Keys: q quit, space pause, s stats
+With music: v next visual, left and right seek, up and down volume,
+            n next file, p previous file, i keep the bar up
 ";
 
 /// Cell proportions assumed when the terminal does not report pixel sizes.
@@ -56,6 +68,11 @@ const MAX_WAIT: Duration = Duration::from_millis(10);
 /// Sleep between checks while paused or while the clock has not started.
 const IDLE_POLL: Duration = Duration::from_millis(5);
 
+/// The names of the visuals, for the command line to check against.
+fn effect_names() -> Vec<&'static str> {
+    effects::all().iter().map(|effect| effect.name()).collect()
+}
+
 /// After a resize, decoding restarts this many seconds ahead of the clock, so the first frame
 /// at the new size is ready when it comes due.
 const RESPAWN_LEAD: f64 = 0.1;
@@ -68,9 +85,12 @@ const STATS_PERIOD: f64 = 0.5;
 
 #[derive(Debug, PartialEq)]
 struct Options {
-    path: PathBuf,
+    /// The files to play. There is at least one.
+    paths: Vec<PathBuf>,
     /// `None` picks the glyph set automatically.
     blitter: Option<Blitter>,
+    /// The visual that music starts with. `None` is the first there is.
+    effect: Option<String>,
     fps_cap: Option<f64>,
     start: f64,
     volume: u8,
@@ -81,10 +101,10 @@ struct Options {
 /// Parse the command line. `Ok(None)` means help was requested.
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Options>> {
     let mut args = args.into_iter();
-    let mut path = None;
     let mut options = Options {
-        path: PathBuf::new(),
+        paths: Vec::new(),
         blitter: None,
+        effect: None,
         fps_cap: None,
         start: 0.0,
         volume: 100,
@@ -105,6 +125,15 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Options>>
                     "oct" => Some(Blitter::Octant),
                     other => return Err(format!("unknown glyph set '{other}'").into()),
                 }
+            }
+            "-e" | "--effect" => {
+                let name = value()?;
+                let names = effect_names();
+                if !names.contains(&name.as_str()) {
+                    let names = names.join(", ");
+                    return Err(format!("unknown visual '{name}'; there are {names}").into());
+                }
+                options.effect = Some(name);
             }
             "--fps" => {
                 let fps: f64 = value()?.parse().map_err(|_| "--fps needs a number")?;
@@ -136,12 +165,13 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Options>>
             option if option.starts_with('-') => {
                 return Err(format!("unknown option '{option}'").into());
             }
-            _ if path.is_some() => return Err("only one video can be played".into()),
-            _ => path = Some(PathBuf::from(&arg)),
+            _ => options.paths.push(PathBuf::from(&arg)),
         }
     }
 
-    options.path = path.ok_or("no video given")?;
+    if options.paths.is_empty() {
+        return Err("no file given".into());
+    }
     Ok(Some(options))
 }
 
@@ -339,25 +369,53 @@ fn draw(
     term.render()
 }
 
-fn run(options: &Options) -> Result<Report> {
-    if !io::stdout().is_terminal() {
-        return Err("standard output is not a terminal, and demors draws on one".into());
+/// Settle on a glyph set for this terminal, tell notcurses to use it, and note anything
+/// about the choice that the user should hear of.
+fn choose_blitter(term: &mut Term, requested: Option<Blitter>, notes: &mut Vec<String>) -> Blitter {
+    let caps = term.caps();
+    let in_tmux = env::var_os("TMUX").is_some();
+    let carries = |blitter: Blitter| term.libc_knows(blitter.sample());
+    let blitter = pick_blitter(requested, &caps, in_tmux.then_some(&carries));
+    if let Some(wanted) = requested.filter(|&wanted| wanted != blitter) {
+        notes.push(format!(
+            "tmux cannot carry {} glyphs: it discards characters its libc does not know. {} glyphs were used",
+            wanted.name(),
+            blitter.name()
+        ));
     }
-    let info = media::probe(&options.path)?;
+    if !caps.supports(blitter) {
+        term.force_blitter(blitter);
+        if requested == Some(blitter) {
+            notes.push(format!(
+                "{} glyphs are not known to work in this terminal; if the picture looked broken, name a coarser set",
+                blitter.name()
+            ));
+        }
+    }
+    if !caps.rgb {
+        notes.push("the terminal does not report 24-bit colour, so colours are approximate".into());
+    }
+    blitter
+}
+
+/// Play the video in `path`. `notes` are added to and end up in the report.
+fn play_video(
+    options: &Options,
+    path: &Path,
+    picture: &VideoInfo,
+    has_audio: bool,
+    mut notes: Vec<String>,
+) -> Result<Report> {
     let rate = options
         .fps_cap
-        .map_or(info.rate, |cap| info.rate.capped(cap));
+        .map_or(picture.rate, |cap| picture.rate.capped(cap));
     let fps = rate.per_second();
-    let mut notes: Vec<String> = tmux_client()
-        .and_then(|client| tmux_colour_note(&client))
-        .into_iter()
-        .collect();
 
     // The sound device is opened before the terminal is taken over, so that anything the
     // sound libraries print lands on an ordinary screen.
     let mut clock = Clock::new();
     let mut audio = None;
-    if options.audio && info.has_audio {
+    if options.audio && has_audio {
         match Audio::open(clock.reporter()) {
             Ok(player) => {
                 player.set_volume(options.volume);
@@ -368,48 +426,20 @@ fn run(options: &Options) -> Result<Report> {
     }
 
     let mut term = Term::new()?;
-    let caps = term.caps();
-    let in_tmux = env::var_os("TMUX").is_some();
-    let carries = |blitter: Blitter| term.libc_knows(blitter.sample());
-    let blitter = pick_blitter(options.blitter, &caps, in_tmux.then_some(&carries));
-    if let Some(wanted) = options.blitter.filter(|&wanted| wanted != blitter) {
-        notes.push(format!(
-            "tmux cannot carry {} glyphs: it discards characters its libc does not know. {} glyphs were used",
-            wanted.name(),
-            blitter.name()
-        ));
-    }
-    if !caps.supports(blitter) {
-        term.force_blitter(blitter);
-        if options.blitter == Some(blitter) {
-            notes.push(format!(
-                "{} glyphs are not known to work in this terminal; if the picture looked broken, name a coarser set",
-                blitter.name()
-            ));
-        }
-    }
-    if !caps.rgb {
-        notes.push("the terminal does not report 24-bit colour, so colours are approximate".into());
-    }
+    let blitter = choose_blitter(&mut term, options.blitter, &mut notes);
 
     let fit = |term: &Term| {
         Layout::fit(
             term.size(),
             term.cell_pixels().unwrap_or(DEFAULT_CELL_PX),
             blitter.subpixels(),
-            info.aspect,
+            picture.aspect,
         )
     };
     let mut layout = fit(&term);
     // Index of the frame the pipe delivers next. Frame n is current from n / fps seconds.
     let mut index = (options.start * fps).round() as u64;
-    let mut video = VideoPipe::spawn(
-        &options.path,
-        index as f64 / fps,
-        layout.width,
-        layout.height,
-        rate,
-    )?;
+    let mut video = VideoPipe::spawn(path, index as f64 / fps, layout.width, layout.height, rate)?;
     let mut frame = vec![0u8; layout.frame_bytes()];
 
     let mut clock_source = if audio.is_some() { "audio" } else { "wall" };
@@ -452,7 +482,7 @@ fn run(options: &Options) -> Result<Report> {
                         let resume_at = clock.now().unwrap_or(index as f64 / fps) + RESPAWN_LEAD;
                         index = (resume_at * fps).ceil() as u64;
                         video = VideoPipe::spawn(
-                            &options.path,
+                            path,
                             index as f64 / fps,
                             layout.width,
                             layout.height,
@@ -463,7 +493,7 @@ fn run(options: &Options) -> Result<Report> {
                         picture_up = false;
                     }
                 }
-                Key::Char(_) | Key::Other => {}
+                Key::Char(_) | Key::Left | Key::Right | Key::Up | Key::Down | Key::Other => {}
             }
         }
 
@@ -486,7 +516,7 @@ fn run(options: &Options) -> Result<Report> {
             sound_started = true;
             audio_deadline = Instant::now() + AUDIO_START_TIMEOUT;
             if let Some(player) = audio.as_mut()
-                && let Err(e) = player.play(&options.path, options.start)
+                && let Err(e) = player.play(path, options.start)
             {
                 notes.push(format!("no sound: {e}"));
                 audio = None;
@@ -506,7 +536,10 @@ fn run(options: &Options) -> Result<Report> {
                 thread::sleep(IDLE_POLL);
             } else {
                 if audio.is_some() {
-                    let reason = failure.unwrap_or_else(|| "the sound did not start".into());
+                    let reason = failure.map_or_else(
+                        || "the sound did not start".into(),
+                        |failure| failure.to_string(),
+                    );
                     notes.push(format!("no sound: {reason}; video ran on its own clock"));
                     clock_source = "wall";
                 }
@@ -561,6 +594,47 @@ fn run(options: &Options) -> Result<Report> {
     })
 }
 
+/// Play what `options` names, and return the report of how it went.
+fn play(options: &Options) -> Result<String> {
+    if !io::stdout().is_terminal() {
+        return Err("standard output is not a terminal, and demors draws on one".into());
+    }
+    let notes: Vec<String> = tmux_client()
+        .and_then(|client| tmux_colour_note(&client))
+        .into_iter()
+        .collect();
+
+    // The first file that can be read decides what kind of playing this is. A list of music
+    // is not held up by one bad file: the music player skips those and says so.
+    let mut unreadable = Vec::new();
+    let readable = options.paths.iter().find_map(|path| {
+        media::probe(path)
+            .map_err(|e| unreadable.push(e.to_string()))
+            .ok()
+            .filter(|info| info.video.is_some() || info.has_audio)
+            .map(|info| (path, info))
+    });
+    let Some((path, info)) = readable else {
+        // ffprobe's own complaint names the file already.
+        let first = options.paths[0].display();
+        let reason = unreadable
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| format!("{first}: there is no video or sound in it"));
+        return Err(reason.into());
+    };
+    match &info.video {
+        Some(_) if options.paths.len() > 1 => {
+            Err(format!("{} is a video, and a video plays alone", path.display()).into())
+        }
+        Some(picture) => {
+            let report = play_video(options, path, picture, info.has_audio, notes)?;
+            Ok(report.to_string())
+        }
+        None => Ok(music::run(options, notes)?.to_string()),
+    }
+}
+
 fn main() -> ExitCode {
     let options = match parse_args(env::args().skip(1)) {
         Ok(Some(options)) => options,
@@ -573,7 +647,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match run(&options) {
+    match play(&options) {
         Ok(report) => {
             eprint!("{report}");
             ExitCode::SUCCESS
@@ -597,8 +671,9 @@ mod tests {
     fn a_bare_path_plays_with_defaults() {
         let options = parse(&["intro.mkv"]).unwrap().expect("not help");
         let defaults = Options {
-            path: PathBuf::from("intro.mkv"),
+            paths: vec![PathBuf::from("intro.mkv")],
             blitter: None,
+            effect: None,
             fps_cap: None,
             start: 0.0,
             volume: 100,
@@ -613,6 +688,8 @@ mod tests {
         let args = [
             "-b",
             "oct",
+            "-e",
+            "scope",
             "--fps",
             "30",
             "--start",
@@ -625,12 +702,40 @@ mod tests {
         ];
         let options = parse(&args).unwrap().expect("not help");
         assert_eq!(options.blitter, Some(Blitter::Octant));
+        assert_eq!(options.effect.as_deref(), Some("scope"));
         assert_eq!(options.fps_cap, Some(30.0));
         assert_eq!(options.start, 12.5);
         assert_eq!(options.volume, 0);
         assert!(!options.audio);
         assert!(options.stats);
-        assert_eq!(options.path, PathBuf::from("a.mp4"));
+        assert_eq!(options.paths, [PathBuf::from("a.mp4")]);
+    }
+
+    #[test]
+    fn several_files_are_kept_in_the_order_given() {
+        let options = parse(&["b.flac", "--stats", "a.mp3", "c.ogg"])
+            .unwrap()
+            .expect("not help");
+        let names: Vec<_> = options.paths.iter().map(|path| path.to_str()).collect();
+        assert_eq!(names, [Some("b.flac"), Some("a.mp3"), Some("c.ogg")]);
+    }
+
+    #[test]
+    fn every_visual_can_be_named_and_no_other() {
+        for name in effect_names() {
+            let options = parse(&["--effect", name, "a.mp3"])
+                .unwrap()
+                .expect("not help");
+            assert_eq!(options.effect.as_deref(), Some(name));
+        }
+        assert!(
+            USAGE.contains(&effect_names()[..3].join(", ")),
+            "the help lists the visuals"
+        );
+        assert_eq!(
+            parse(&["-e", "lasers", "a.mp3"]).unwrap_err().to_string(),
+            "unknown visual 'lasers'; there are bars, vortex, scope, fall"
+        );
     }
 
     #[test]
@@ -649,8 +754,8 @@ mod tests {
     #[test]
     fn bad_command_lines_are_rejected_with_a_reason() {
         let reason = |args: &[&str]| parse(args).unwrap_err().to_string();
-        assert_eq!(reason(&[]), "no video given");
-        assert_eq!(reason(&["a.mp4", "b.mp4"]), "only one video can be played");
+        assert_eq!(reason(&[]), "no file given");
+        assert_eq!(reason(&["--stats"]), "no file given");
         assert_eq!(
             reason(&["--blitter", "braille", "a.mp4"]),
             "unknown glyph set 'braille'"

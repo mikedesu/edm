@@ -6,6 +6,7 @@
 //! heard. The last second or so of played sound is kept, so that effects can react to it.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -234,12 +235,14 @@ impl Shared {
     }
 
     /// Copy the frames that end at `media_time` into `out`, interleaved stereo: the sound heard
-    /// just before that moment. Frames that are not kept come out as silence.
+    /// just before that moment. A moment the device has not been given sound for yet is taken
+    /// as the latest one it has. Frames that are not kept come out as silence.
     fn window(&self, media_time: f64, out: &mut [f32]) {
         let state = self.lock();
         let frames = (out.len() / CHANNELS) as i64;
-        let end = ((media_time - state.origin) * f64::from(self.rate)).round() as i64;
         let played = state.played as i64;
+        let end = ((media_time - state.origin) * f64::from(self.rate)).round() as i64;
+        let end = end.min(played);
         let kept_from = played - HISTORY_FRAMES as i64;
         for (index, frame) in out.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
             let position = end - frames + index as i64;
@@ -260,6 +263,24 @@ impl Shared {
             // device the system switched to.
             ErrorKind::RealtimeDenied | ErrorKind::DeviceChanged => {}
             _ => state.device_error = Some(error.to_string()),
+        }
+    }
+}
+
+/// Why there is no sound.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Failure {
+    /// The device stopped taking sound. This holds what it reported.
+    Device(String),
+    /// The decoder had nothing to give: there is no sound in the file that it can read.
+    NoSound,
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Device(error) => write!(f, "the sound device failed ({error})"),
+            Self::NoSound => f.write_str("ffmpeg found no sound to decode"),
         }
     }
 }
@@ -355,7 +376,6 @@ impl Audio {
     }
 
     /// An output that takes samples at the pace a device would, and plays them to nobody.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the visualizer will use it"))]
     pub fn open_silent(reporter: Reporter) -> Self {
         let shared = Arc::new(Shared::new(SILENT_RATE));
         let stop = Arc::new(AtomicBool::new(false));
@@ -415,6 +435,11 @@ impl Audio {
         self.shared.lock().paused = paused;
     }
 
+    /// Samples a second, for each channel, of the sound this output plays.
+    pub fn rate(&self) -> u32 {
+        self.shared.rate
+    }
+
     /// Set the volume, in percent of full.
     pub fn set_volume(&self, percent: u8) {
         self.shared.lock().gain = gain_for(percent);
@@ -427,21 +452,21 @@ impl Audio {
     }
 
     /// Why there is no sound, if something has gone wrong.
-    pub fn failure(&self) -> Option<String> {
+    pub fn failure(&self) -> Option<Failure> {
         let state = self.shared.lock();
         if let Some(error) = &state.device_error
             && state.last_asked.elapsed() > DEVICE_STALL
         {
-            return Some(format!("the sound device failed ({error})"));
+            return Some(Failure::Device(error.clone()));
         }
         (state.decoded_all && state.played == 0 && state.queue.is_empty())
-            .then(|| "ffmpeg found no sound to decode".into())
+            .then_some(Failure::NoSound)
     }
 
     /// Copy the frames that end at `media_time` into `out`, interleaved stereo: the sound heard
-    /// just before that moment, at its recorded level. Frames that are no longer kept, or not
-    /// played yet, come out as silence.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the visualizer will use it"))]
+    /// just before that moment, at its recorded level. A moment the device has not been given
+    /// sound for yet is taken as the latest one it has. Frames that are no longer kept come
+    /// out as silence.
     pub fn window(&self, media_time: f64, out: &mut [f32]) {
         self.shared.window(media_time, out);
     }
@@ -731,9 +756,11 @@ mod tests {
         shared.window(2.050, &mut out);
         assert_eq!(out, [47.0, -47.0, 48.0, -48.0, 49.0, -49.0]);
 
-        // Frames 78 and 79 were played, frame 80 was not.
+        // Frame 79 is the last one played, so a later moment gets the frames up to it.
         shared.window(2.081, &mut out);
-        assert_eq!(out, [78.0, -78.0, 79.0, -79.0, 0.0, 0.0]);
+        assert_eq!(out, [77.0, -77.0, 78.0, -78.0, 79.0, -79.0]);
+        shared.window(99.0, &mut out);
+        assert_eq!(out, [77.0, -77.0, 78.0, -78.0, 79.0, -79.0]);
 
         // Before the start of the file there is nothing.
         shared.window(2.0, &mut out);
@@ -780,7 +807,8 @@ mod tests {
 
         audio.shared.lock().last_asked = Instant::now() - 2 * DEVICE_STALL;
         let failure = audio.failure().expect("the device has gone quiet");
-        assert!(failure.contains("I/O error"), "{failure}");
+        assert_eq!(failure, Failure::Device("I/O error".into()));
+        assert_eq!(failure.to_string(), "the sound device failed (I/O error)");
 
         render(&audio.shared, 10, 0.0, &clock);
         assert_eq!(audio.failure(), None, "it plays after all");
@@ -959,6 +987,7 @@ mod tests {
             .play(Path::new("/nonexistent/demors-test.wav"), 0.0)
             .expect("ffmpeg starts");
         wait_for("the failure to show", || audio.failure().is_some());
+        assert_eq!(audio.failure(), Some(Failure::NoSound));
         assert_eq!(clock.now(), None);
     }
 

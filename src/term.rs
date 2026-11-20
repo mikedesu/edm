@@ -92,8 +92,13 @@ impl Caps {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Char(char),
+    Left,
+    Right,
+    Up,
+    Down,
     /// The terminal changed size.
     Resize,
     /// Input is closed.
@@ -101,9 +106,25 @@ pub enum Key {
     Other,
 }
 
+/// A colour as red, green and blue.
+pub type Rgb8 = [u8; 3];
+
+/// Names a panel made by [`Term::add_panel`].
+#[derive(Clone, Copy)]
+pub struct PanelId(usize);
+
 pub struct Term {
     nc: *mut ffi::notcurses,
     plane: *mut ffi::ncplane,
+    /// Planes that lie over the picture. notcurses frees them when it stops.
+    panels: Vec<*mut ffi::ncplane>,
+}
+
+/// A notcurses channel: a colour with how much of what lies under it shows through.
+fn channel(colour: Rgb8, alpha: u32) -> u64 {
+    let [red, green, blue] = colour.map(u64::from);
+    // The first constant marks the colour as set, rather than the terminal's default.
+    u64::from(ffi::NC_BGDEFAULT_MASK) | u64::from(alpha) | red << 16 | green << 8 | blue
 }
 
 impl Term {
@@ -127,7 +148,11 @@ impl Term {
         }
         // SAFETY: `nc` is a live context, which always has a standard plane.
         let plane = unsafe { ffi::notcurses_stdplane(nc) };
-        Ok(Self { nc, plane })
+        Ok(Self {
+            nc,
+            plane,
+            panels: Vec::new(),
+        })
     }
 
     /// Terminal size as (columns, rows).
@@ -252,35 +277,77 @@ impl Term {
         Ok(())
     }
 
-    /// Write ASCII text at cell (`x`, `y`), white on black, clipped to the terminal.
+    /// Write text at cell (`x`, `y`), white on black, clipped to the terminal.
     pub fn put_text(&mut self, x: u32, y: u32, text: &str) {
-        let (cols, rows) = self.size();
-        if y >= rows {
-            return;
-        }
         // SAFETY: the plane is live.
         unsafe {
             ffi::ncplane_set_fg_rgb8(self.plane, 255, 255, 255);
             ffi::ncplane_set_bg_rgb8(self.plane, 0, 0, 0);
         }
-        for (offset, ch) in text.chars().enumerate() {
-            let col = x + offset as u32;
-            if col >= cols {
-                break;
-            }
-            let mut glyph = [0u8; 5]; // one UTF-8 scalar and a terminating NUL
-            ch.encode_utf8(&mut glyph[..4]);
-            // SAFETY: `glyph` is NUL-terminated, and the byte-count out-pointer may be null.
-            unsafe {
-                ffi::ncplane_putegc_yx(
-                    self.plane,
-                    y as i32,
-                    col as i32,
-                    glyph.as_ptr().cast(),
-                    ptr::null_mut(),
-                )
-            };
+        put_clusters(self.plane, x, y, text);
+    }
+
+    /// Make a panel: a see-through pane over the picture, for text. What is under it shows
+    /// through at half brightness. It is not on screen until it is placed.
+    pub fn add_panel(&mut self) -> Result<PanelId> {
+        let options = ffi::ncplane_options {
+            y: 0,
+            x: 0,
+            rows: 1,
+            cols: 1,
+            userptr: ptr::null_mut(),
+            name: ptr::null(),
+            resizecb: None,
+            flags: 0,
+            margin_b: 0,
+            margin_r: 0,
+        };
+        // SAFETY: the parent plane is live and `options` outlives the call.
+        let plane = unsafe { ffi::ncplane_create(self.plane, &options) };
+        if plane.is_null() {
+            return Err("notcurses could not make a panel".into());
         }
+        // A cell nothing was written to has no glyph of its own, so the glyph under it shows,
+        // with both of its colours blended half and half with black.
+        let black = channel([0, 0, 0], ffi::NCALPHA_BLEND);
+        // SAFETY: the plane is live and the empty string is NUL-terminated.
+        unsafe { ffi::ncplane_set_base(plane, c"".as_ptr(), 0, black << 32 | black) };
+        self.panels.push(plane);
+        let id = PanelId(self.panels.len() - 1);
+        self.hide_panel(id);
+        Ok(id)
+    }
+
+    /// Put a panel at cell (`x`, `y`) with the given size in cells, and clear it.
+    pub fn place_panel(&mut self, id: PanelId, x: u32, y: u32, width: u32, height: u32) {
+        let plane = self.panels[id.0];
+        // SAFETY: the plane is live. Nothing of the old content is kept, so the keep
+        // arguments are all zero.
+        unsafe {
+            ffi::ncplane_resize(plane, 0, 0, 0, 0, 0, 0, height.max(1), width.max(1));
+            ffi::ncplane_move_yx(plane, y as i32, x as i32);
+            ffi::ncplane_erase(plane);
+        }
+    }
+
+    /// Take a panel off the screen.
+    pub fn hide_panel(&mut self, id: PanelId) {
+        // SAFETY: the plane is live. A plane may lie wholly outside the terminal.
+        unsafe { ffi::ncplane_move_yx(self.panels[id.0], -4096, 0) };
+    }
+
+    /// Write text on a panel at cell (`x`, `y`) of it, clipped to the panel. Returns the
+    /// columns the text took.
+    pub fn panel_text(&mut self, id: PanelId, x: u32, y: u32, text: &str, colour: Rgb8) -> u32 {
+        let plane = self.panels[id.0];
+        let [red, green, blue] = colour.map(u32::from);
+        // SAFETY: the plane is live.
+        unsafe {
+            ffi::ncplane_set_fg_rgb8(plane, red, green, blue);
+            ffi::ncplane_set_bg_rgb8(plane, 0, 0, 0);
+            ffi::ncplane_set_bg_alpha(plane, ffi::NCALPHA_BLEND as i32);
+        }
+        put_clusters(plane, x, y, text)
     }
 
     /// Clear everything drawn so far.
@@ -329,10 +396,39 @@ impl Term {
             _ if input.evtype == ffi::ncintype_e_NCTYPE_RELEASE => Some(Key::Other),
             c_api::NCKEY_RESIZE => Some(Key::Resize),
             c_api::NCKEY_EOF => Some(Key::Eof),
+            c_api::NCKEY_LEFT => Some(Key::Left),
+            c_api::NCKEY_RIGHT => Some(Key::Right),
+            c_api::NCKEY_UP => Some(Key::Up),
+            c_api::NCKEY_DOWN => Some(Key::Down),
             // Synthesised keys lie above the Unicode range, so they are not chars.
             _ => Some(char::from_u32(id).map_or(Key::Other, Key::Char)),
         }
     }
+}
+
+/// Write `text` on `plane` from cell (`x`, `y`), one grapheme cluster at a time, until it ends
+/// or the plane does. Returns the columns written. notcurses decides what a cluster is and how
+/// wide it is, so wide and combined characters come out right.
+fn put_clusters(plane: *mut ffi::ncplane, x: u32, y: u32, text: &str) -> u32 {
+    // A NUL would end the text early, so it is dropped: C strings cannot hold one.
+    let text: Vec<u8> = text.bytes().filter(|&byte| byte != 0).chain([0]).collect();
+    let mut rest = text.as_ptr();
+    let mut column = x;
+    // SAFETY: `rest` always points into `text`, at or before its terminating NUL: notcurses
+    // reports how many bytes it took, and takes none at the NUL.
+    unsafe {
+        while *rest != 0 {
+            let mut taken = 0;
+            let columns =
+                ffi::ncplane_putegc_yx(plane, y as i32, column as i32, rest.cast(), &mut taken);
+            if columns < 0 || taken == 0 {
+                break; // off the edge of the plane
+            }
+            column += columns as u32;
+            rest = rest.add(taken);
+        }
+    }
+    column - x
 }
 
 impl Drop for Term {

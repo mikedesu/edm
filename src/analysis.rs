@@ -1,0 +1,665 @@
+//! What the sound is doing right now, in numbers an effect can draw: the waveform, how loud
+//! each band of the spectrum is, the levels of bass, middle and treble, and beats.
+
+use std::collections::VecDeque;
+use std::ops::Range;
+
+use crate::audio::CHANNELS;
+use crate::fft::Fft;
+
+/// Samples in the transform behind the spectrum. At 48 kHz that is 85 ms of sound, in bins
+/// 11.7 Hz apart: fine enough to tell bass notes apart, short enough to follow the music.
+const SPECTRUM_SIZE: usize = 4096;
+
+/// Samples in the transform that looks for beats: 21 ms at 48 kHz, short enough to place a
+/// drum hit in time.
+const BEAT_SIZE: usize = 1024;
+
+/// Samples of waveform given to effects, for each channel.
+pub const WAVE_LEN: usize = 1024;
+
+/// Bands the spectrum is divided into, evenly spaced in pitch.
+pub const BANDS: usize = 96;
+
+/// The range of pitch the bands cover, in hertz.
+const LOW_HZ: f32 = 30.0;
+const HIGH_HZ: f32 = 16_000.0;
+
+/// Where bass ends and where treble begins, in hertz.
+const BASS_HZ: f32 = 150.0;
+const TREBLE_HZ: f32 = 2_500.0;
+
+/// Music gets quieter towards the top of the spectrum, even measured in bands of equal
+/// musical width as here. Each octave above 1 kHz is raised by this many decibels, and each
+/// octave below lowered, so that a display fills evenly. One decibel is the average slope of
+/// a handful of real tracks.
+const TILT_DB: f32 = 1.0;
+
+/// The range of loudness a band is shown over, in decibels below the loudest band of late.
+const RANGE_DB: f32 = 40.0;
+
+/// How fast the memory of the loudest band fades, in decibels per second, and the level it
+/// does not sink below. The floor keeps near-silence from being stretched into a full display.
+const REFERENCE_FALL_DB: f32 = 2.0;
+const REFERENCE_FLOOR_DB: f32 = -40.0;
+
+/// How fast a band falls back once the sound in it stops, in full scales per second.
+const BAND_FALL: f32 = 1.8;
+
+/// How long the peak marker of a band hangs, in seconds, and how fast it falls after that.
+const PEAK_HOLD: f32 = 0.35;
+const PEAK_FALL: f32 = 0.9;
+
+/// Time the bass, middle and treble levels take to fall most of the way back, in seconds.
+const LEVEL_RELEASE: f32 = 0.12;
+
+/// Time the waveform scale takes to recover most of the way after a loud passage, in seconds,
+/// and the quietest peak it will stretch to full height.
+const WAVE_RELEASE: f32 = 4.0;
+const WAVE_FLOOR: f32 = 0.05;
+
+/// A beat is bass that has at least this share of the power of the strongest bass in the last
+/// `BEAT_MEMORY` seconds, having risen to at least `BEAT_RISE` times its lowest point in the
+/// last `BEAT_RISE_TIME` seconds. The first asks for a hit about as hard as the others of late,
+/// the second for a sudden one. Both were set by counting beats in a handful of real tracks.
+const BEAT_SHARE: f32 = 0.4;
+const BEAT_MEMORY: f32 = 1.0;
+const BEAT_RISE: f32 = 2.0;
+const BEAT_RISE_TIME: f32 = 0.06;
+
+/// The shortest time between two beats, in seconds, and the bass power below which nothing
+/// counts as one.
+const BEAT_GAP: f32 = 0.18;
+const BEAT_FLOOR: f32 = 1e-5;
+
+/// Time the pulse of a beat takes to fade most of the way, in seconds.
+const BEAT_FADE: f32 = 0.2;
+
+/// The longest step in time taken at face value, in seconds. A longer one is a stall.
+const MAX_STEP: f32 = 0.25;
+
+/// What the sound is doing at one moment.
+pub struct Analysis {
+    /// The latest `WAVE_LEN` samples of each channel, scaled so that a loud passage spans
+    /// about -1 to 1.
+    pub left: Vec<f32>,
+    pub right: Vec<f32>,
+    /// How loud each band is, from 0 to 1, lowest pitch first. A band rises at once and falls
+    /// back smoothly.
+    pub bands: Vec<f32>,
+    /// The highest each band has been lately: a marker that hangs, then falls.
+    pub peaks: Vec<f32>,
+    /// Levels of the low, middle and high bands, from 0 to 1.
+    pub bass: f32,
+    pub mid: f32,
+    pub treble: f32,
+    /// The strength of the last beat, fading to 0 after it. A beat as hard as any of late is
+    /// 1, a softer one less.
+    pub beat: f32,
+    /// Beats found so far. A change from the value last seen means a beat has come, even if
+    /// frames were skipped meanwhile.
+    pub beats: u64,
+}
+
+impl Analysis {
+    fn silent() -> Self {
+        Self {
+            left: vec![0.0; WAVE_LEN],
+            right: vec![0.0; WAVE_LEN],
+            bands: vec![0.0; BANDS],
+            peaks: vec![0.0; BANDS],
+            bass: 0.0,
+            mid: 0.0,
+            treble: 0.0,
+            beat: 0.0,
+            beats: 0,
+        }
+    }
+
+    /// Loudness at a point of the spectrum, from 0 at the lowest pitch to 1 at the highest,
+    /// blended from the two bands nearest to it.
+    pub fn band_at(&self, point: f32) -> f32 {
+        blend(&self.bands, point)
+    }
+
+    /// The peak marker at a point of the spectrum, as `band_at`.
+    pub fn peak_at(&self, point: f32) -> f32 {
+        blend(&self.peaks, point)
+    }
+}
+
+/// The value at `point` of the way through `values`, between the two nearest of them.
+fn blend(values: &[f32], point: f32) -> f32 {
+    let position = point.clamp(0.0, 1.0) * (values.len() - 1) as f32;
+    let below = position.floor() as usize;
+    let above = (below + 1).min(values.len() - 1);
+    let share = position - below as f32;
+    values[below] * (1.0 - share) + values[above] * share
+}
+
+/// One band of the spectrum: the stretch of the transform it covers, and its correction.
+struct Band {
+    /// First and last point of the band, in bins of the spectrum transform. Never less than
+    /// one bin apart.
+    bins: Range<f32>,
+    /// Decibels added to the band to offset the tilt of music.
+    tilt_db: f32,
+}
+
+/// Turns the latest sound into an [`Analysis`], remembering what it needs from call to call.
+pub struct Analyzer {
+    spectrum: Transform,
+    beat: Transform,
+    /// Power in each bin of the spectrum transform, with a full-scale tone at 1.
+    power: Vec<f32>,
+    bands: Vec<Band>,
+    /// Which bands count as bass, middle and treble.
+    ranges: [Range<usize>; 3],
+    /// Bins of the beat transform that hold the bass.
+    beat_bins: Range<f32>,
+    /// The loudest band of late, in decibels.
+    reference_db: f32,
+    /// The largest sample of late.
+    wave_peak: f32,
+    /// Seconds each peak marker still hangs.
+    peak_hold: Vec<f32>,
+    /// Bass power at each recent look, with the time of the look.
+    bass_history: VecDeque<(f32, f32)>,
+    /// Seconds of sound looked at so far, and when the last beat was.
+    time: f32,
+    last_beat: f32,
+    out: Analysis,
+}
+
+/// A transform with the window that goes before it and the buffers it works in.
+struct Transform {
+    fft: Fft,
+    window: Vec<f32>,
+    re: Vec<f32>,
+    im: Vec<f32>,
+}
+
+impl Transform {
+    fn new(size: usize) -> Self {
+        // A Hann window: it fades the ends of the stretch to nothing, so that cutting the sound
+        // off there does not show up as pitches that are not in it.
+        let window = (0..size)
+            .map(|n| 0.5 - 0.5 * (std::f32::consts::TAU * n as f32 / size as f32).cos())
+            .collect();
+        Self {
+            fft: Fft::new(size),
+            window,
+            re: vec![0.0; size],
+            im: vec![0.0; size],
+        }
+    }
+
+    /// Transform the last `size` frames of `frames`, mixed to one channel, and write the power
+    /// of each bin below half the size to `power`. A full-scale tone has power 1.
+    fn power_of(&mut self, frames: &[[f32; CHANNELS]], power: &mut Vec<f32>) {
+        let size = self.fft.size();
+        let latest = &frames[frames.len() - size..];
+        for ((re, &[left, right]), weight) in self.re.iter_mut().zip(latest).zip(&self.window) {
+            *re = (left + right) * 0.5 * weight;
+        }
+        self.im.fill(0.0);
+        self.fft.forward(&mut self.re, &mut self.im);
+        // The window halves the height of a tone, and spreads its power over one and a half
+        // bins. Both are undone here, so that summing bins gives the power of the sound.
+        let scale = (4.0 / size as f32).powi(2) / 1.5;
+        power.clear();
+        power.extend(
+            self.re[..size / 2]
+                .iter()
+                .zip(&self.im)
+                .map(|(re, im)| (re * re + im * im) * scale),
+        );
+    }
+}
+
+/// The power in a stretch of bins. Bin `k` covers the stretch from `k - 0.5` to `k + 0.5`, and
+/// a bin that is partly inside counts for that part.
+fn power_in(power: &[f32], bins: &Range<f32>) -> f32 {
+    let first = (bins.start + 0.5).floor().max(0.0) as usize;
+    let last = ((bins.end + 0.5).floor() as usize).min(power.len().saturating_sub(1));
+    (first..=last)
+        .map(|k| {
+            let covered = bins.end.min(k as f32 + 0.5) - bins.start.max(k as f32 - 0.5);
+            power[k] * covered.max(0.0)
+        })
+        .sum()
+}
+
+/// The pitch at which band `index` begins, in hertz. Band `BANDS` would begin at the top.
+fn band_edge_hz(index: usize) -> f32 {
+    LOW_HZ * (HIGH_HZ / LOW_HZ).powf(index as f32 / BANDS as f32)
+}
+
+/// A value moved towards `target` at once if that is up, and gradually if it is down.
+fn fall_towards(value: f32, target: f32, dt: f32, release: f32) -> f32 {
+    if target >= value {
+        target
+    } else {
+        target + (value - target) * (-dt / release).exp()
+    }
+}
+
+impl Analyzer {
+    /// An analyzer for sound at `rate` samples per second.
+    pub fn new(rate: u32) -> Self {
+        let rate = rate as f32;
+        let bin_of = |hz: f32, size: usize| hz * size as f32 / rate;
+        let bands: Vec<Band> = (0..BANDS)
+            .map(|index| {
+                let (low, high) = (band_edge_hz(index), band_edge_hz(index + 1));
+                let centre = (low * high).sqrt();
+                let (low, high) = (bin_of(low, SPECTRUM_SIZE), bin_of(high, SPECTRUM_SIZE));
+                // The lowest bands are narrower than a bin. Each is widened to one bin, about
+                // its middle, which reads the spectrum between the two bins nearest to it.
+                let spare = (1.0 - (high - low)).max(0.0) / 2.0;
+                Band {
+                    bins: low - spare..high + spare,
+                    tilt_db: TILT_DB * (centre / 1000.0).log2(),
+                }
+            })
+            .collect();
+        let first_above = |hz: f32| (0..BANDS).find(|&index| band_edge_hz(index) >= hz);
+        let bass_end = first_above(BASS_HZ).unwrap_or(BANDS);
+        let treble_start = first_above(TREBLE_HZ).unwrap_or(BANDS);
+        Self {
+            spectrum: Transform::new(SPECTRUM_SIZE),
+            beat: Transform::new(BEAT_SIZE),
+            power: Vec::with_capacity(SPECTRUM_SIZE / 2),
+            bands,
+            ranges: [0..bass_end, bass_end..treble_start, treble_start..BANDS],
+            beat_bins: bin_of(LOW_HZ, BEAT_SIZE)..bin_of(BASS_HZ, BEAT_SIZE),
+            reference_db: REFERENCE_FLOOR_DB,
+            wave_peak: 0.0,
+            peak_hold: vec![0.0; BANDS],
+            bass_history: VecDeque::new(),
+            time: 0.0,
+            last_beat: f32::NEG_INFINITY,
+            out: Analysis::silent(),
+        }
+    }
+
+    /// How many samples `update` takes: the sound up to now, as interleaved stereo.
+    pub fn input_len(&self) -> usize {
+        SPECTRUM_SIZE * CHANNELS
+    }
+
+    /// Forget the sound so far, as when another file starts.
+    pub fn reset(&mut self) {
+        let beats = self.out.beats;
+        self.out = Analysis::silent();
+        // The count keeps going, so that nobody mistakes the reset for a beat.
+        self.out.beats = beats;
+        self.reference_db = REFERENCE_FLOOR_DB;
+        self.wave_peak = 0.0;
+        self.peak_hold.fill(0.0);
+        self.bass_history.clear();
+        self.last_beat = f32::NEG_INFINITY;
+    }
+
+    /// Take in the sound up to now and say what it is doing.
+    ///
+    /// `stereo` holds the latest `input_len()` samples, and `dt` is the time since the last
+    /// call, in seconds.
+    pub fn update(&mut self, stereo: &[f32], dt: f32) -> &Analysis {
+        assert_eq!(stereo.len(), self.input_len(), "the wrong amount of sound");
+        let frames = stereo.as_chunks::<CHANNELS>().0;
+        let dt = dt.clamp(0.0, MAX_STEP);
+        self.time += dt;
+
+        self.take_waveform(&frames[frames.len() - WAVE_LEN..], dt);
+        self.spectrum.power_of(frames, &mut self.power);
+        self.take_bands(dt);
+        self.beat.power_of(frames, &mut self.power);
+        self.take_beat(dt);
+        &self.out
+    }
+
+    fn take_waveform(&mut self, frames: &[[f32; CHANNELS]], dt: f32) {
+        let peak = frames
+            .iter()
+            .flatten()
+            .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        self.wave_peak = fall_towards(self.wave_peak, peak, dt, WAVE_RELEASE);
+        let scale = 1.0 / self.wave_peak.max(WAVE_FLOOR);
+        for (index, &[left, right]) in frames.iter().enumerate() {
+            self.out.left[index] = left * scale;
+            self.out.right[index] = right * scale;
+        }
+    }
+
+    /// Turn the spectrum in `self.power` into band levels, peak markers and the three levels.
+    fn take_bands(&mut self, dt: f32) {
+        let loudness: Vec<f32> = self
+            .bands
+            .iter()
+            .map(|band| 10.0 * (power_in(&self.power, &band.bins) + 1e-12).log10() + band.tilt_db)
+            .collect();
+        let loudest = loudness.iter().copied().fold(f32::MIN, f32::max);
+        self.reference_db = (self.reference_db - REFERENCE_FALL_DB * dt)
+            .max(loudest)
+            .max(REFERENCE_FLOOR_DB);
+        let floor_db = self.reference_db - RANGE_DB;
+        let levels: Vec<f32> = loudness
+            .iter()
+            .map(|db| ((db - floor_db) / RANGE_DB).clamp(0.0, 1.0))
+            .collect();
+
+        for (index, &level) in levels.iter().enumerate() {
+            let band = &mut self.out.bands[index];
+            *band = level.max(*band - BAND_FALL * dt);
+            let (peak, hold) = (&mut self.out.peaks[index], &mut self.peak_hold[index]);
+            if *band >= *peak {
+                *peak = *band;
+                *hold = PEAK_HOLD;
+            } else if *hold > 0.0 {
+                *hold -= dt;
+            } else {
+                *peak = band.max(*peak - PEAK_FALL * dt);
+            }
+        }
+
+        // The level of a range is the root of the mean square of its bands, which leans
+        // towards the loud ones: a single strong note counts for more than a faint wash.
+        let level_of = |range: &Range<usize>| {
+            let bands = &levels[range.clone()];
+            let mean_square = bands.iter().map(|level| level * level).sum::<f32>();
+            (mean_square / bands.len().max(1) as f32).sqrt()
+        };
+        let [bass, mid, treble] = &self.ranges;
+        self.out.bass = fall_towards(self.out.bass, level_of(bass), dt, LEVEL_RELEASE);
+        self.out.mid = fall_towards(self.out.mid, level_of(mid), dt, LEVEL_RELEASE);
+        self.out.treble = fall_towards(self.out.treble, level_of(treble), dt, LEVEL_RELEASE);
+    }
+
+    /// Look for a beat in the bass of the short spectrum in `self.power`.
+    fn take_beat(&mut self, dt: f32) {
+        let bass = power_in(&self.power, &self.beat_bins);
+        while self
+            .bass_history
+            .front()
+            .is_some_and(|&(time, _)| time < self.time - BEAT_MEMORY)
+        {
+            self.bass_history.pop_front();
+        }
+        let loudest = self
+            .bass_history
+            .iter()
+            .fold(0.0f32, |loudest, &(_, bass)| loudest.max(bass));
+        let just_before = self
+            .bass_history
+            .iter()
+            .filter(|&&(time, _)| time >= self.time - BEAT_RISE_TIME)
+            .fold(f32::INFINITY, |least, &(_, bass)| least.min(bass));
+        let just_before = if just_before.is_finite() {
+            just_before
+        } else {
+            0.0
+        };
+        self.bass_history.push_back((self.time, bass));
+
+        let strong = bass > BEAT_FLOOR && bass >= loudest * BEAT_SHARE;
+        let rising = bass >= just_before * BEAT_RISE;
+        if strong && rising && self.time - self.last_beat >= BEAT_GAP {
+            self.last_beat = self.time;
+            self.out.beat = if loudest > 0.0 {
+                (bass / loudest).min(1.0)
+            } else {
+                1.0
+            };
+            self.out.beats += 1;
+        } else {
+            self.out.beat *= (-dt / BEAT_FADE).exp();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RATE: u32 = 48_000;
+    const FPS: f32 = 60.0;
+
+    fn tone(hz: f32, amplitude: f32, seconds: f32) -> Vec<f32> {
+        (0..(seconds * RATE as f32) as usize)
+            .map(|n| amplitude * (std::f32::consts::TAU * hz * n as f32 / RATE as f32).sin())
+            .collect()
+    }
+
+    /// Show `signal` to `analyzer` the way a player would: sixty looks a second, each at the
+    /// sound up to that moment. `each` sees the analysis after every look.
+    fn play(analyzer: &mut Analyzer, signal: &[f32], mut each: impl FnMut(&Analysis)) {
+        let looks = (signal.len() as f32 / RATE as f32 * FPS) as usize;
+        let mut stereo = vec![0.0; analyzer.input_len()];
+        for look in 1..=looks {
+            let end = (look as f32 / FPS * RATE as f32) as usize;
+            let frames = stereo.len() / CHANNELS;
+            for (index, frame) in stereo.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
+                let sample = (end + index)
+                    .checked_sub(frames)
+                    .map_or(0.0, |position| signal[position]);
+                *frame = [sample, sample];
+            }
+            each(analyzer.update(&stereo, 1.0 / FPS));
+        }
+    }
+
+    /// The analysis after `signal` has played through.
+    fn after(signal: &[f32]) -> Analyzer {
+        let mut analyzer = Analyzer::new(RATE);
+        play(&mut analyzer, signal, |_| {});
+        analyzer
+    }
+
+    fn loudest_band(analysis: &Analysis) -> usize {
+        (0..BANDS)
+            .max_by(|&a, &b| analysis.bands[a].total_cmp(&analysis.bands[b]))
+            .expect("there are bands")
+    }
+
+    #[test]
+    fn bands_run_from_the_lowest_pitch_to_the_highest() {
+        assert_eq!(band_edge_hz(0), LOW_HZ);
+        assert!((band_edge_hz(BANDS) - HIGH_HZ).abs() < 1.0);
+        assert!((0..BANDS).all(|index| band_edge_hz(index) < band_edge_hz(index + 1)));
+
+        let analyzer = Analyzer::new(RATE);
+        assert!(
+            analyzer
+                .bands
+                .iter()
+                .all(|band| band.bins.end - band.bins.start >= 0.999)
+        );
+        let [bass, mid, treble] = &analyzer.ranges;
+        assert!(bass.start == 0 && bass.end == mid.start);
+        assert!(mid.end == treble.start && treble.end == BANDS);
+        assert!(!bass.is_empty() && !mid.is_empty() && !treble.is_empty());
+    }
+
+    #[test]
+    fn silence_shows_nothing() {
+        let analyzer = after(&[0.0; RATE as usize / 2]);
+        let analysis = &analyzer.out;
+        assert!(analysis.bands.iter().all(|&band| band == 0.0));
+        assert!(analysis.left.iter().all(|&sample| sample == 0.0));
+        assert_eq!(
+            (analysis.bass, analysis.mid, analysis.treble),
+            (0.0, 0.0, 0.0)
+        );
+        assert_eq!((analysis.beat, analysis.beats), (0.0, 0));
+    }
+
+    #[test]
+    fn a_tone_lights_the_band_at_its_pitch() {
+        let analyzer = after(&tone(1000.0, 0.5, 0.5));
+        let analysis = &analyzer.out;
+        let loudest = loudest_band(analysis);
+        assert!(
+            band_edge_hz(loudest) <= 1000.0 && 1000.0 <= band_edge_hz(loudest + 1),
+            "band {loudest} starts at {} Hz",
+            band_edge_hz(loudest)
+        );
+        assert!(analysis.bands[loudest] > 0.99);
+        // An octave away there is next to nothing.
+        let per_octave = BANDS as f32 / (HIGH_HZ / LOW_HZ).log2();
+        let octave = per_octave.round() as usize;
+        assert!(analysis.bands[loudest - octave] < 0.1);
+        assert!(analysis.bands[loudest + octave] < 0.1);
+    }
+
+    #[test]
+    fn a_low_tone_is_found_although_its_band_is_narrower_than_a_bin() {
+        let analyzer = after(&tone(41.2, 0.5, 0.5));
+        let loudest = loudest_band(&analyzer.out);
+        let centre = (band_edge_hz(loudest) * band_edge_hz(loudest + 1)).sqrt();
+        assert!(
+            (35.0..48.0).contains(&centre),
+            "loudest band is at {centre} Hz"
+        );
+    }
+
+    #[test]
+    fn a_quiet_tone_fills_the_display_as_a_loud_one_does() {
+        let quiet = after(&tone(1000.0, 0.02, 0.5));
+        assert!(quiet.out.bands[loudest_band(&quiet.out)] > 0.9);
+        let peak = quiet
+            .out
+            .left
+            .iter()
+            .fold(0.0f32, |peak, s| peak.max(s.abs()));
+        assert!((0.3..=1.0).contains(&peak), "waveform peaks at {peak}");
+
+        let loud = after(&tone(1000.0, 1.0, 0.5));
+        let peak = loud
+            .out
+            .left
+            .iter()
+            .fold(0.0f32, |peak, s| peak.max(s.abs()));
+        assert!((0.99..=1.0).contains(&peak), "waveform peaks at {peak}");
+    }
+
+    #[test]
+    fn a_band_falls_back_smoothly_and_its_peak_hangs() {
+        let mut signal = tone(1000.0, 0.5, 0.5);
+        let loudest = loudest_band(&after(&signal).out);
+        signal.extend(vec![0.0; RATE as usize]);
+
+        let mut analyzer = Analyzer::new(RATE);
+        let (mut bands, mut peaks) = (Vec::new(), Vec::new());
+        play(&mut analyzer, &signal, |analysis| {
+            bands.push(analysis.bands[loudest]);
+            peaks.push(analysis.peaks[loudest]);
+        });
+        // Looks 30 to 90 cover the second of silence. The transform still holds some of the
+        // tone for the first 85 ms of it.
+        let silent = &bands[36..];
+        assert!(
+            silent.windows(2).all(|pair| pair[1] <= pair[0]),
+            "{silent:?}"
+        );
+        let step = silent[0] - silent[1];
+        assert!(
+            (step - BAND_FALL / FPS).abs() < 1e-3,
+            "falls by {step} a look"
+        );
+        assert_eq!(*bands.last().expect("looks"), 0.0);
+
+        // A quarter of a second into the silence the band is well down, the peak is not.
+        assert!(
+            bands[45] < 0.75 && peaks[45] > 0.95,
+            "{} {}",
+            bands[45],
+            peaks[45]
+        );
+        assert!(peaks.windows(2).skip(36).all(|pair| pair[1] <= pair[0]));
+        assert!(*peaks.last().expect("looks") < 0.5);
+    }
+
+    #[test]
+    fn bass_and_treble_follow_their_ends_of_the_spectrum() {
+        let low = after(&tone(60.0, 0.5, 0.5));
+        assert!(low.out.bass > 0.4, "bass {}", low.out.bass);
+        assert!(low.out.treble < 0.05, "treble {}", low.out.treble);
+
+        // A single high tone is a small part of the treble: one band in twenty-eight.
+        let high = after(&tone(8000.0, 0.5, 0.5));
+        assert!(high.out.treble > 0.15, "treble {}", high.out.treble);
+        assert!(high.out.bass < 0.05, "bass {}", high.out.bass);
+        assert!(high.out.mid < 0.05, "mid {}", high.out.mid);
+    }
+
+    /// Drum hits: a 60 Hz thump that dies away, every `period` seconds, over a hum too faint
+    /// to count as a beat when it sets in.
+    fn drums(period: f32, seconds: f32) -> Vec<f32> {
+        (0..(seconds * RATE as f32) as usize)
+            .map(|n| {
+                let time = n as f32 / RATE as f32;
+                // The first hit comes after a quarter of a second.
+                let thump = if time < 0.25 {
+                    0.0
+                } else {
+                    0.8 * (-((time - 0.25) % period) / 0.05).exp()
+                };
+                let hum = 0.002;
+                (thump + hum) * (std::f32::consts::TAU * 60.0 * time).sin()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_drum_hit_is_a_beat() {
+        for (period, expected) in [(0.5, 10), (0.4, 12), (0.25, 19)] {
+            let mut analyzer = Analyzer::new(RATE);
+            let mut pulses = Vec::new();
+            play(&mut analyzer, &drums(period, 5.0), |analysis| {
+                pulses.push(analysis.beat)
+            });
+            assert_eq!(
+                analyzer.out.beats, expected,
+                "hits every {period} s for five seconds"
+            );
+            let full = pulses.iter().filter(|&&pulse| pulse > 0.99).count() as u64;
+            assert_eq!(
+                full, expected,
+                "hits of equal strength each give a full pulse"
+            );
+            assert!(pulses.iter().all(|pulse| (0.0..=1.0).contains(pulse)));
+        }
+    }
+
+    #[test]
+    fn a_steady_tone_is_one_beat_at_most() {
+        let analyzer = after(&tone(60.0, 0.8, 5.0));
+        assert!(analyzer.out.beats <= 1, "{} beats", analyzer.out.beats);
+        assert!(analyzer.out.beat < 0.01, "the pulse has faded");
+    }
+
+    #[test]
+    fn a_reset_forgets_the_sound_but_not_the_count_of_beats() {
+        let mut analyzer = after(&drums(0.5, 2.0));
+        let beats = analyzer.out.beats;
+        assert!(beats > 0);
+        analyzer.reset();
+        assert!(analyzer.out.bands.iter().all(|&band| band == 0.0));
+        assert_eq!(analyzer.out.beats, beats);
+        assert_eq!(analyzer.reference_db, REFERENCE_FLOOR_DB);
+    }
+
+    #[test]
+    fn points_between_bands_are_blended() {
+        let mut analysis = Analysis::silent();
+        analysis.bands[0] = 1.0;
+        analysis.bands[1] = 0.5;
+        analysis.bands[BANDS - 1] = 0.25;
+        assert_eq!(analysis.band_at(0.0), 1.0);
+        assert_eq!(analysis.band_at(1.0), 0.25);
+        assert_eq!(analysis.band_at(7.0), 0.25);
+        let half_a_band = 0.5 / (BANDS - 1) as f32;
+        assert!((analysis.band_at(half_a_band) - 0.75).abs() < 1e-4);
+    }
+}

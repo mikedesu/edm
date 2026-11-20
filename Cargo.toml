@@ -2,7 +2,7 @@
 name = "demors"
 version = "0.1.0"
 edition = "2024"
-description = "Terminal demo experiments: video as truecolour Unicode block glyphs, through notcurses"
+description = "Terminal demo experiments: video, and music with visuals, as truecolour Unicode block glyphs through notcurses"
 
 [dependencies]
 cpal = "0.18.2"

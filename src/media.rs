@@ -53,49 +53,99 @@ impl FrameRate {
     }
 }
 
+/// What a file holds.
+#[derive(Debug, PartialEq)]
 pub struct MediaInfo {
+    /// The moving picture, if the file has one. Cover art in a music file is not one.
+    pub video: Option<VideoInfo>,
+    pub has_audio: bool,
+    /// Length in seconds, when the file states it.
+    pub duration: Option<f64>,
+    /// Artist and title from the tags of the file, when it has them.
+    pub title: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct VideoInfo {
     /// Display width over height, with non-square source pixels accounted for.
     pub aspect: f64,
     pub rate: FrameRate,
-    pub has_audio: bool,
 }
 
 pub fn probe(path: &Path) -> Result<MediaInfo> {
     let video = ffprobe(
         path,
         "v:0",
-        "stream=width,height,sample_aspect_ratio,r_frame_rate,avg_frame_rate",
+        "stream=width,height,sample_aspect_ratio,r_frame_rate,avg_frame_rate\
+         :stream_disposition=attached_pic:format=duration:format_tags=title,artist",
     )?;
-    let has_audio = ffprobe(path, "a:0", "stream=codec_type")?.contains("codec_type=audio");
-    parse_probe(&video, has_audio)
-        .ok_or_else(|| format!("{}: no video stream", path.display()).into())
+    // Ogg files keep their tags on the stream rather than on the file.
+    let audio = ffprobe(path, "a:0", "stream=codec_type:stream_tags=title,artist")?;
+    Ok(parse_probe(&video, &audio))
 }
 
-/// Read ffprobe's `key=value` lines. `None` if they do not describe a video stream.
-fn parse_probe(video: &str, has_audio: bool) -> Option<MediaInfo> {
-    let field = |name: &str| {
-        video
-            .lines()
-            .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+/// Read ffprobe's `key=value` lines: `video` about the first video stream and the file as a
+/// whole, `audio` about the first audio stream.
+fn parse_probe(video: &str, audio: &str) -> MediaInfo {
+    let field = |text: &'_ str, name: &str| -> Option<String> {
+        text.lines().find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            // Tag names come in whatever case the file's format uses.
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_string())
+        })
     };
+    let tag = |name: &str| {
+        let key = format!("TAG:{name}");
+        field(video, &key)
+            .or_else(|| field(audio, &key))
+            .filter(|value| !value.is_empty())
+    };
+
+    let title = match (tag("artist"), tag("title")) {
+        // Titles of downloaded files often name the artist already.
+        (Some(artist), Some(title))
+            if !title.to_lowercase().starts_with(&artist.to_lowercase()) =>
+        {
+            Some(format!("{artist} - {title}"))
+        }
+        (_, title) => title,
+    };
+    MediaInfo {
+        video: parse_video(&|name| field(video, name)),
+        has_audio: field(audio, "codec_type").as_deref() == Some("audio"),
+        duration: field(video, "duration")
+            .and_then(|duration| duration.parse::<f64>().ok())
+            .filter(|duration| duration.is_finite() && *duration > 0.0),
+        title,
+    }
+}
+
+/// The video stream that `field` describes, unless there is none or it is a still picture
+/// attached to the file, such as the cover of an album.
+fn parse_video(field: &dyn Fn(&str) -> Option<String>) -> Option<VideoInfo> {
+    if field("DISPOSITION:attached_pic").as_deref() == Some("1") {
+        return None;
+    }
     let width: f64 = field("width")?.parse().ok()?;
     let height: f64 = field("height")?.parse().ok()?;
     if width <= 0.0 || height <= 0.0 {
         return None;
     }
     let pixel_aspect = field("sample_aspect_ratio")
-        .and_then(|ratio| ratio.split_once(':'))
-        .and_then(|(num, den)| Some(num.parse::<f64>().ok()? / den.parse::<f64>().ok()?))
+        .and_then(|ratio| {
+            let (num, den) = ratio.split_once(':')?;
+            Some(num.parse::<f64>().ok()? / den.parse::<f64>().ok()?)
+        })
         .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
         .unwrap_or(1.0);
     let rate = ["r_frame_rate", "avg_frame_rate"]
         .into_iter()
-        .find_map(|name| FrameRate::parse(field(name)?))
+        .find_map(|name| FrameRate::parse(&field(name)?))
         .unwrap_or(FALLBACK_RATE);
-    Some(MediaInfo {
+    Some(VideoInfo {
         aspect: width * pixel_aspect / height,
         rate,
-        has_audio,
     })
 }
 
@@ -279,24 +329,33 @@ mod tests {
         assert_eq!(source.capped(120.0), source);
     }
 
+    const AUDIO: &str = "codec_type=audio\n";
+
     #[test]
     fn probe_output_becomes_media_info() {
         let video = "width=1920\nheight=1080\nsample_aspect_ratio=1:1\nr_frame_rate=60/1\n\
-                     avg_frame_rate=60/1\n";
-        let info = parse_probe(video, true).expect("video stream");
-        assert!((info.aspect - 16.0 / 9.0).abs() < 1e-9);
-        assert_eq!(info.rate, FrameRate { num: 60, den: 1 });
+                     avg_frame_rate=60/1\nDISPOSITION:attached_pic=0\nduration=36.421000\n\
+                     TAG:title=Welcome to evildojo\nTAG:ARTIST=darkmage of evildojo\n";
+        let info = parse_probe(video, AUDIO);
+        let picture = info.video.expect("a video stream");
+        assert!((picture.aspect - 16.0 / 9.0).abs() < 1e-9);
+        assert_eq!(picture.rate, FrameRate { num: 60, den: 1 });
         assert!(info.has_audio);
+        assert_eq!(info.duration, Some(36.421));
+        assert_eq!(
+            info.title.as_deref(),
+            Some("darkmage of evildojo - Welcome to evildojo")
+        );
     }
 
     #[test]
     fn anamorphic_pixels_widen_the_aspect() {
         let video = "width=720\nheight=576\nsample_aspect_ratio=16:15\nr_frame_rate=25/1\n";
-        let info = parse_probe(video, false).expect("video stream");
+        let picture = parse_probe(video, "").video.expect("a video stream");
         assert!(
-            (info.aspect - 4.0 / 3.0).abs() < 1e-9,
+            (picture.aspect - 4.0 / 3.0).abs() < 1e-9,
             "aspect {}",
-            info.aspect
+            picture.aspect
         );
     }
 
@@ -304,19 +363,63 @@ mod tests {
     fn unusable_rate_falls_back_to_the_average_then_the_default() {
         let average = "width=640\nheight=480\nsample_aspect_ratio=N/A\nr_frame_rate=90000/1\navg_frame_rate=24/1\n";
         assert_eq!(
-            parse_probe(average, false).expect("video stream").rate,
+            parse_probe(average, "").video.expect("a video stream").rate,
             FrameRate { num: 24, den: 1 }
         );
         let neither = "width=640\nheight=480\nr_frame_rate=0/0\navg_frame_rate=0/0\n";
         assert_eq!(
-            parse_probe(neither, false).expect("video stream").rate,
+            parse_probe(neither, "").video.expect("a video stream").rate,
             FALLBACK_RATE
         );
     }
 
     #[test]
-    fn file_without_video_is_rejected() {
-        assert!(parse_probe("", true).is_none());
-        assert!(parse_probe("codec_type=audio\n", true).is_none());
+    fn a_music_file_has_sound_and_no_picture() {
+        let info = parse_probe("duration=246.373333\nTAG:TITLE=Voodoo People\n", AUDIO);
+        assert_eq!(info.video, None);
+        assert!(info.has_audio);
+        assert_eq!(info.duration, Some(246.373333));
+        assert_eq!(info.title.as_deref(), Some("Voodoo People"));
+    }
+
+    #[test]
+    fn cover_art_is_not_a_video() {
+        let cover = "width=489\nheight=489\nsample_aspect_ratio=1:1\nr_frame_rate=90000/1\n\
+                     avg_frame_rate=0/0\nDISPOSITION:attached_pic=1\nduration=233.665306\n";
+        let info = parse_probe(cover, AUDIO);
+        assert_eq!(info.video, None);
+        assert!(info.has_audio);
+    }
+
+    #[test]
+    fn a_title_that_names_its_artist_is_left_alone() {
+        let tags = "TAG:title=$UICIDEBOY$ - ANTARCTICA (Lyric Video)\nTAG:artist=$uicideboy$\n";
+        assert_eq!(
+            parse_probe(tags, AUDIO).title.as_deref(),
+            Some("$UICIDEBOY$ - ANTARCTICA (Lyric Video)")
+        );
+    }
+
+    #[test]
+    fn tags_on_the_audio_stream_count_too() {
+        let info = parse_probe(
+            "duration=0.845063\n",
+            "codec_type=audio\nTAG:TITLE=Success\n",
+        );
+        assert_eq!(info.title.as_deref(), Some("Success"));
+    }
+
+    #[test]
+    fn a_file_with_nothing_to_play_says_so() {
+        let info = parse_probe("duration=N/A\n", "");
+        assert_eq!(
+            info,
+            MediaInfo {
+                video: None,
+                has_audio: false,
+                duration: None,
+                title: None
+            }
+        );
     }
 }

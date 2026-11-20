@@ -59,6 +59,15 @@ impl Clock {
         *lock(&self.offset) = Some(media_time - self.origin.elapsed().as_secs_f64());
     }
 
+    /// Move the clock to `media_time`, running or paused as it is.
+    pub fn seek(&mut self, media_time: f64) {
+        if self.frozen.is_some() {
+            self.frozen = Some(media_time);
+        } else {
+            self.start_at(media_time);
+        }
+    }
+
     pub fn pause(&mut self) {
         self.frozen = self.now();
     }
@@ -150,6 +159,22 @@ mod tests {
             resumed >= frozen && resumed < frozen + 0.02,
             "resumed at {resumed}, froze at {frozen}"
         );
+    }
+
+    #[test]
+    fn a_seek_moves_the_clock_whether_it_runs_or_not() {
+        let mut clock = Clock::new();
+        clock.start_at(3.0);
+        clock.seek(40.0);
+        let now = clock.now().expect("started");
+        assert!((40.0..40.5).contains(&now), "got {now}");
+
+        clock.pause();
+        clock.seek(90.0);
+        assert_eq!(clock.now(), Some(90.0));
+        clock.resume();
+        let now = clock.now().expect("started");
+        assert!((90.0..90.5).contains(&now), "got {now}");
     }
 
     #[test]
