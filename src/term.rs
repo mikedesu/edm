@@ -138,6 +138,26 @@ pub struct Term {
     panels: Vec<*mut ffi::ncplane>,
 }
 
+/// Leave the signals that tell of a resized terminal to notcurses. This has to be called
+/// before any thread is started.
+///
+/// notcurses waits for those signals on a thread of its own, and blocks them on the thread
+/// it is started from so that its own is the one to get them. A thread that was started
+/// before notcurses, such as the one that plays the sound, knows nothing of that and takes
+/// them. notcurses then does not hear of a resize until the next key wakes it. Blocked here,
+/// first thing, they stay blocked on every thread started later.
+pub fn leave_resizes_to_notcurses() {
+    // SAFETY: the set is a local value, set up by sigemptyset before it is used, and
+    // changing the signal mask of the calling thread is safe at any time.
+    unsafe {
+        let mut signals: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut signals);
+        libc::sigaddset(&mut signals, libc::SIGWINCH);
+        libc::sigaddset(&mut signals, libc::SIGCONT);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &signals, ptr::null_mut());
+    }
+}
+
 /// A notcurses channel: a colour with how much of what lies under it shows through.
 fn channel(colour: Rgb8, alpha: u32) -> u64 {
     let [red, green, blue] = colour.map(u64::from);

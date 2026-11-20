@@ -682,6 +682,7 @@ fn play(options: &Options) -> Result<String> {
 }
 
 fn main() -> ExitCode {
+    term::leave_resizes_to_notcurses();
     let options = match parse_args(env::args().skip(1)) {
         Ok(Some(options)) => options,
         Ok(None) => {
