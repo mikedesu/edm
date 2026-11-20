@@ -373,12 +373,15 @@ impl Player {
         let Some(top) = &mut self.help else {
             return false;
         };
+        // How far down it can go is known only where it is drawn, which brings this back
+        // to the last line that shows anything. Until then it must not run over.
         match key {
             Key::Up | Key::Char('k') => *top = top.saturating_sub(1),
-            Key::Down | Key::Char('j') => *top += 1,
+            Key::Down | Key::Char('j') => *top = top.saturating_add(1),
             Key::PageUp => *top = top.saturating_sub(self.page),
-            Key::PageDown => *top += self.page,
-            Key::Home => *top = 0,
+            Key::PageDown => *top = top.saturating_add(self.page),
+            Key::Home | Key::Char('g') => *top = 0,
+            Key::End | Key::Char('G') => *top = usize::MAX,
             _ => self.help = None,
         }
         self.changed = true;
@@ -2613,6 +2616,14 @@ mod tests {
         assert_eq!(player.help, Some(6));
         assert!(player.help_key(Key::Home));
         assert!(player.help_key(Key::PageUp));
+        assert_eq!(player.help, Some(0));
+        // To the end and on from there: it stays up, and goes no further than there is.
+        for key in [Key::End, Key::Down, Key::PageDown, Key::Char('G')] {
+            assert!(player.help_key(key));
+            assert_eq!(player.at(), At::Help, "{key:?} put it away");
+        }
+        assert_eq!(player.help, Some(usize::MAX));
+        assert!(player.help_key(Key::Char('g')));
         assert_eq!(player.help, Some(0));
         // Any other key puts it away and does nothing else: not even q quits from here.
         assert!(player.help_key(Key::Char('q')));
