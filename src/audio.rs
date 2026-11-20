@@ -55,6 +55,27 @@ const SILENT_PERIOD: Duration = Duration::from_millis(10);
 /// The most frames the output that plays to nobody takes at once, however late it is.
 const SILENT_MAX_FRAMES: usize = SILENT_RATE as usize / 10;
 
+/// Where a file stands against the count of frames handed to the device: the frame counted
+/// `base` is the one at `origin` seconds of the file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Timeline {
+    origin: f64,
+    base: u64,
+}
+
+impl Timeline {
+    /// The media time of the frame counted `count`, at `rate` frames a second.
+    fn time_of(self, count: u64, rate: u32) -> f64 {
+        self.origin + (count as f64 - self.base as f64) / f64::from(rate)
+    }
+
+    /// The count of the frame at `media_time`. It is below nought for a time that far before
+    /// the first frame ever handed over.
+    fn count_at(self, media_time: f64, rate: u32) -> i64 {
+        self.base as i64 + ((media_time - self.origin) * f64::from(rate)).round() as i64
+    }
+}
+
 struct State {
     /// Interleaved stereo samples waiting for the device.
     queue: VecDeque<f32>,
@@ -62,10 +83,12 @@ struct State {
     generation: u64,
     /// The decoder has delivered everything in the file.
     decoded_all: bool,
-    /// Media time of the first frame of this decode.
-    origin: f64,
-    /// Frames of this decode handed to the device so far.
-    played: u64,
+    /// Frames handed to the device since the sound was last stopped. The sound kept for
+    /// analysis is laid down by this count, and not by how far into a file a frame is: that
+    /// starts again with every file, and the sound that is kept must not.
+    handed: u64,
+    /// Where the file that is playing stands against that count.
+    line: Timeline,
     paused: bool,
     /// The gain asked for, and the gain the last buffer ended on. A buffer ramps from the
     /// second to the first.
@@ -88,6 +111,13 @@ struct State {
     last_asked: Instant,
 }
 
+impl State {
+    /// Frames of the file that is playing handed to the device so far.
+    fn played(&self) -> u64 {
+        self.handed - self.line.base
+    }
+}
+
 /// What the reader thread, the device thread and the owner of an [`Audio`] have in common.
 struct Shared {
     state: Mutex<State>,
@@ -102,8 +132,11 @@ impl Shared {
             queue: VecDeque::new(),
             generation: 0,
             decoded_all: false,
-            origin: 0.0,
-            played: 0,
+            handed: 0,
+            line: Timeline {
+                origin: 0.0,
+                base: 0,
+            },
             paused: false,
             gain: 1.0,
             gain_now: 1.0,
@@ -151,7 +184,7 @@ impl Shared {
         // cut off in mid-swing is heard as a click.
         let target = if state.paused { 0.0 } else { state.gain };
         let holding = state.paused && state.gain_now == 0.0;
-        let primed = state.played > 0
+        let primed = state.played() > 0
             || state.decoded_all
             || state.queue.len() >= self.samples_in(PREFILL_SECONDS);
         let take = if holding || !primed {
@@ -160,7 +193,7 @@ impl Shared {
             wanted.min(state.queue.len() / CHANNELS)
         };
 
-        let first = state.played;
+        let first = state.handed;
         let step = (target - state.gain_now) / take.max(1) as f32;
         let mut gain = state.gain_now;
         let frames = out.as_chunks_mut::<CHANNELS>().0;
@@ -176,14 +209,14 @@ impl Shared {
         if take > 0 {
             state.gain_now = target;
         }
-        state.played += take as u64;
+        state.handed += take as u64;
         state.latency = Some(match state.latency {
             Some(average) => average + LATENCY_BLEND * (latency - average),
             None => latency,
         });
 
         let position = (take > 0).then(|| {
-            let media_time = state.origin + self.seconds(first) - latency;
+            let media_time = state.line.time_of(first, self.rate) - latency;
             (media_time, std::mem::take(&mut state.resync))
         });
         if take < wanted && !state.paused {
@@ -193,7 +226,7 @@ impl Shared {
             } else {
                 // The queue ran dry. The clock runs on without the sound meanwhile, so the
                 // next position is a fresh start for it.
-                if !state.resync && first > 0 {
+                if !state.resync && first > state.line.base {
                     state.starved += 1;
                 }
                 state.resync = true;
@@ -240,13 +273,12 @@ impl Shared {
     fn window(&self, media_time: f64, out: &mut [f32]) {
         let state = self.lock();
         let frames = (out.len() / CHANNELS) as i64;
-        let played = state.played as i64;
-        let end = ((media_time - state.origin) * f64::from(self.rate)).round() as i64;
-        let end = end.min(played);
-        let kept_from = played - HISTORY_FRAMES as i64;
+        let handed = state.handed as i64;
+        let end = state.line.count_at(media_time, self.rate).min(handed);
+        let kept_from = handed - HISTORY_FRAMES as i64;
         for (index, frame) in out.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
             let position = end - frames + index as i64;
-            let kept = position >= 0 && position >= kept_from && position < played;
+            let kept = position >= 0 && position >= kept_from && position < handed;
             *frame = if kept {
                 state.history[position as usize % HISTORY_FRAMES]
             } else {
@@ -421,7 +453,7 @@ impl Audio {
         let samples = pipe.take_samples().expect("a new pipe has its samples");
         let generation = {
             let mut state = self.shared.lock();
-            state.origin = start;
+            state.line.origin = start;
             // Sound that starts in mid-file is faded in, for the same reason a pause fades out.
             state.gain_now = if start > 0.0 { 0.0 } else { state.gain };
             state.generation
@@ -443,7 +475,8 @@ impl Audio {
             state.generation += 1;
             state.queue.clear();
             state.decoded_all = false;
-            state.played = 0;
+            state.handed = 0;
+            state.line.base = 0;
             state.resync = true;
             state.ended_at = None;
             state.history.fill([0.0; CHANNELS]);
@@ -480,7 +513,7 @@ impl Audio {
         {
             return Some(Failure::Device(error.clone()));
         }
-        (state.decoded_all && state.played == 0 && state.queue.is_empty())
+        (state.decoded_all && state.played() == 0 && state.queue.is_empty())
             .then_some(Failure::NoSound)
     }
 
@@ -657,7 +690,7 @@ mod tests {
         let (shared, clock) = (playing(100), Clock::new());
         assert_eq!(render(&shared, 50, 0.0, &clock), ramp(0, 50));
         assert_eq!(render(&shared, 50, 0.0, &clock), ramp(50, 50));
-        assert_eq!(shared.lock().played, 100);
+        assert_eq!(shared.lock().played(), 100);
     }
 
     #[test]
@@ -680,7 +713,7 @@ mod tests {
     #[test]
     fn the_clock_is_set_to_what_is_being_heard() {
         let (shared, clock) = (playing(200), Clock::new());
-        shared.lock().origin = 60.0;
+        shared.lock().line.origin = 60.0;
         // The first frame of this buffer is heard half a second from now.
         render(&shared, 50, 0.5, &clock);
         let now = clock.now().expect("the first buffer starts the clock");
@@ -720,7 +753,7 @@ mod tests {
         assert_eq!(render(&shared, 2, 0.0, &clock), [0.5, 0.5, 0.0, 0.0]);
         assert_eq!(render(&shared, 2, 0.0, &clock), [0.0; 4]);
         assert_eq!(render(&shared, 2, 0.0, &clock), [0.0; 4]);
-        assert_eq!(shared.lock().played, 2);
+        assert_eq!(shared.lock().played(), 2);
 
         shared.lock().paused = false;
         assert_eq!(render(&shared, 2, 0.0, &clock), [0.5, 0.5, 1.0, 1.0]);
@@ -770,7 +803,7 @@ mod tests {
     #[test]
     fn a_window_holds_the_frames_heard_just_before_a_moment() {
         let (shared, clock) = (playing(100), Clock::new());
-        shared.lock().origin = 2.0;
+        shared.lock().line.origin = 2.0;
         render(&shared, 80, 0.0, &clock);
 
         let mut out = [9.9; 6];
@@ -804,6 +837,43 @@ mod tests {
         // Frames 9 and 10: the first was overwritten by frame 9 + HISTORY_FRAMES.
         shared.window(0.011, &mut out);
         assert_eq!(out, [0.0, 0.0, 10.0, -10.0]);
+    }
+
+    #[test]
+    fn a_window_reaches_back_past_the_start_of_a_file_into_the_sound_before_it() {
+        let (shared, clock) = (playing(100), Clock::new());
+        render(&shared, 60, 0.0, &clock);
+        // As if another file had begun with frame 60, at ten seconds of its own time. The
+        // count of frames runs on, so what was heard just before it is still to be found.
+        shared.lock().line = Timeline {
+            origin: 10.0,
+            base: 60,
+        };
+        render(&shared, 20, 0.0, &clock);
+        assert_eq!(shared.lock().played(), 20);
+
+        let mut out = [9.9; 6];
+        shared.window(10.002, &mut out);
+        assert_eq!(out, [59.0, -59.0, 60.0, -60.0, 61.0, -61.0]);
+        // The clock goes by the time of the file that is playing.
+        let now = clock.now().expect("started");
+        assert!((10.0..10.03).contains(&now), "got {now}");
+    }
+
+    #[test]
+    fn a_stop_starts_the_count_of_frames_again() {
+        let (shared, clock) = (playing(100), Clock::new());
+        render(&shared, 60, 0.0, &clock);
+        let mut audio = audio_around(shared);
+        audio.stop();
+        {
+            let state = audio.shared.lock();
+            assert_eq!((state.handed, state.line.base), (0, 0));
+        }
+        // Nothing of what was playing is left to look back on.
+        let mut out = [9.9; 4];
+        audio.window(0.06, &mut out);
+        assert_eq!(out, [0.0; 4]);
     }
 
     fn audio_around(shared: Shared) -> Audio {
@@ -993,7 +1063,7 @@ mod tests {
             (0.25..0.5).contains(&now),
             "the clock reads {now} at the end"
         );
-        let played = audio.shared.lock().played;
+        let played = audio.shared.lock().played();
         assert!(
             (4750..4850).contains(&played),
             "0.1 s was left, {played} frames played"
