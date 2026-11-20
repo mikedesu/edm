@@ -16,7 +16,7 @@ use crate::effects::{self, Scene};
 use crate::library::{self, Places, Saved};
 use crate::playlist::{self, Playlist, Scroll};
 use crate::tags::{self, Tag, Tags};
-use crate::term::{Blitter, Key, Mouse, MouseDid, PanelId, Term};
+use crate::term::{Blitter, Button, Key, Mouse, MouseDid, PanelId, Term};
 use crate::views::{self, Bar, Frame, HelpLine, Note};
 use crate::{DEFAULT_CELL_PX, IDLE_POLL, NAME, Options, Result};
 
@@ -98,6 +98,9 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
     (
         "With the mouse",
         &[
+            ("click", "play a file, open a playlist"),
+            ("", "go into a folder, mark a file there"),
+            ("right button", "go back out"),
             ("wheel", "move through a list"),
             ("shift", "held, leaves the mouse to the terminal"),
         ],
@@ -404,6 +407,19 @@ struct Player {
     places: Places,
     /// It has been noted that the folder of the browser could not be remembered.
     forgetful: bool,
+    /// The line of a list that the left button of the mouse is held on.
+    grab: Option<Grab>,
+}
+
+/// A line of a list that the left button of the mouse went down on. A click is the button
+/// coming up again on that line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Grab {
+    /// What was showing, and the line of it, counted from the top of the list.
+    at: At,
+    line: usize,
+    /// The mouse has been over another line since: this is no click any more.
+    moved: bool,
 }
 
 impl Player {
@@ -436,6 +452,7 @@ impl Player {
             help: None,
             places,
             forgetful: false,
+            grab: None,
         }
     }
 
@@ -1093,15 +1110,129 @@ impl Player {
         self.scroll.step(by, self.rows());
     }
 
-    /// Something the mouse did. Where that comes to the same as a key being pressed, the
-    /// key is returned, and the caller is to take it for one.
-    fn mouse(&mut self, mouse: Mouse) -> Option<Key> {
+    /// Something the mouse did, in a terminal of `size` columns and lines. Where that comes
+    /// to the same as a key being pressed, the key is returned, and the caller is to take
+    /// it for one.
+    ///
+    /// One click does the thing: it plays a file, goes into a folder, marks a file there,
+    /// opens a saved playlist. A click is the left button going down on a line and coming
+    /// up on the same one. The right button goes back.
+    fn mouse(&mut self, mouse: Mouse, size: (u32, u32)) -> Option<Key> {
+        let frame = Frame::of(size.1);
+        let line = self.line_at(&frame, mouse.y);
         match mouse.did {
             MouseDid::WheelUp => self.roll(-WHEEL_LINES),
             MouseDid::WheelDown => self.roll(WHEEL_LINES),
+            MouseDid::Down(Button::Left) => self.press(line),
+            MouseDid::Dragged(Button::Left) => {
+                if let Some(grab) = &mut self.grab
+                    && line != Some(grab.line)
+                {
+                    grab.moved = true;
+                }
+            }
+            MouseDid::Up(Button::Left) => self.let_go(line),
+            MouseDid::Down(Button::Right) => self.go_back(),
             _ => {}
         }
         None
+    }
+
+    /// The line of the list that is showing which is on line `y` of the terminal, counted
+    /// from the top of the list. It may be past the end of the list.
+    fn line_at(&self, frame: &Frame, y: u32) -> Option<usize> {
+        let (first, height) = frame.list;
+        let top = match &self.over {
+            Over::Browser(browser) => browser.scroll.top,
+            Over::Picker(picker) => picker.scroll.top,
+            Over::Nothing | Over::Filter | Over::Save(_) => self.scroll.top,
+        };
+        (first..first + height)
+            .contains(&y)
+            .then(|| top + (y - first) as usize)
+    }
+
+    /// The left button went down, over line `line` of the list if it was over the list.
+    fn press(&mut self, line: Option<usize>) {
+        self.grab = None;
+        let at = self.at();
+        let lines = match (at, &self.over) {
+            // Any click puts the list of keys away, as any key does.
+            (At::Help, _) => {
+                self.help = None;
+                self.changed = true;
+                return;
+            }
+            // The mouse has nothing to say to a name that is being typed.
+            (At::Save | At::Visual, _) => return,
+            (_, Over::Browser(browser)) => browser.entries().len(),
+            (_, Over::Picker(picker)) => picker.lists.len(),
+            (_, _) => self.rows(),
+        };
+        let Some(line) = line else {
+            return;
+        };
+        // An empty playlist says that Enter brings up the folders. So does a click on it.
+        if at == At::List && self.list.len() == 0 {
+            self.open_browser();
+            return;
+        }
+        if line >= lines {
+            return;
+        }
+        match &mut self.over {
+            Over::Browser(browser) => browser.scroll.cursor = line,
+            Over::Picker(picker) => picker.scroll.cursor = line,
+            _ => self.scroll.cursor = line,
+        }
+        self.grab = Some(Grab {
+            at,
+            line,
+            moved: false,
+        });
+        self.changed = true;
+    }
+
+    /// The left button came up, over line `line` of the list if it was over the list.
+    fn let_go(&mut self, line: Option<usize>) {
+        let Some(grab) = self.grab.take() else {
+            return;
+        };
+        if grab.moved || grab.at != self.at() || line != Some(grab.line) {
+            return;
+        }
+        match &mut self.over {
+            Over::Browser(browser) => browser.click(grab.line),
+            Over::Picker(picker) => {
+                picker.scroll.cursor = grab.line;
+                self.open_picked();
+            }
+            Over::Save(_) => return,
+            Over::Nothing | Over::Filter => {
+                // A filter that is being typed is kept, as Enter keeps it.
+                self.over = Over::Nothing;
+                if let Some(track) = self.track_at(grab.line) {
+                    self.scroll.cursor = grab.line;
+                    self.play(track);
+                }
+            }
+        }
+        self.changed = true;
+    }
+
+    /// The right button: back out of what is showing, as far as there is a way back.
+    fn go_back(&mut self) {
+        if self.help.is_some() {
+            self.help = None;
+        } else {
+            match &mut self.over {
+                Over::Browser(browser) => browser.back(),
+                Over::Picker(_) => self.over = Over::Nothing,
+                _ => return,
+            }
+        }
+        self.grab = None;
+        self.changed = true;
     }
 
     /// Move the list that is showing `by` lines, the way a wheel does.
@@ -1736,7 +1867,7 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
             // The mouse is not a key, and the screens that take every key for their own
             // must not get it. What it did may come to the same as a key, though.
             let key = match key {
-                Key::Mouse(mouse) => match player.mouse(mouse) {
+                Key::Mouse(mouse) => match player.mouse(mouse, term.size()) {
                     Some(key) => key,
                     None => continue,
                 },
@@ -2476,9 +2607,224 @@ mod tests {
         assert_eq!(player.deck.began_at, 0.0);
     }
 
+    /// The size of the terminal in the tests of the mouse: a heading on lines 0 and 1, the
+    /// list on the ten lines from 2, the note on line 12 and the bar on lines 13 and 14.
+    const SIZE: (u32, u32) = (80, 15);
+
     /// What the player makes of the mouse doing `did` over column `x` of line `y`.
     fn mouse(player: &mut Player, did: MouseDid, x: u32, y: u32) -> Option<Key> {
-        player.mouse(Mouse { did, x, y })
+        player.mouse(Mouse { did, x, y }, SIZE)
+    }
+
+    /// Click the left button on line `y` of the terminal.
+    fn click(player: &mut Player, y: u32) {
+        assert_eq!(mouse(player, MouseDid::Down(Button::Left), 10, y), None);
+        assert_eq!(mouse(player, MouseDid::Up(Button::Left), 10, y), None);
+    }
+
+    #[test]
+    fn one_click_on_a_file_plays_it() {
+        let mut player = player(&["a", "b", "c", "bad", "e"]);
+        player.page = 10;
+        player.play(0);
+        // The third file is on the third line of the list.
+        click(&mut player, 4);
+        assert_eq!(loaded(&player), Some("C"));
+        assert_eq!(player.list.playing(), Some(2));
+        assert_eq!(player.scroll.cursor, 2);
+
+        // The cursor goes to the line as soon as the button is down, and nothing plays
+        // until it comes up there.
+        mouse(&mut player, MouseDid::Down(Button::Left), 3, 2);
+        assert_eq!(player.scroll.cursor, 0);
+        assert_eq!(loaded(&player), Some("C"));
+        mouse(&mut player, MouseDid::Up(Button::Left), 70, 2);
+        assert_eq!(loaded(&player), Some("A"));
+
+        // Moved to another line and let go there, it was no click.
+        mouse(&mut player, MouseDid::Down(Button::Left), 3, 3);
+        mouse(&mut player, MouseDid::Dragged(Button::Left), 3, 4);
+        mouse(&mut player, MouseDid::Up(Button::Left), 3, 4);
+        assert_eq!(loaded(&player), Some("A"));
+        // Nor is it one when the mouse came back to the line it left.
+        mouse(&mut player, MouseDid::Down(Button::Left), 3, 3);
+        mouse(&mut player, MouseDid::Dragged(Button::Left), 3, 4);
+        mouse(&mut player, MouseDid::Dragged(Button::Left), 3, 3);
+        mouse(&mut player, MouseDid::Up(Button::Left), 3, 3);
+        assert_eq!(loaded(&player), Some("A"));
+
+        // A click under the last file, on the heading or on the note plays nothing.
+        for y in [7, 11, 0, 1, 12] {
+            click(&mut player, y);
+            assert_eq!(loaded(&player), Some("A"), "after a click on line {y}");
+        }
+        // A file that will not play says so, and what was playing goes on.
+        click(&mut player, 5);
+        assert_eq!(loaded(&player), Some("A"));
+        assert_eq!(news(&player), Some("cannot play bad.mp3: it is bad"));
+        // A click ends a pause, as Enter does.
+        player.toggle();
+        click(&mut player, 6);
+        assert_eq!(loaded(&player), Some("E"));
+        assert!(!player.deck.paused);
+    }
+
+    #[test]
+    fn a_click_is_aimed_at_what_is_on_screen() {
+        let names: Vec<String> = (0..40).map(|n| format!("file{n}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut player = player(&names);
+        player.page = 10;
+        // The list has been moved on by six lines.
+        mouse(&mut player, MouseDid::WheelDown, 5, 5);
+        mouse(&mut player, MouseDid::WheelDown, 5, 5);
+        click(&mut player, 2);
+        assert_eq!(loaded(&player), Some("FILE6"));
+        click(&mut player, 11);
+        assert_eq!(loaded(&player), Some("FILE15"));
+
+        // With a filter on, a line is a file that shows.
+        type_filter(&mut player, "file3");
+        assert_eq!(showing(&player).len(), 11);
+        // The filter is still being typed. A click plays, and keeps it.
+        click(&mut player, 4);
+        assert_eq!(loaded(&player), Some("FILE31"));
+        assert_eq!(player.at(), At::List);
+        assert_eq!(player.filter, "file3");
+
+        // In a terminal with no room for a heading the list begins on the first line.
+        let small = (80, 6);
+        player.end_filter();
+        player.scroll = Scroll::default();
+        for did in [MouseDid::Down(Button::Left), MouseDid::Up(Button::Left)] {
+            player.mouse(Mouse { did, x: 0, y: 1 }, small);
+        }
+        assert_eq!(loaded(&player), Some("FILE1"));
+    }
+
+    #[test]
+    fn the_mouse_leaves_a_name_that_is_being_typed_alone() {
+        let scratch = Scratch::new();
+        let mut player = player_at_home(&scratch, &["a", "b"]);
+        player.page = 10;
+        player.play(0);
+        player.ask_for_name();
+        assert_eq!(player.at(), At::Save);
+        click(&mut player, 3);
+        mouse(&mut player, MouseDid::Down(Button::Right), 3, 3);
+        assert_eq!(player.at(), At::Save);
+        assert_eq!(loaded(&player), Some("A"));
+        assert_eq!(player.scroll.cursor, 0);
+    }
+
+    #[test]
+    fn a_click_on_an_empty_playlist_brings_up_the_folders() {
+        let scratch = Scratch::new();
+        let mut player = player_at_home(&scratch, &[]);
+        player.page = 10;
+        // Not on the heading or the note, which say nothing of the kind.
+        click(&mut player, 0);
+        click(&mut player, 12);
+        assert_eq!(player.at(), At::List);
+        click(&mut player, 6);
+        assert_eq!(player.at(), At::Browser);
+    }
+
+    #[test]
+    fn in_the_folders_a_click_goes_in_or_marks_and_the_right_button_goes_back() {
+        let scratch = Scratch::new();
+        let mut player = player_at_home(&scratch, &[]);
+        player.page = 10;
+        player.open_browser();
+        let browser = |player: &Player| -> (String, usize, usize) {
+            let Over::Browser(browser) = &player.over else {
+                panic!("the browser is not up");
+            };
+            let folder = browser.folder().file_name().expect("a name");
+            (
+                folder.to_string_lossy().into_owned(),
+                browser.scroll.cursor,
+                browser.marked().len(),
+            )
+        };
+        // In Music: the folders album and empty, then the file loose.ogg.
+        assert_eq!(browser(&player), ("Music".into(), 0, 0));
+        click(&mut player, 4);
+        assert_eq!(browser(&player), ("Music".into(), 2, 1), "a file is marked");
+        click(&mut player, 4);
+        assert_eq!(
+            browser(&player),
+            ("Music".into(), 2, 0),
+            "and its mark taken off"
+        );
+        click(&mut player, 2);
+        assert_eq!(
+            browser(&player),
+            ("album".into(), 0, 0),
+            "a folder is gone into"
+        );
+        // Two files in there are marked, and the cursor stays on the one clicked last.
+        click(&mut player, 2);
+        click(&mut player, 3);
+        assert_eq!(browser(&player), ("album".into(), 1, 2));
+        // A click under the last line does nothing.
+        click(&mut player, 9);
+        assert_eq!(browser(&player), ("album".into(), 1, 2));
+
+        // The right button goes back out, onto the folder that was left.
+        mouse(&mut player, MouseDid::Down(Button::Right), 40, 8);
+        assert_eq!(browser(&player), ("Music".into(), 0, 2));
+        // What is marked is added with Enter, as ever.
+        assert!(player.browser_key(Key::Enter));
+        assert_eq!(names(&player), ["1 one", "2 two"]);
+    }
+
+    #[test]
+    fn a_click_opens_a_saved_playlist_and_the_right_button_leaves_the_list_of_them() {
+        let scratch = Scratch::new();
+        let mut player = player_at_home(&scratch, &["a"]);
+        player.page = 10;
+        for (name, files) in [
+            ("evening", "/m/x.mp3\n/m/y.mp3\n"),
+            ("morning", "/m/z.mp3\n"),
+        ] {
+            let path = scratch.path().join(format!("data/playlists/{name}.m3u8"));
+            fs::create_dir_all(path.parent().expect("a folder")).expect("a folder");
+            fs::write(path, files).expect("a file");
+        }
+        player.open_picker();
+        assert_eq!(player.at(), At::Picker);
+        mouse(&mut player, MouseDid::Down(Button::Right), 5, 5);
+        assert_eq!(player.at(), At::List, "the right button left the list");
+        assert_eq!(names(&player), ["a"]);
+
+        player.open_picker();
+        click(&mut player, 3);
+        assert_eq!(player.at(), At::List);
+        assert_eq!(names(&player), ["z"]);
+        assert_eq!(
+            player.list.saved().map(|saved| saved.name.as_str()),
+            Some("morning")
+        );
+    }
+
+    #[test]
+    fn a_click_puts_the_list_of_keys_away_and_does_nothing_else() {
+        let mut player = player(&["a", "b", "c"]);
+        player.page = 10;
+        player.play(0);
+        player.help = Some(0);
+        click(&mut player, 4);
+        assert_eq!(player.help, None);
+        assert_eq!(
+            loaded(&player),
+            Some("A"),
+            "the click went through to the playlist"
+        );
+        assert_eq!(player.scroll.cursor, 0);
+        player.help = Some(0);
+        mouse(&mut player, MouseDid::Down(Button::Right), 5, 5);
+        assert_eq!(player.help, None);
     }
 
     #[test]

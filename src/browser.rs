@@ -105,6 +105,12 @@ impl Browser {
     /// Mark what is under the cursor, or take its mark off again, and go on to the next
     /// line, so that a run of files is marked by holding the key down.
     pub fn mark(&mut self) {
+        self.toggle();
+        self.step(1);
+    }
+
+    /// Mark what is under the cursor, or take its mark off again.
+    fn toggle(&mut self) {
         let Some(entry) = self.under_cursor() else {
             return;
         };
@@ -115,7 +121,22 @@ impl Browser {
             }
             None => self.marked.push(path),
         }
-        self.step(1);
+    }
+
+    /// A click on line `line` of the folder: go into a folder, or mark a file or take its
+    /// mark off again. The cursor goes to that line and stays there, where the right arrow
+    /// goes on to the next. A line with nothing on it is left alone.
+    pub fn click(&mut self, line: usize) {
+        let Some(entry) = self.entries.get(line) else {
+            return;
+        };
+        self.scroll.cursor = line;
+        if entry.folder {
+            let folder = entry.path.clone();
+            self.go_to(&folder);
+        } else {
+            self.toggle();
+        }
     }
 
     /// What Enter takes: everything that is marked, or what is under the cursor when
