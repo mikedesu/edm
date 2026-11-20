@@ -912,6 +912,7 @@ fn gain_for(percent: u8) -> f32 {
 mod tests {
     use super::*;
     use crate::clock::Clock;
+    use std::path::PathBuf;
 
     /// A low rate keeps the numbers readable: one frame is one millisecond.
     const RATE: u32 = 1000;
@@ -1594,13 +1595,24 @@ mod tests {
         assert_eq!(gain_for(200), 1.0);
     }
 
+    /// Frame `n` of a 440 Hz tone at half scale, in 16 bits.
+    fn tone_at(n: u32) -> i16 {
+        let phase = f64::from(n) * 440.0 * std::f64::consts::TAU / f64::from(SILENT_RATE);
+        (phase.sin() * 0.5 * 32767.0) as i16
+    }
+
     /// A 440 Hz tone at half scale, as a 16-bit stereo WAV file.
-    fn tone_file(name: &str, milliseconds: u32) -> std::path::PathBuf {
+    fn tone_file(name: &str, milliseconds: u32) -> PathBuf {
+        tone_piece(name, 0..SILENT_RATE / 1000 * milliseconds)
+    }
+
+    /// The frames `frames` of that tone, as a 16-bit stereo WAV file. Pieces that follow
+    /// one another are one tone when they are played one after the other.
+    fn tone_piece(name: &str, frames: std::ops::Range<u32>) -> PathBuf {
         let rate = SILENT_RATE;
-        let samples: Vec<u8> = (0..rate / 1000 * milliseconds)
+        let samples: Vec<u8> = frames
             .flat_map(|n| {
-                let phase = f64::from(n) * 440.0 * std::f64::consts::TAU / f64::from(rate);
-                let value = (phase.sin() * 0.5 * 32767.0) as i16;
+                let value = tone_at(n);
                 [value.to_le_bytes(), value.to_le_bytes()].concat()
             })
             .collect();
@@ -1716,6 +1728,190 @@ mod tests {
             .map(|pair| (pair[1] - pair[0]).abs())
             .fold(0.0f32, f32::max);
         assert!(step < 0.03, "the tone jumps by {step} somewhere");
+    }
+
+    /// An output that decodes files for real and takes nothing by itself: the test hands
+    /// out the buffers.
+    fn output_without_a_device() -> Audio {
+        Audio {
+            shared: Arc::new(Shared::new(SILENT_RATE)),
+            decode: None,
+            next_decode: None,
+            _output: Output::Silent {
+                stop: Arc::default(),
+                thread: None,
+            },
+            device: "a test".into(),
+        }
+    }
+
+    /// Play `first` and then `second` through an output without a device. Returns every
+    /// frame a device would have been given, up to the last one of `second`, and the count
+    /// of frames at which `second` began.
+    ///
+    /// A device asks at the pace of the sound, and the decoders are far ahead of it. Here
+    /// nothing sets a pace, so each buffer waits for the decoders instead. Whatever silence
+    /// there is in what comes back was put there by the output, and not by a decoder that
+    /// was asked too soon.
+    fn play_joined(first: &Path, second: &Path) -> (Vec<f32>, usize) {
+        const BUFFER: usize = 480;
+        let mut audio = output_without_a_device();
+        let clock = Clock::new();
+        audio.play(first, 0.0).expect("ffmpeg starts");
+        audio.play_next(second).expect("ffmpeg starts again");
+
+        let enough = (BUFFER * CHANNELS).max(audio.shared.samples_in(PREFILL_SECONDS));
+        let mut heard = Vec::new();
+        loop {
+            wait_for("the decoders", || {
+                let state = audio.shared.lock();
+                let has = |feed: &Feed| feed.decoded_all || feed.queue.len() >= enough;
+                state.ended_at.is_some()
+                    || if state.feed.decoded_all {
+                        state.next.as_ref().is_none_or(has)
+                    } else {
+                        has(&state.feed)
+                    }
+            });
+            if audio.shared.lock().ended_at.is_some() {
+                break;
+            }
+            let mut out = vec![9.9; BUFFER * CHANNELS];
+            audio.shared.render(&mut out, 0.0, &clock.reporter());
+            heard.extend(out);
+        }
+        let state = audio.shared.lock();
+        heard.truncate(state.handed as usize * CHANNELS);
+        (heard, state.line.base as usize)
+    }
+
+    /// Two seconds of the tone, cut in two at a frame where it is in mid-swing: a frame
+    /// lost or doubled there shows as a step.
+    const TONE_FRAMES: u32 = 2 * SILENT_RATE;
+    const TONE_CUT: u32 = 48_017;
+
+    #[test]
+    fn two_files_cut_from_one_tone_join_to_the_sample() {
+        let first = tone_piece("cut-1", 0..TONE_CUT);
+        let second = tone_piece("cut-2", TONE_CUT..TONE_FRAMES);
+        let (heard, joined_at) = play_joined(&first, &second);
+        for path in [&first, &second] {
+            std::fs::remove_file(path).expect("the file is still there");
+        }
+
+        assert_eq!(joined_at, TONE_CUT as usize);
+        assert_eq!(heard.len(), TONE_FRAMES as usize * CHANNELS);
+        for (n, frame) in heard.as_chunks::<CHANNELS>().0.iter().enumerate() {
+            let tone = f32::from(tone_at(n as u32)) / 32768.0;
+            assert_eq!(*frame, [tone; CHANNELS], "frame {n}");
+        }
+    }
+
+    /// What `ffmpeg` makes of the WAV file at `wav` with these arguments, in a file of
+    /// its own with this extension. `None` if this `ffmpeg` cannot make that kind of file.
+    fn encoded(wav: &Path, extension: &str, arguments: &[&str]) -> Option<PathBuf> {
+        let out = wav.with_extension(extension);
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-y", "-i"])
+            .arg(wav)
+            .args(arguments)
+            .arg(&out)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()?;
+        status.success().then_some(out)
+    }
+
+    /// What is left at a join by each kind of file, with the real decoders and no sound.
+    /// This needs an `ffmpeg` that can make the files, takes a few seconds, and prints
+    /// what it finds:
+    ///
+    /// `cargo test --release what_each_kind_of_file_leaves -- --ignored --nocapture`
+    ///
+    /// The tone is cut in two, each half is made into a file of its own, and the two are
+    /// played one into the other. Files that keep every sample must come back as the one
+    /// tone, to the sample. The others are encoded each for itself, so what they hold at
+    /// their ends is not the tone exactly, and some hold silence there that the decoder
+    /// does not take off. That is told, and not held against the player.
+    #[test]
+    #[ignore]
+    fn what_each_kind_of_file_leaves_at_a_join() {
+        let kinds: [(&str, &[&str], bool); 6] = [
+            ("wav", &[], true),
+            ("flac", &[], true),
+            ("mp3", &["-c:a", "libmp3lame", "-b:a", "192k"], false),
+            ("ogg", &["-c:a", "libvorbis", "-q:a", "6"], false),
+            ("opus", &["-c:a", "libopus", "-b:a", "128k"], false),
+            ("m4a", &["-c:a", "aac", "-b:a", "192k"], false),
+        ];
+        let first = tone_piece("kinds-1", 0..TONE_CUT);
+        let second = tone_piece("kinds-2", TONE_CUT..TONE_FRAMES);
+        let (cut, total) = (TONE_CUT as usize, TONE_FRAMES as usize);
+        let mut made = Vec::new();
+
+        for (kind, arguments, exact) in kinds {
+            let pieces = if kind == "wav" {
+                Some((first.clone(), second.clone()))
+            } else {
+                encoded(&first, kind, arguments).zip(encoded(&second, kind, arguments))
+            };
+            let Some((one, two)) = pieces else {
+                assert!(!exact, "this ffmpeg cannot make {kind} files");
+                println!("{kind:5} this ffmpeg cannot make such files");
+                continue;
+            };
+            made.extend([one.clone(), two.clone()]);
+            let (heard, joined_at) = play_joined(&one, &two);
+            let left: Vec<f32> = heard.iter().step_by(CHANNELS).copied().collect();
+
+            // The longest silence within a twentieth of a second of the join, and the
+            // biggest step there: what is left of x[n+1] - 2 cos(w) x[n] + x[n-1], which is
+            // nothing for a tone that runs on.
+            let near = joined_at.saturating_sub(2400)..(joined_at + 2400).min(left.len());
+            let (mut silent, mut run) = (0, 0);
+            for sample in &left[near.clone()] {
+                run = if sample.abs() < 0.005 { run + 1 } else { 0 };
+                silent = silent.max(run);
+            }
+            let k = 2.0 * (440.0 * std::f32::consts::TAU / SILENT_RATE as f32).cos();
+            let step = left[near]
+                .windows(3)
+                .map(|x| (x[2] - k * x[1] + x[0]).abs())
+                .fold(0.0f32, f32::max);
+            let power = left.iter().map(|x| x * x).sum::<f32>() / left.len().max(1) as f32;
+
+            println!(
+                "{kind:5} {} frames ({:+}), the second file from frame {joined_at} ({:+}), \
+                 {:.1} ms of silence at the join, a step of {:.1}% of full scale",
+                left.len(),
+                left.len() as i64 - total as i64,
+                joined_at as i64 - cut as i64,
+                silent as f64 * 1e3 / f64::from(SILENT_RATE),
+                step * 100.0,
+            );
+            let level = power.sqrt();
+            assert!((0.3..0.4).contains(&level), "{kind}: a level of {level}");
+            assert!(
+                left.len().abs_diff(total) < 4800,
+                "{kind}: {} frames",
+                left.len()
+            );
+            assert!(
+                joined_at.abs_diff(cut) < 4800,
+                "{kind}: joined at {joined_at}"
+            );
+            if exact {
+                assert_eq!((left.len(), joined_at), (total, cut), "{kind}");
+                for (n, frame) in heard.as_chunks::<CHANNELS>().0.iter().enumerate() {
+                    let tone = f32::from(tone_at(n as u32)) / 32768.0;
+                    assert_eq!(*frame, [tone; CHANNELS], "{kind}: frame {n}");
+                }
+            }
+        }
+        for path in made {
+            std::fs::remove_file(&path).expect("the file is still there");
+        }
     }
 
     #[test]
