@@ -108,10 +108,10 @@ const LIST_KEYS: &[(&str, &str)] = &[
     ("space", "pause"),
     ("a", "add"),
     ("/", "filter"),
+    ("?", "keys"),
+    ("tab", "visual"),
     ("w", "save"),
     ("o", "open"),
-    ("tab", "visual"),
-    ("?", "keys"),
     ("q", "quit"),
 ];
 
