@@ -5,6 +5,7 @@ mod bars;
 mod fall;
 mod fire;
 mod scope;
+mod smoke;
 mod vortex;
 
 use crate::analysis::Analysis;
@@ -38,6 +39,7 @@ pub fn all() -> Vec<Box<dyn Effect>> {
         Box::new(scope::Scope::default()),
         Box::new(fall::Fall::default()),
         Box::new(fire::Fire::default()),
+        Box::new(smoke::Smoke::default()),
     ]
 }
 
