@@ -26,6 +26,10 @@
 #   wheel:up@COLxLINE      turn the wheel one step with the mouse there: up or down
 #   drag:COLxLINE:COLxLINE press the left button at the first place, move to the second
 #                          cell by cell, and let go
+#   down:COLxLINE          press the left button and hold it
+#   move:COLxLINE          move there with the button held, in one go
+#   up:COLxLINE            let the button go there. With waits between these three, a
+#                          program can be seen to do something while the button is held
 #   modes         print what the program has asked of the terminal, as tmux has it: the
 #                 other screen, the mouse, a cursor that shows. After the program has
 #                 ended, this tells whether it gave everything back
@@ -149,6 +153,14 @@ for step in ${steps[@]+"${steps[@]}"}; do
             [ "${step%%@*}" = wheel:down ] && button=65
             read -r col line <<<"$(place "${step#*@}")"
             mouse "$button" "$col" "$line" M
+            ;;
+        down:* | move:* | up:*)
+            read -r col line <<<"$(place "${step#*:}")"
+            case "${step%%:*}" in
+                down) mouse 0 "$col" "$line" M ;;
+                move) mouse 32 "$col" "$line" M ;;
+                up) mouse 0 "$col" "$line" m ;;
+            esac
             ;;
         drag:*:*)
             ends=${step#drag:}

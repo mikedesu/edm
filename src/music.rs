@@ -104,6 +104,7 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
             ("", "on the title in the bar: stop and start the sound"),
             ("", "on a visual: the next visual"),
             ("", "on a key named on the bottom line: what that key does"),
+            ("drag", "a file of the playlist: move it to another place"),
             (
                 "right button",
                 "go back: out of a folder, a list or a visual",
@@ -208,6 +209,10 @@ const WHEEL_LINES: isize = 3;
 /// The least time between two starts of the sound while the mouse drags the place in the
 /// file along. Every one of them starts a decoder.
 const SCRUB_PERIOD: Duration = Duration::from_millis(120);
+
+/// How long a file that the mouse holds at an edge of the playlist takes to go one line
+/// further that way.
+const PULL_PERIOD: Duration = Duration::from_millis(80);
 
 /// How long before the end of a file the one that follows it is lined up, in seconds, so
 /// that the two play with no gap between them. A decoder needs a tenth of a second to
@@ -451,7 +456,8 @@ enum BarLine {
 }
 
 /// A line of a list that the left button of the mouse went down on. A click is the button
-/// coming up again on that line.
+/// coming up again on that line. In the playlist the file on the line is held meanwhile,
+/// and goes along when the mouse moves to another line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Grab {
     /// What was showing, and the line of it, counted from the top of the list.
@@ -459,6 +465,31 @@ struct Grab {
     line: usize,
     /// The mouse has been over another line since: this is no click any more.
     moved: bool,
+    /// The mouse is at an edge of the playlist with a file held, which pulls the file on
+    /// that way a line at a time, and the list after it.
+    pull: Option<Pull>,
+}
+
+/// Which way a file is pulled at an edge of the playlist, and when it last went a line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pull {
+    down: bool,
+    last: Instant,
+}
+
+impl Pull {
+    /// A pull that way. One that was under way the same way keeps its time: the mouse
+    /// moving about at the edge must not hold it up. A new one is due at once.
+    fn begun(down: bool, under_way: Option<Pull>) -> Self {
+        match under_way {
+            Some(pull) if pull.down == down => pull,
+            _ => {
+                let now = Instant::now();
+                let last = now.checked_sub(PULL_PERIOD).unwrap_or(now);
+                Self { down, last }
+            }
+        }
+    }
 }
 
 impl Player {
@@ -1248,13 +1279,7 @@ impl Player {
             MouseDid::WheelUp => self.roll(-WHEEL_LINES),
             MouseDid::WheelDown => self.roll(WHEEL_LINES),
             MouseDid::Down(Button::Left) => self.press(line),
-            MouseDid::Dragged(Button::Left) => {
-                if let Some(grab) = &mut self.grab
-                    && line != Some(grab.line)
-                {
-                    grab.moved = true;
-                }
-            }
+            MouseDid::Dragged(Button::Left) => self.drag(&frame, mouse.y, line),
             MouseDid::Up(Button::Left) => self.let_go(line),
             MouseDid::Down(Button::Right) => self.go_back(),
             _ => {}
@@ -1389,8 +1414,83 @@ impl Player {
             at,
             line,
             moved: false,
+            pull: None,
         });
         self.changed = true;
+    }
+
+    /// The mouse moved with the left button held, to line `y` of the terminal, which is
+    /// line `line` of the list if it is over the list.
+    ///
+    /// A file of the playlist that is held goes along, to the line the mouse is over. Where
+    /// the mouse is at an edge of the list, or past it, and there is more of the list that
+    /// way, the file is pulled on a line at a time instead, for as long as the mouse stays
+    /// there, and the list follows it. In any other list, a button that leaves its line is
+    /// just no click any more.
+    fn drag(&mut self, frame: &Frame, y: u32, line: Option<usize>) {
+        let Some(mut grab) = self.grab else {
+            return;
+        };
+        if line == Some(grab.line) && !grab.moved {
+            return;
+        }
+        let first_move = !grab.moved;
+        let pulled = grab.pull.take();
+        grab.moved = true;
+        if grab.at == At::List && self.at() == At::List {
+            if self.shown.is_some() {
+                // This says why not, and need not say it for every line the mouse crosses.
+                if first_move {
+                    self.shift_under_cursor(true);
+                }
+            } else {
+                let (first, height) = frame.list;
+                let margin = Scroll::margin(height as usize) as u32;
+                let more_above = self.scroll.top > 0;
+                let more_below = self.scroll.top + (height as usize) < self.rows();
+                if y < first + margin && more_above {
+                    grab.pull = Some(Pull::begun(false, pulled));
+                } else if y + margin >= first + height && more_below {
+                    grab.pull = Some(Pull::begun(true, pulled));
+                } else {
+                    // Past an end of the list that is all on screen, the end is as far
+                    // as it goes.
+                    let to = match line {
+                        Some(line) => line,
+                        None if y < first => 0,
+                        None => usize::MAX,
+                    };
+                    self.carry_to(to);
+                }
+            }
+        }
+        self.grab = Some(grab);
+    }
+
+    /// Move the file under the cursor to line `line` of the playlist, or as near as the
+    /// playlist goes, and the cursor with it.
+    fn carry_to(&mut self, line: usize) {
+        let to = line.min(self.rows().saturating_sub(1));
+        while self.scroll.cursor != to {
+            let from = self.scroll.cursor;
+            self.shift_under_cursor(from < to);
+            if self.scroll.cursor == from {
+                break;
+            }
+        }
+    }
+
+    /// Pull the file that the mouse holds at an edge of the playlist a line further, if
+    /// it is time to. This is done every time round the loop.
+    fn pull_along(&mut self) {
+        if let Some(grab) = &mut self.grab
+            && let Some(pull) = &mut grab.pull
+            && pull.last.elapsed() >= PULL_PERIOD
+        {
+            pull.last = Instant::now();
+            let down = pull.down;
+            self.shift_under_cursor(down);
+        }
     }
 
     /// The left button came up, over line `line` of the list if it was over the list.
@@ -2159,6 +2259,7 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
             stale = true;
         }
         player.scrub_along();
+        player.pull_along();
         player.follow();
         match player.deck.audio.failure() {
             Some(Failure::Device(reason)) => {
@@ -3318,6 +3419,147 @@ mod tests {
         assert_eq!(player.help, Some(0), "the click itself put it away");
         assert!(player.help_key(Key::Escape));
         assert_eq!(player.help, None);
+    }
+
+    #[test]
+    fn a_file_that_is_held_goes_where_the_mouse_goes_and_is_not_played() {
+        let mut player = player(&["a", "b", "c", "d", "e"]);
+        player.page = 10;
+        player.play(0);
+        let (down, dragged, up) = (
+            MouseDid::Down(Button::Left),
+            MouseDid::Dragged(Button::Left),
+            MouseDid::Up(Button::Left),
+        );
+        // The second file, down two lines.
+        mouse(&mut player, down, 10, 3);
+        mouse(&mut player, dragged, 11, 3);
+        assert_eq!(
+            names(&player),
+            ["a", "b", "c", "d", "e"],
+            "it has not left its line"
+        );
+        mouse(&mut player, dragged, 11, 4);
+        assert_eq!(names(&player), ["a", "c", "b", "d", "e"]);
+        mouse(&mut player, dragged, 11, 5);
+        assert_eq!(names(&player), ["a", "c", "d", "b", "e"]);
+        assert_eq!(player.scroll.cursor, 3, "the cursor goes with it");
+        mouse(&mut player, up, 11, 5);
+        assert_eq!(
+            loaded(&player),
+            Some("A"),
+            "the file that was moved was played"
+        );
+        assert_eq!(player.grab, None);
+
+        // Back up past where it came from, in one go. The file that plays is moved like
+        // any other and goes on playing.
+        mouse(&mut player, down, 10, 2);
+        mouse(&mut player, dragged, 10, 6);
+        assert_eq!(names(&player), ["c", "d", "b", "e", "a"]);
+        assert_eq!(player.list.playing(), Some(4));
+        mouse(&mut player, dragged, 10, 2);
+        assert_eq!(names(&player), ["a", "c", "d", "b", "e"]);
+        assert_eq!(player.list.playing(), Some(0));
+        // It is back on the line it went down on, and it was moved all the same: no click.
+        player.deck.clock.seek(50.0);
+        mouse(&mut player, up, 10, 2);
+        assert!(player.deck.position() >= 50.0, "the file was started again");
+
+        // Under the last file there is no line to go to: it goes to the end.
+        mouse(&mut player, down, 10, 2);
+        mouse(&mut player, dragged, 10, 8);
+        assert_eq!(names(&player), ["c", "d", "b", "e", "a"]);
+        mouse(&mut player, up, 10, 8);
+    }
+
+    #[test]
+    fn a_file_held_at_an_edge_of_the_list_is_pulled_on_a_line_at_a_time() {
+        let names_of: Vec<String> = (0..40).map(|n| format!("file{n}")).collect();
+        let names_of: Vec<&str> = names_of.iter().map(String::as_str).collect();
+        let mut player = player(&names_of);
+        player.page = 10;
+        let (down, dragged, up) = (
+            MouseDid::Down(Button::Left),
+            MouseDid::Dragged(Button::Left),
+            MouseDid::Up(Button::Left),
+        );
+        // The list is on lines 2 to 11, and its last two are its lower edge.
+        mouse(&mut player, down, 10, 6);
+        assert_eq!(player.scroll.cursor, 4);
+        mouse(&mut player, dragged, 10, 10);
+        assert_eq!(player.scroll.cursor, 4, "it waits to be pulled");
+        // What the loop does every time round: nothing until it is time, then a line.
+        let pull = |player: &mut Player, due: bool| {
+            let pull = player
+                .grab
+                .as_mut()
+                .expect("held")
+                .pull
+                .as_mut()
+                .expect("pulled");
+            pull.last = if due {
+                Instant::now() - PULL_PERIOD
+            } else {
+                Instant::now() + Duration::from_secs(60)
+            };
+            player.pull_along();
+        };
+        pull(&mut player, true);
+        assert_eq!(player.scroll.cursor, 5);
+        pull(&mut player, false);
+        assert_eq!(player.scroll.cursor, 5);
+        // The mouse moving about at the edge, and past it over the bar, changes nothing.
+        mouse(&mut player, dragged, 20, 11);
+        mouse(&mut player, dragged, 20, 14);
+        assert_eq!(player.scroll.cursor, 5);
+        for _ in 0..10 {
+            pull(&mut player, true);
+        }
+        assert_eq!(player.scroll.cursor, 15);
+        assert_eq!(player.list.get(15), Some(Path::new("/m/file4.mp3")));
+
+        // The list is drawn again and follows the cursor. Back in the middle of what
+        // shows, the file goes to the line the mouse is over and is pulled no more.
+        player.scroll.settle(40, 10);
+        assert_eq!(player.scroll.top, 8);
+        mouse(&mut player, dragged, 20, 6);
+        assert_eq!(player.scroll.cursor, 12);
+        assert_eq!(player.grab.expect("held").pull, None);
+        player.pull_along();
+        assert_eq!(player.scroll.cursor, 12);
+
+        // The upper edge pulls the other way, and letting go ends it.
+        mouse(&mut player, dragged, 20, 0);
+        pull(&mut player, true);
+        pull(&mut player, true);
+        assert_eq!(player.scroll.cursor, 10);
+        mouse(&mut player, up, 20, 0);
+        player.pull_along();
+        assert_eq!(player.scroll.cursor, 10);
+        assert_eq!(loaded(&player), None, "a file that was moved was played");
+    }
+
+    #[test]
+    fn with_a_filter_on_a_file_is_not_moved_by_the_mouse_either() {
+        let mut player = player(&["apple", "berry", "apricot"]);
+        player.page = 10;
+        type_filter(&mut player, "ap");
+        player.over = Over::Nothing;
+        mouse(&mut player, MouseDid::Down(Button::Left), 10, 2);
+        mouse(&mut player, MouseDid::Dragged(Button::Left), 10, 3);
+        assert_eq!(names(&player), ["apple", "berry", "apricot"]);
+        assert_eq!(
+            news(&player),
+            Some("a file is moved with the whole playlist showing: escape ends the filter")
+        );
+        // It says so once, and letting go plays nothing.
+        player.news = None;
+        mouse(&mut player, MouseDid::Dragged(Button::Left), 10, 2);
+        mouse(&mut player, MouseDid::Dragged(Button::Left), 10, 3);
+        assert_eq!(news(&player), None);
+        mouse(&mut player, MouseDid::Up(Button::Left), 10, 3);
+        assert_eq!(loaded(&player), None);
     }
 
     #[test]

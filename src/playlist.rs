@@ -142,6 +142,12 @@ pub struct Scroll {
 }
 
 impl Scroll {
+    /// How many lines are kept in sight above and below the cursor where `height` lines of
+    /// a list are on screen. A screen of a line or two has no room for any.
+    pub fn margin(height: usize) -> usize {
+        MARGIN.min(height.saturating_sub(1) / 2)
+    }
+
     /// Move the cursor `by` lines, stopping at the ends of a list of `len` lines.
     pub fn step(&mut self, by: isize, len: usize) {
         self.cursor = self
@@ -160,8 +166,7 @@ impl Scroll {
             self.top = self.cursor;
             return;
         }
-        // A screen of a line or two has no room for lines around the cursor.
-        let margin = MARGIN.min((height - 1) / 2);
+        let margin = Self::margin(height);
         if self.cursor < self.top + margin {
             self.top = self.cursor.saturating_sub(margin);
         } else if self.cursor + margin >= self.top + height {
@@ -180,7 +185,7 @@ impl Scroll {
         if height == 0 || len == 0 {
             return;
         }
-        let margin = MARGIN.min((height - 1) / 2);
+        let margin = Self::margin(height);
         let last_shown = (self.top + height - 1).min(len - 1);
         // At either end of the list there is nothing further to keep in sight.
         let lowest = if self.top == 0 { 0 } else { self.top + margin };
