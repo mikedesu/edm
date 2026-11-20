@@ -4,7 +4,7 @@ use super::{Effect, Scene};
 use crate::canvas::{Canvas, Gradient, Rgb, mix, scale};
 
 /// The colour of a bar by height: cool at the foot, hot at the top.
-const HEAT: Gradient = Gradient(&[
+pub(super) const HEAT: Gradient = Gradient(&[
     (0.0, [0.10, 0.25, 1.00]),
     (0.35, [0.65, 0.20, 1.00]),
     (0.60, [1.00, 0.20, 0.55]),
@@ -13,11 +13,11 @@ const HEAT: Gradient = Gradient(&[
 ]);
 
 /// The sky behind the bars, at the top and down at the floor.
-const SKY_TOP: Rgb = [0.015, 0.010, 0.040];
-const SKY_LOW: Rgb = [0.060, 0.020, 0.120];
+pub(super) const SKY_TOP: Rgb = [0.015, 0.010, 0.040];
+pub(super) const SKY_LOW: Rgb = [0.060, 0.020, 0.120];
 
 /// The glow the bass lights along the floor.
-const GLOW: Rgb = [0.35, 0.08, 0.55];
+pub(super) const GLOW: Rgb = [0.35, 0.08, 0.55];
 
 /// The marker that hangs where a bar last peaked.
 const MARKER: Rgb = [0.95, 0.95, 1.00];

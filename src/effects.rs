@@ -2,6 +2,7 @@
 //! and knows nothing of terminals or sound devices.
 
 mod bars;
+mod bars3d;
 mod fall;
 mod fire;
 mod scope;
@@ -40,6 +41,7 @@ pub fn all() -> Vec<Box<dyn Effect>> {
         Box::new(fall::Fall::default()),
         Box::new(fire::Fire::default()),
         Box::new(smoke::Smoke::default()),
+        Box::new(bars3d::Bars3d::default()),
     ]
 }
 
