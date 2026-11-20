@@ -31,11 +31,133 @@ const SEARCH_LIMIT: usize = 500_000;
 /// last in.
 const LAST_FOLDER: &str = "folder";
 
+/// How the names of files end that hold a playlist: plain text with a path to a line. The
+/// two differ in how the text is meant to be encoded, which makes no difference here: a path
+/// is taken as the bytes it is.
+const LISTS: &[&str] = &["m3u8", "m3u"];
+
+/// How the name of a playlist ends that this program saves.
+const SAVED_AS: &str = "m3u8";
+
+/// The first line of a playlist file. Other players look for it.
+const LIST_HEADER: &str = "#EXTM3U";
+
+/// The longest name a playlist can be saved under, in bytes. A file name can be 255 long
+/// on most disks, and the ending has to fit too, on the file and on the one that is
+/// written first to take its place.
+const NAME_LIMIT: usize = 200;
+
 /// Whether the file at `path` is music, going by its name.
 pub fn is_music(path: &Path) -> bool {
     path.extension()
         .and_then(|ending| ending.to_str())
         .is_some_and(|ending| MUSIC.iter().any(|music| ending.eq_ignore_ascii_case(music)))
+}
+
+/// Whether the file at `path` is a playlist, going by its name.
+pub fn is_list(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ending| ending.to_str())
+        .is_some_and(|ending| LISTS.iter().any(|list| ending.eq_ignore_ascii_case(list)))
+}
+
+/// What reading a playlist file came to.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ListRead {
+    /// The files it names, in order, each with its whole path.
+    pub files: Vec<PathBuf>,
+    /// How many lines name something that is not a file, such as a station on the net.
+    /// Those are left out.
+    pub left_out: usize,
+}
+
+/// Read the playlist file at `path`.
+pub fn read_list(path: &Path) -> io::Result<ListRead> {
+    let text = fs::read(path)?;
+    let whole = path::absolute(path)?;
+    Ok(parse_list(&text, whole.parent().unwrap_or(Path::new("/"))))
+}
+
+/// Read the text of a playlist that lies in `folder`: a path to a line, where a path that
+/// does not start at the root starts at the folder of the playlist. Empty lines and lines
+/// that start with `#` say nothing about files.
+fn parse_list(text: &[u8], folder: &Path) -> ListRead {
+    let mut read = ListRead::default();
+    // Some programs put a mark at the very start of a file to say that it is UTF-8.
+    let text = text.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(text);
+    for line in text.split(|&byte| byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() || line.starts_with(b"#") {
+            continue;
+        }
+        // A line like `http://…` is an address, and no path however it is read.
+        if line.windows(3).any(|part| part == b"://") {
+            read.left_out += 1;
+            continue;
+        }
+        read.files.push(folder.join(OsStr::from_bytes(line)));
+    }
+    read
+}
+
+/// The text of a playlist of `files`, and how many of them had to be left out: a path with
+/// a line break in it cannot be written a path to a line.
+fn list_text(files: &[PathBuf]) -> (Vec<u8>, usize) {
+    let mut text = format!("{LIST_HEADER}\n").into_bytes();
+    let mut left_out = 0;
+    for file in files {
+        let path = file.as_os_str().as_bytes();
+        if path.contains(&b'\n') || path.contains(&b'\r') {
+            left_out += 1;
+            continue;
+        }
+        text.extend_from_slice(path);
+        text.push(b'\n');
+    }
+    (text, left_out)
+}
+
+/// Write a playlist of `files` to `path`, in place of what is there. Returns how many of
+/// the files had to be left out. The new file is written whole beside the old one and then
+/// takes its name, so that a failure half way leaves the old one as it was.
+pub fn write_list(path: &Path, files: &[PathBuf]) -> io::Result<usize> {
+    let (text, left_out) = list_text(files);
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let mut beside = path.as_os_str().to_os_string();
+    beside.push(format!(".{}.new", std::process::id()));
+    let beside = PathBuf::from(beside);
+    let written = fs::write(&beside, text).and_then(|()| fs::rename(&beside, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&beside);
+    }
+    written.map(|()| left_out)
+}
+
+/// What is wrong with `name` as the name to save a playlist under, if anything is. It
+/// becomes the name of a file.
+pub fn name_trouble(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        Some("a playlist needs a name to be saved under")
+    } else if name.contains('/') {
+        Some("a name cannot have a / in it")
+    } else if name.starts_with('.') {
+        Some("a name cannot start with a dot")
+    } else if name.chars().any(char::is_control) {
+        Some("a name cannot have a line break or the like in it")
+    } else if name.len() > NAME_LIMIT {
+        Some("that name is too long")
+    } else {
+        None
+    }
+}
+
+/// A playlist that has been saved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Saved {
+    pub name: String,
+    pub path: PathBuf,
 }
 
 /// Compare two names the way a person would put them in order: without regard to capitals,
@@ -200,6 +322,16 @@ pub fn expand(named: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
     let (mut files, mut said) = (Vec::new(), Vec::new());
     for path in named {
         let path = path::absolute(path).unwrap_or_else(|_| path.clone());
+        if is_list(&path) && path.is_file() {
+            match read_list(&path) {
+                Ok(read) => {
+                    said.extend(left_out_note(read.left_out));
+                    files.extend(read.files);
+                }
+                Err(e) => said.push(format!("{} could not be read: {e}", path.display())),
+            }
+            continue;
+        }
         if !path.is_dir() {
             files.push(path);
             continue;
@@ -219,9 +351,20 @@ pub fn expand(named: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
     (files, said)
 }
 
+/// What to say of the lines of a playlist that were left out, if any were.
+pub fn left_out_note(left_out: usize) -> Option<String> {
+    match left_out {
+        0 => None,
+        1 => Some("1 line that names no file was left out".into()),
+        lines => Some(format!("{lines} lines that name no file were left out")),
+    }
+}
+
 /// Where things are kept on this machine.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Places {
+    /// The folder that saved playlists are kept in.
+    pub playlists: Option<PathBuf>,
     /// The folder for what is remembered from one run to the next. It is no loss if it goes.
     pub state: Option<PathBuf>,
     /// The folder of whoever is at the keyboard.
@@ -229,24 +372,64 @@ pub struct Places {
 }
 
 impl Places {
-    /// Where the environment says things go, the way most programs read it: a folder
-    /// named by `XDG_STATE_HOME` if that is set, else `.local/state` under the home folder,
-    /// with a folder for this program in it.
+    /// Where the environment says things go, the way most programs read it. What is to
+    /// be kept goes under the folder named by `XDG_DATA_HOME` if that is set, else under
+    /// `.local/share` in the home folder. What is only remembered goes under
+    /// `XDG_STATE_HOME`, else `.local/state`. Either way in a folder for this program.
     pub fn from_env() -> Self {
-        Self::from(env::var_os("HOME"), env::var_os("XDG_STATE_HOME"))
+        Self::from(
+            env::var_os("HOME"),
+            env::var_os("XDG_DATA_HOME"),
+            env::var_os("XDG_STATE_HOME"),
+        )
     }
 
-    fn from(home: Option<OsString>, state: Option<OsString>) -> Self {
+    fn from(home: Option<OsString>, data: Option<OsString>, state: Option<OsString>) -> Self {
         // A path that does not start at the root is no use: it would mean a different
         // place every time the program is started somewhere else.
         let whole =
             |path: Option<OsString>| path.map(PathBuf::from).filter(|path| path.is_absolute());
         let home = whole(home);
+        let data = whole(data).or_else(|| Some(home.as_ref()?.join(".local/share")));
         let state = whole(state).or_else(|| Some(home.as_ref()?.join(".local/state")));
         Self {
+            playlists: data.map(|data| data.join("demors/playlists")),
             state: state.map(|state| state.join("demors")),
             home,
         }
+    }
+
+    /// The file that a playlist of this name is saved in, or would be.
+    pub fn list_file(&self, name: &str) -> Option<PathBuf> {
+        Some(self.playlists.as_ref()?.join(format!("{name}.{SAVED_AS}")))
+    }
+
+    /// The playlists that have been saved, in the order a person would put their names in.
+    /// With no folder of them yet, there are none.
+    pub fn saved(&self) -> io::Result<Vec<Saved>> {
+        let Some(folder) = &self.playlists else {
+            return Ok(Vec::new());
+        };
+        let entries = match fs::read_dir(folder) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut saved = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path
+                .file_stem()
+                .map(|name| name.to_string_lossy().into_owned());
+            match name {
+                Some(name) if is_list(&path) && !name.starts_with('.') && path.is_file() => {
+                    saved.push(Saved { name, path });
+                }
+                _ => {}
+            }
+        }
+        saved.sort_by(|a, b| natural(&a.name, &b.name).then_with(|| a.path.cmp(&b.path)));
+        Ok(saved)
     }
 
     /// The folder the browser was last in, if that was noted and the folder is still there.
@@ -579,25 +762,240 @@ mod tests {
         assert!(contents(&scratch.path().join("not there")).is_err());
     }
 
-    fn places(home: &str, state: Option<&str>) -> Places {
-        Places::from(Some(home.into()), state.map(OsString::from))
+    fn places(home: &str, data: Option<&str>, state: Option<&str>) -> Places {
+        Places::from(
+            Some(home.into()),
+            data.map(OsString::from),
+            state.map(OsString::from),
+        )
     }
 
     #[test]
-    fn what_is_remembered_goes_where_the_environment_says() {
-        let usual = places("/home/someone", None);
+    fn things_are_kept_where_the_environment_says() {
+        let usual = places("/home/someone", None, None);
         assert_eq!(usual.home.as_deref(), Some(Path::new("/home/someone")));
+        assert_eq!(
+            usual.playlists.as_deref(),
+            Some(Path::new("/home/someone/.local/share/demors/playlists"))
+        );
         assert_eq!(
             usual.state.as_deref(),
             Some(Path::new("/home/someone/.local/state/demors"))
         );
-        let moved = places("/home/someone", Some("/var/state"));
+        let moved = places("/home/someone", Some("/srv/data"), Some("/var/state"));
+        assert_eq!(
+            moved.playlists.as_deref(),
+            Some(Path::new("/srv/data/demors/playlists"))
+        );
         assert_eq!(moved.state.as_deref(), Some(Path::new("/var/state/demors")));
         // A path that does not start at the root is not taken.
-        let odd = places("/home/someone", Some("state"));
-        assert_eq!(odd.state, usual.state);
-        assert_eq!(Places::from(None, None), Places::default());
-        assert_eq!(Places::from(Some("here".into()), None), Places::default());
+        let odd = places("/home/someone", Some("data"), Some("state"));
+        assert_eq!(odd, usual);
+        assert_eq!(Places::from(None, None, None), Places::default());
+        assert_eq!(
+            Places::from(Some("here".into()), None, None),
+            Places::default()
+        );
+        // Without a home folder, what the environment names outright still counts.
+        let homeless = Places::from(None, Some("/srv/data".into()), None);
+        assert_eq!(
+            homeless.playlists.as_deref(),
+            Some(Path::new("/srv/data/demors/playlists"))
+        );
+        assert_eq!(homeless.state, None);
+    }
+
+    #[test]
+    fn a_playlist_is_told_by_how_the_name_ends() {
+        assert!(is_list(Path::new("/lists/chill.m3u8")));
+        assert!(is_list(Path::new("old.M3U")));
+        assert!(!is_list(Path::new("song.mp3")));
+        assert!(!is_list(Path::new("m3u8")));
+        assert!(!is_list(Path::new("list.m3u8.bak")));
+        // A playlist is not music, and music is not a playlist.
+        assert!(!is_music(Path::new("chill.m3u8")));
+    }
+
+    #[test]
+    fn a_playlist_is_a_path_to_a_line() {
+        let text = "#EXTM3U\n\
+                    #EXTINF:246,The Prodigy - Voodoo People\n\
+                    /music/104 Voodoo People.flac\n\
+                    \n\
+                    album/01 relative.mp3\r\n\
+                    ../other/up.ogg\n\
+                    http://radio.example/stream.mp3\n\
+                    # a remark\n\
+                    last without a line break.mp3";
+        let read = parse_list(text.as_bytes(), Path::new("/lists"));
+        assert_eq!(
+            read.files,
+            [
+                PathBuf::from("/music/104 Voodoo People.flac"),
+                PathBuf::from("/lists/album/01 relative.mp3"),
+                PathBuf::from("/lists/../other/up.ogg"),
+                PathBuf::from("/lists/last without a line break.mp3"),
+            ]
+        );
+        assert_eq!(read.left_out, 1);
+        assert_eq!(parse_list(b"", Path::new("/lists")), ListRead::default());
+        assert_eq!(
+            parse_list(b"\n\r\n#EXTM3U\n", Path::new("/lists")),
+            ListRead::default()
+        );
+    }
+
+    #[test]
+    fn a_playlist_may_start_with_a_mark_and_hold_names_in_any_encoding() {
+        // The mark some programs start a UTF-8 file with, then a name that is not UTF-8.
+        let text = b"\xEF\xBB\xBF/music/caf\xE9.mp3\n";
+        let read = parse_list(text, Path::new("/lists"));
+        assert_eq!(read.files.len(), 1);
+        assert_eq!(
+            read.files[0].as_os_str().as_bytes(),
+            b"/music/caf\xE9.mp3",
+            "the name was changed on the way in"
+        );
+        let (written, left_out) = list_text(&read.files);
+        assert_eq!(written, b"#EXTM3U\n/music/caf\xE9.mp3\n");
+        assert_eq!(left_out, 0);
+    }
+
+    #[test]
+    fn a_path_with_a_line_break_in_it_is_left_out_of_what_is_written() {
+        let files = [
+            PathBuf::from("/m/a.mp3"),
+            PathBuf::from("/m/two\nlines.mp3"),
+            PathBuf::from("/m/b.mp3"),
+        ];
+        let (text, left_out) = list_text(&files);
+        assert_eq!(text, b"#EXTM3U\n/m/a.mp3\n/m/b.mp3\n");
+        assert_eq!(left_out, 1);
+        assert_eq!(list_text(&[]), (b"#EXTM3U\n".to_vec(), 0));
+    }
+
+    #[test]
+    fn a_playlist_that_is_written_reads_back_the_same() {
+        let scratch = Scratch::new();
+        let list = scratch.path().join("not/there/yet/chill.m3u8");
+        let files = vec![
+            PathBuf::from("/music/a song.mp3"),
+            PathBuf::from("/music/# not a remark.mp3"),
+            PathBuf::from("/music/a song.mp3"),
+            PathBuf::from("/music/ spaces at both ends .ogg"),
+        ];
+        assert_eq!(write_list(&list, &files).unwrap(), 0);
+        let read = read_list(&list).unwrap();
+        assert_eq!(read.files, files);
+        assert_eq!(read.left_out, 0);
+
+        // Written again, the new one takes the place of the old, and nothing else is left.
+        assert_eq!(write_list(&list, &files[..1]).unwrap(), 0);
+        assert_eq!(read_list(&list).unwrap().files, files[..1]);
+        let folder = fs::read_dir(list.parent().unwrap()).unwrap();
+        let left: Vec<_> = folder.map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(left, ["chill.m3u8"]);
+    }
+
+    #[test]
+    fn a_playlist_that_cannot_be_written_leaves_the_old_one_alone() {
+        let scratch = Scratch::new();
+        // A folder where the file should go: nothing can take its name.
+        let list = scratch.folder("lists/chill.m3u8");
+        assert!(write_list(&list, &[PathBuf::from("/m/a.mp3")]).is_err());
+        assert!(list.is_dir());
+        let folder = fs::read_dir(scratch.path().join("lists")).unwrap();
+        assert_eq!(folder.count(), 1, "a half-written file was left behind");
+        assert!(read_list(&scratch.path().join("lists/none.m3u8")).is_err());
+    }
+
+    #[test]
+    fn a_path_in_a_playlist_starts_at_the_folder_of_the_playlist() {
+        let scratch = Scratch::new();
+        let list = scratch.file("lists/mix.m3u");
+        fs::write(&list, "song.mp3\nsub/other.mp3\n").unwrap();
+        let read = read_list(&list).unwrap();
+        assert_eq!(
+            read.files,
+            [
+                scratch.path().join("lists/song.mp3"),
+                scratch.path().join("lists/sub/other.mp3")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_name_for_a_playlist_has_to_do_as_the_name_of_a_file() {
+        for good in ["chill", "Late Night, vol. 2", "été", "a.b", "#1 (best)"] {
+            assert_eq!(name_trouble(good), None, "{good}");
+        }
+        assert!(name_trouble("").unwrap().contains("needs a name"));
+        assert!(name_trouble("a/b").unwrap().contains('/'));
+        assert!(name_trouble("/").is_some());
+        assert!(name_trouble(".hidden").unwrap().contains("dot"));
+        assert!(name_trouble("..").is_some());
+        assert!(name_trouble("two\nlines").is_some());
+        assert!(
+            name_trouble(&"x".repeat(NAME_LIMIT + 1))
+                .unwrap()
+                .contains("long")
+        );
+        assert_eq!(name_trouble(&"x".repeat(NAME_LIMIT)), None);
+    }
+
+    #[test]
+    fn saved_playlists_are_listed_in_order_and_nothing_else_is() {
+        let scratch = Scratch::new();
+        let places = Places {
+            playlists: Some(scratch.path().join("data/demors/playlists")),
+            ..Places::default()
+        };
+        // Nothing has been saved yet: the folder is not even there.
+        assert_eq!(places.saved().unwrap(), []);
+        assert_eq!(
+            places.list_file("chill"),
+            Some(scratch.path().join("data/demors/playlists/chill.m3u8"))
+        );
+        for name in ["mix 10", "mix 2", "Chill", "old"] {
+            write_list(&places.list_file(name).unwrap(), &[]).unwrap();
+        }
+        let folder = places.playlists.clone().unwrap();
+        fs::rename(folder.join("old.m3u8"), folder.join("old.m3u")).unwrap();
+        fs::write(folder.join("notes.txt"), "").unwrap();
+        fs::write(folder.join(".hidden.m3u8"), "").unwrap();
+        fs::create_dir(folder.join("folder.m3u8")).unwrap();
+        let saved = places.saved().unwrap();
+        let names: Vec<&str> = saved.iter().map(|saved| saved.name.as_str()).collect();
+        assert_eq!(names, ["Chill", "mix 2", "mix 10", "old"]);
+        assert_eq!(saved[3].path, folder.join("old.m3u"));
+        // With nowhere to keep playlists, there are none and nowhere to save one.
+        assert_eq!(Places::default().saved().unwrap(), []);
+        assert_eq!(Places::default().list_file("chill"), None);
+    }
+
+    #[test]
+    fn a_playlist_on_the_command_line_stands_for_the_files_in_it() {
+        let scratch = Scratch::new();
+        let list = scratch.file("lists/mix.m3u8");
+        fs::write(&list, "/m/a.mp3\nhttp://radio.example/\nb.mp3\n").unwrap();
+        let song = scratch.file("song.mp3");
+        let (files, said) = expand(&[song.clone(), list, scratch.path().join("gone.m3u8")]);
+        assert_eq!(
+            files,
+            [
+                song,
+                PathBuf::from("/m/a.mp3"),
+                scratch.path().join("lists/b.mp3"),
+                // A playlist that is not there is taken for a file, and fails as one.
+                scratch.path().join("gone.m3u8"),
+            ]
+        );
+        assert_eq!(said, ["1 line that names no file was left out"]);
+        assert_eq!(left_out_note(0), None);
+        assert_eq!(
+            left_out_note(3).as_deref(),
+            Some("3 lines that name no file were left out")
+        );
     }
 
     #[test]
@@ -606,6 +1004,7 @@ mod tests {
         let places = Places {
             state: Some(scratch.path().join("state/demors")),
             home: Some(scratch.path().join("home")),
+            playlists: None,
         };
         // Nothing is noted yet, and there is no home folder: the top of the disk it is.
         assert_eq!(places.last_folder(), None);
@@ -635,7 +1034,7 @@ mod tests {
 
     #[test]
     fn a_path_under_home_is_shown_short() {
-        let places = places("/home/someone", None);
+        let places = places("/home/someone", None, None);
         assert_eq!(places.shown(Path::new("/home/someone")), "~");
         assert_eq!(
             places.shown(Path::new("/home/someone/Music/album")),

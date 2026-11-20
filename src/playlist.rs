@@ -4,6 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::library::Saved;
+
 /// Lines kept in view above and below the cursor of a list while there are more that way,
 /// so that what comes next can be seen before the cursor gets there.
 const MARGIN: usize = 2;
@@ -14,14 +16,39 @@ pub struct Playlist {
     tracks: Vec<PathBuf>,
     /// Which file is playing, as its place in `tracks`.
     playing: Option<usize>,
+    /// The name it goes by and the file that holds it, once it has been saved or if it was
+    /// opened from a file. Until then it has no name and is kept nowhere.
+    saved: Option<Saved>,
+    /// It is no longer what its file holds: files have been added, removed or moved since
+    /// it was read or written.
+    changed: bool,
 }
 
 impl Playlist {
-    pub fn new(tracks: Vec<PathBuf>) -> Self {
+    /// A playlist of `tracks`, which was read from the file in `saved` if there is one.
+    pub fn new(tracks: Vec<PathBuf>, saved: Option<Saved>) -> Self {
         Self {
             tracks,
             playing: None,
+            saved,
+            changed: false,
         }
+    }
+
+    /// The name it goes by and the file that holds it, if it has them.
+    pub fn saved(&self) -> Option<&Saved> {
+        self.saved.as_ref()
+    }
+
+    /// Whether it has been changed since it was read or written.
+    pub fn changed(&self) -> bool {
+        self.changed
+    }
+
+    /// Note that it has just been written to the file in `saved`, under the name there.
+    pub fn set_saved(&mut self, saved: Saved) {
+        self.saved = Some(saved);
+        self.changed = false;
     }
 
     pub fn len(&self) -> usize {
@@ -39,6 +66,7 @@ impl Playlist {
     /// Put `files` at the end of the list. Returns the place of the first of them.
     pub fn add(&mut self, files: Vec<PathBuf>) -> usize {
         let first = self.tracks.len();
+        self.changed |= !files.is_empty();
         self.tracks.extend(files);
         first
     }
@@ -55,6 +83,7 @@ impl Playlist {
             Some(playing) if playing > index => Some(playing - 1),
             playing => playing,
         };
+        self.changed = true;
         Some(self.tracks.remove(index))
     }
 
@@ -68,6 +97,7 @@ impl Playlist {
             index.checked_sub(1).filter(|_| index < self.tracks.len())?
         };
         self.tracks.swap(index, to);
+        self.changed = true;
         self.playing = match self.playing {
             Some(playing) if playing == index => Some(to),
             Some(playing) if playing == to => Some(index),
@@ -147,11 +177,41 @@ mod tests {
     use super::*;
 
     fn list(count: usize) -> Playlist {
-        Playlist::new(
-            (0..count)
-                .map(|n| PathBuf::from(format!("/m/{n}.mp3")))
-                .collect(),
-        )
+        let tracks = (0..count).map(|n| PathBuf::from(format!("/m/{n}.mp3")));
+        Playlist::new(tracks.collect(), None)
+    }
+
+    #[test]
+    fn a_playlist_knows_whether_it_is_what_its_file_holds() {
+        let chill = Saved {
+            name: "chill".into(),
+            path: "/lists/chill.m3u8".into(),
+        };
+        // Fresh from the command line it has no name, and nothing to differ from.
+        let mut playlist = list(3);
+        assert_eq!(playlist.saved(), None);
+        assert!(!playlist.changed());
+        // Nothing of these changes it.
+        playlist.set_playing(Some(1));
+        playlist.add(Vec::new());
+        assert_eq!(playlist.remove(7), None);
+        assert_eq!(playlist.shift(0, false), None);
+        assert!(!playlist.changed());
+        // Each of these does, and saving makes it the same as its file again.
+        playlist.add(vec!["/m/new.mp3".into()]);
+        assert!(playlist.changed());
+        playlist.set_saved(chill.clone());
+        assert_eq!(playlist.saved(), Some(&chill));
+        assert!(!playlist.changed());
+        playlist.remove(0);
+        assert!(playlist.changed());
+        playlist.set_saved(chill.clone());
+        playlist.shift(0, true);
+        assert!(playlist.changed());
+        // One that was opened from a file starts out the same as the file.
+        let opened = Playlist::new(vec!["/m/a.mp3".into()], Some(chill.clone()));
+        assert_eq!(opened.saved(), Some(&chill));
+        assert!(!opened.changed());
     }
 
     #[test]

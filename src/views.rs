@@ -281,6 +281,38 @@ pub fn draw_folder(term: &mut Term, frame: &Frame, folder: &Folder) {
     }
 }
 
+/// Draw the part of a plain list that is on screen: for each line what it is, and at the
+/// right edge what there is to say of it.
+pub fn draw_lines(
+    term: &mut Term,
+    frame: &Frame,
+    lines: &[(&str, String)],
+    scroll: Scroll,
+    empty: &[&str],
+) {
+    let (first, height) = frame.list;
+    if lines.is_empty() {
+        draw_centred(term, frame, empty);
+        return;
+    }
+    for row in 0..height {
+        let index = scroll.top + row as usize;
+        let Some((what, said)) = lines.get(index) else {
+            break;
+        };
+        let on_cursor = index == scroll.cursor;
+        let (colour, lesser, ground) = if on_cursor {
+            (TITLE, DETAIL, CURSOR)
+        } else {
+            (DETAIL, DIM, GROUND)
+        };
+        let mut line = Line::new(term, first + row, ground);
+        line.right(&format!("  {said} "), lesser);
+        line.put("   ", colour);
+        line.put(what, colour);
+    }
+}
+
 /// Write `lines` in the middle of where the list goes.
 fn draw_centred(term: &mut Term, frame: &Frame, lines: &[&str]) {
     let (first, height) = frame.list;

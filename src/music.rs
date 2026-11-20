@@ -13,7 +13,7 @@ use crate::browser::Browser;
 use crate::canvas::Canvas;
 use crate::clock::Clock;
 use crate::effects::{self, Scene};
-use crate::library::{self, Places};
+use crate::library::{self, Places, Saved};
 use crate::playlist::{self, Playlist, Scroll};
 use crate::tags::{self, Tag, Tags};
 use crate::term::{Blitter, Key, PanelId, Term};
@@ -52,9 +52,20 @@ const LIST_KEYS: &[(&str, &str)] = &[
     ("d", "remove"),
     ("J K", "move"),
     ("/", "filter"),
+    ("w", "save"),
+    ("o", "open"),
     ("tab", "visual"),
     ("- +", "volume"),
     ("q", "quit"),
+];
+
+/// What the keys do while the saved playlists are up.
+const PICKER_KEYS: &[(&str, &str)] = &[("↑ ↓", "move"), ("enter", "open"), ("esc", "leave")];
+
+/// What to say where the saved playlists would be when there are none.
+const NOTHING_SAVED: &[&str] = &[
+    "No playlist has been saved yet.",
+    "w saves the playlist under a name.",
 ];
 
 /// What the keys do while the playlist is showing with a filter on it.
@@ -246,17 +257,20 @@ struct Player {
 }
 
 impl Player {
+    /// A player with `tracks` in its playlist, which is the one in `saved` if it was read
+    /// from a file. Nothing plays yet.
     fn new(
         deck: Deck,
         mut tags: Tags,
         places: Places,
         tracks: Vec<PathBuf>,
+        saved: Option<Saved>,
         notes: Vec<String>,
     ) -> Self {
         tags.want(tracks.iter().map(PathBuf::as_path));
         Self {
             deck,
-            list: Playlist::new(tracks),
+            list: Playlist::new(tracks, saved),
             tags,
             filter: String::new(),
             shown: None,
@@ -279,6 +293,8 @@ impl Player {
         match (&self.over, self.visual) {
             (Over::Browser(_), _) => At::Browser,
             (Over::Filter, _) => At::Filter,
+            (Over::Save(_), _) => At::Save,
+            (Over::Picker(_), _) => At::Picker,
             (Over::Nothing, true) => At::Visual,
             (Over::Nothing, false) => At::List,
         }
@@ -463,6 +479,177 @@ impl Player {
         }
         self.changed = true;
         true
+    }
+
+    /// Ask for the name to save the playlist under, starting from the one it has.
+    fn ask_for_name(&mut self) {
+        let name = self.list.saved().map(|saved| saved.name.clone());
+        self.over = Over::Save(name.unwrap_or_default());
+        self.changed = true;
+    }
+
+    /// Hand a key to the name that is being typed. Returns `false` if none is. While one
+    /// is, every key is its own.
+    fn save_key(&mut self, key: Key) -> bool {
+        let Over::Save(typed) = &mut self.over else {
+            return false;
+        };
+        match key {
+            Key::Char(letter) => typed.push(letter),
+            Key::Backspace => {
+                typed.pop();
+            }
+            Key::Enter => self.save(),
+            Key::Escape => self.over = Over::Nothing,
+            _ => {}
+        }
+        self.changed = true;
+        true
+    }
+
+    /// The file a playlist of this name is written to: the file this one came from if the
+    /// name is still its own, wherever that is, else one in the folder of saved playlists.
+    fn file_for(&self, name: &str) -> Option<PathBuf> {
+        match self.list.saved() {
+            Some(saved) if saved.name == name => Some(saved.path.clone()),
+            _ => self.places.list_file(name),
+        }
+    }
+
+    /// What there is to say of the name typed so far: why it will not do, or what saving
+    /// under it will write.
+    fn name_hint(&self, typed: &str) -> String {
+        let name = typed.trim();
+        if let Some(trouble) = library::name_trouble(name) {
+            return trouble.into();
+        }
+        let own = self.list.saved().is_some_and(|saved| saved.name == name);
+        match self.file_for(name) {
+            None => "there is nowhere to save it: no home folder is known".into(),
+            Some(file) if own => format!("writes {}", self.places.shown(&file)),
+            Some(file) if file.exists() => {
+                "takes the place of the playlist saved under that name".into()
+            }
+            Some(file) => {
+                let folder = file.parent().unwrap_or(&file);
+                format!("a new playlist in {}", self.places.shown(folder))
+            }
+        }
+    }
+
+    /// Save the playlist under the name that was typed. A name that will not do leaves
+    /// the typing as it is, with the reason beside it.
+    fn save(&mut self) {
+        let Over::Save(typed) = &self.over else {
+            return;
+        };
+        let name = typed.trim().to_string();
+        if library::name_trouble(&name).is_some() {
+            return;
+        }
+        self.over = Over::Nothing;
+        let Some(file) = self.file_for(&name) else {
+            self.say("there is nowhere to save it: no home folder is known".into());
+            return;
+        };
+        match library::write_list(&file, self.list.tracks()) {
+            Ok(left_out) => {
+                let files = self.list.len() - left_out;
+                let mut news = format!("saved {name}: {}", count_of(files, "file"));
+                if left_out > 0 {
+                    // Their names have a line break in them, which the file cannot hold.
+                    news += &format!(", {left_out} left out with names that cannot be written");
+                }
+                self.list.set_saved(Saved { name, path: file });
+                self.say(news);
+            }
+            Err(e) => self.say(format!("{name} could not be saved: {e}")),
+        }
+    }
+
+    /// Bring up the saved playlists, to open one of them.
+    fn open_picker(&mut self) {
+        let (lists, trouble) = match self.places.saved() {
+            Ok(lists) => (lists, None),
+            Err(e) => (Vec::new(), Some(e.to_string())),
+        };
+        // How many files each holds is worth a look into it: there are never many.
+        let counts = lists
+            .iter()
+            .map(|saved| library::read_list(&saved.path).ok())
+            .map(|read| read.map(|read| read.files.len()))
+            .collect();
+        self.over = Over::Picker(Picker {
+            lists,
+            counts,
+            scroll: Scroll::default(),
+            trouble,
+        });
+        self.changed = true;
+    }
+
+    /// Hand a key to the saved playlists. Returns `false` if they are not up, or the key
+    /// is not one of theirs.
+    fn picker_key(&mut self, key: Key) -> bool {
+        let page = self.page as isize;
+        let Over::Picker(picker) = &mut self.over else {
+            return false;
+        };
+        let count = picker.lists.len();
+        match key {
+            Key::Up | Key::Char('k') => picker.scroll.step(-1, count),
+            Key::Down | Key::Char('j') => picker.scroll.step(1, count),
+            Key::PageUp => picker.scroll.step(-page, count),
+            Key::PageDown => picker.scroll.step(page, count),
+            Key::Home | Key::Char('g') => picker.scroll.step(isize::MIN, count),
+            Key::End | Key::Char('G') => picker.scroll.step(isize::MAX, count),
+            Key::Enter => self.open_picked(),
+            Key::Escape => self.over = Over::Nothing,
+            // Tab would show a visual and leave the playlists up behind it.
+            Key::Tab => {}
+            _ => return false,
+        }
+        self.changed = true;
+        true
+    }
+
+    /// Open the saved playlist under the cursor in place of the one that is showing, and
+    /// play it from the top. One that cannot be read leaves everything as it is.
+    fn open_picked(&mut self) {
+        let Over::Picker(picker) = &self.over else {
+            return;
+        };
+        let Some(saved) = picker.lists.get(picker.scroll.cursor).cloned() else {
+            return;
+        };
+        match library::read_list(&saved.path) {
+            Ok(read) => {
+                let mut news = format!(
+                    "opened {}: {}",
+                    saved.name,
+                    count_of(read.files.len(), "file")
+                );
+                if let Some(note) = library::left_out_note(read.left_out) {
+                    news += &format!("; {note}");
+                }
+                self.over = Over::Nothing;
+                self.replace(read.files, Some(saved));
+                self.say(news);
+            }
+            Err(e) => self.say(format!("{} could not be opened: {e}", saved.name)),
+        }
+    }
+
+    /// Put another playlist in the place of this one, and play it from the top.
+    fn replace(&mut self, tracks: Vec<PathBuf>, saved: Option<Saved>) {
+        self.stop();
+        self.tags.want(tracks.iter().map(PathBuf::as_path));
+        self.list = Playlist::new(tracks, saved);
+        self.filter.clear();
+        self.shown = None;
+        self.scroll = Scroll::default();
+        self.start_from(0, 1, 0.0);
+        self.changed = true;
     }
 
     /// Take in the tags that have been read since the last time. Returns whether there
@@ -719,9 +906,14 @@ fn draw_playlist(term: &mut Term, bar: PanelId, player: &mut Player) {
     player.tags.want_first(on_screen.map(PathBuf::as_path));
 
     term.erase();
+    let what = match player.list.saved() {
+        Some(saved) if player.list.changed() => format!("playlist: {} (changed)", saved.name),
+        Some(saved) => format!("playlist: {}", saved.name),
+        None => "playlist".into(),
+    };
     let filter = format!("/{}", player.filter);
     let only = player.shown.is_some().then_some(filter.as_str());
-    views::draw_heading(term, &frame, "playlist", only, &player.summary());
+    views::draw_heading(term, &frame, &what, only, &player.summary());
     let list = views::List {
         tracks: player.list.tracks(),
         shown: player.shown.as_deref(),
@@ -737,12 +929,21 @@ fn draw_playlist(term: &mut Term, bar: PanelId, player: &mut Player) {
     };
     views::draw_list(term, &frame, &list);
     let passing = format!("{} of {}", player.rows(), player.list.len());
+    let name_hint = match &player.over {
+        Over::Save(typed) => player.name_hint(typed),
+        _ => String::new(),
+    };
     let note = match (&player.over, &player.news) {
         // What is being typed is not to be covered by news.
         (Over::Filter, _) => Note::Prompt {
             label: "filter:",
             typed: &player.filter,
             hint: &passing,
+        },
+        (Over::Save(typed), _) => Note::Prompt {
+            label: "save as:",
+            typed,
+            hint: &name_hint,
         },
         (_, Some((news, _))) => Note::News(news),
         (_, None) if player.shown.is_some() => Note::Keys(FILTERED_KEYS),
@@ -802,6 +1003,52 @@ fn draw_browser(term: &mut Term, bar: PanelId, player: &mut Player) {
     }
 }
 
+/// Draw the saved playlists and everything around them.
+fn draw_picker(term: &mut Term, bar: PanelId, player: &mut Player) {
+    let (_, rows) = term.size();
+    let frame = Frame::of(rows);
+    player.page = frame.list.1 as usize;
+    let Over::Picker(picker) = &mut player.over else {
+        return;
+    };
+    picker.scroll.settle(picker.lists.len(), player.page);
+
+    term.erase();
+    let folder = player.places.playlists.as_deref();
+    let folder = folder.map(|folder| player.places.shown(folder));
+    views::draw_heading(term, &frame, "open a playlist from", folder.as_deref(), "");
+    let lines: Vec<(&str, String)> = picker
+        .lists
+        .iter()
+        .zip(&picker.counts)
+        .map(|(saved, count)| {
+            let holds = count.map_or("cannot be read".into(), |count| count_of(count, "file"));
+            (saved.name.as_str(), holds)
+        })
+        .collect();
+    let unread = [
+        "The saved playlists cannot be listed.",
+        picker.trouble.as_deref().unwrap_or(""),
+    ];
+    let empty: &[&str] = if picker.trouble.is_some() {
+        &unread
+    } else {
+        NOTHING_SAVED
+    };
+    views::draw_lines(term, &frame, &lines, picker.scroll, empty);
+    let note = match &player.news {
+        Some((news, _)) => Note::News(news),
+        None => Note::Keys(PICKER_KEYS),
+    };
+    views::draw_note(term, &frame, &note);
+    if frame.bar {
+        let details = format!("vol {}", player.deck.volume);
+        views::draw_bar(term, bar, &player.deck.bar(&details));
+    } else {
+        term.hide_panel(bar);
+    }
+}
+
 /// What comes after the time in the bar while a visual shows: the volume, the visual, and
 /// the place in the playlist of the file that is playing.
 fn visual_details(player: &Player, visual: &str) -> String {
@@ -821,6 +1068,20 @@ enum Over {
     Browser(Browser),
     /// The filter of the playlist is being typed.
     Filter,
+    /// The name to save the playlist under is being typed. This holds what has been so far.
+    Save(String),
+    /// The saved playlists, to open one of.
+    Picker(Picker),
+}
+
+/// The saved playlists as they were found when they were brought up.
+struct Picker {
+    lists: Vec<Saved>,
+    /// How many files each of them holds, where that could be read.
+    counts: Vec<Option<usize>>,
+    scroll: Scroll,
+    /// Why they could not be listed, if they could not.
+    trouble: Option<String>,
 }
 
 /// What fills the terminal and takes the keys.
@@ -834,6 +1095,10 @@ enum At {
     Browser,
     /// The playlist, with its filter being typed.
     Filter,
+    /// The playlist, with the name to save it under being typed.
+    Save,
+    /// The saved playlists, over the playlist.
+    Picker,
 }
 
 /// Changes the visual by itself. Each one is shown for a time, and the change is then held
@@ -1032,6 +1297,9 @@ pub struct Start {
     /// What there is to say about how they were found. It is shown at the start, and
     /// again in the report.
     pub said: Vec<String>,
+    /// The playlist file they were read from, when one was named and nothing else: then
+    /// the playlist goes by its name, and saving it writes that file.
+    pub saved: Option<Saved>,
 }
 
 /// Run the music player on what `start` holds. The first file of the playlist that will
@@ -1074,7 +1342,8 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
         loaded: None,
     };
     notes.extend(start.said.iter().cloned());
-    let mut player = Player::new(deck, Tags::new(), Places::from_env(), start.tracks, notes);
+    let places = Places::from_env();
+    let mut player = Player::new(deck, Tags::new(), places, start.tracks, start.saved, notes);
     // The playlist is what the player shows. A visual shows from the start only when the
     // command line asked for one.
     player.visual = options.effect.is_some() || options.auto.is_some();
@@ -1129,7 +1398,11 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
             bar_until = Instant::now() + BAR_LINGER;
             // The browser has first say: the arrows that seek elsewhere go through the
             // folders there.
-            if player.browser_key(key) || player.filter_key(key) {
+            let taken = player.browser_key(key)
+                || player.filter_key(key)
+                || player.save_key(key)
+                || player.picker_key(key);
+            if taken {
                 continue;
             }
             match (key, player.at()) {
@@ -1177,6 +1450,8 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
                 (Key::Char('K'), At::List) => player.shift_under_cursor(false),
                 (Key::Char('/'), At::List) => player.over = Over::Filter,
                 (Key::Escape, At::List) => player.end_filter(),
+                (Key::Char('w'), At::List) => player.ask_for_name(),
+                (Key::Char('o'), At::List) => player.open_picker(),
                 _ => {}
             }
         }
@@ -1205,15 +1480,15 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
         let paused = player.deck.paused;
         let at = player.at();
         match at {
-            At::List | At::Browser | At::Filter => {
+            At::List | At::Browser | At::Filter | At::Save | At::Picker => {
                 // The time in the bar moves on while a file plays. Nothing else changes by
                 // itself.
                 let moving = player.deck.loaded.is_some() && !paused;
                 if stale || (moving && list_drawn.elapsed() >= LIST_PERIOD) {
-                    if at == At::Browser {
-                        draw_browser(&mut term, bar, &mut player);
-                    } else {
-                        draw_playlist(&mut term, bar, &mut player);
+                    match at {
+                        At::Browser => draw_browser(&mut term, bar, &mut player),
+                        At::Picker => draw_picker(&mut term, bar, &mut player),
+                        _ => draw_playlist(&mut term, bar, &mut player),
                     }
                     term.render()?;
                     stale = false;
@@ -1310,6 +1585,7 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
 mod tests {
     use super::*;
     use crate::library::testing::Scratch;
+    use std::fs;
     use std::sync::Arc;
 
     /// Tags made up from the name of a file: it is called by its name in capitals and is a
@@ -1342,7 +1618,7 @@ mod tests {
             .map(|name| PathBuf::from(format!("/m/{name}.mp3")))
             .collect();
         let tags = Tags::reading_with(Arc::new(made_up), 0);
-        Player::new(deck, tags, Places::default(), tracks, Vec::new())
+        Player::new(deck, tags, Places::default(), tracks, None, Vec::new())
     }
 
     /// The title of the file that is loaded.
@@ -1551,6 +1827,7 @@ mod tests {
         scratch.folder("Music/empty");
         let mut player = player(names);
         player.places = Places {
+            playlists: Some(scratch.path().join("data/playlists")),
             state: Some(scratch.path().join("state")),
             home: Some(scratch.path().to_path_buf()),
         };
@@ -1932,6 +2209,247 @@ mod tests {
         assert_eq!(player.filter, "");
         assert_eq!(player.under_cursor(), Some(2));
         assert_eq!(loaded(&player), Some("NEW"));
+    }
+
+    /// Type a name to save the playlist under, without pressing Enter.
+    fn type_name(player: &mut Player, typed: &str) {
+        for letter in typed.chars() {
+            assert!(player.save_key(Key::Char(letter)));
+        }
+    }
+
+    /// What is being typed as the name to save under.
+    fn typed_name(player: &Player) -> Option<&str> {
+        match &player.over {
+            Over::Save(typed) => Some(typed),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn saving_gives_the_playlist_a_name_and_a_file_of_its_own() {
+        let scratch = Scratch::new();
+        let mut player = player_at_home(&scratch, &["a", "b"]);
+        assert_eq!(player.list.saved(), None);
+        player.ask_for_name();
+        assert_eq!(player.at(), At::Save);
+        assert_eq!(typed_name(&player), Some(""), "it has no name to offer yet");
+        // A space and a q are letters of the name here.
+        type_name(&mut player, " late q");
+        assert_eq!(
+            player.name_hint(typed_name(&player).unwrap()),
+            "a new playlist in ~/data/playlists"
+        );
+        assert!(player.save_key(Key::Enter));
+        assert_eq!(player.at(), At::List);
+        let file = scratch.path().join("data/playlists/late q.m3u8");
+        assert_eq!(
+            library::read_list(&file).unwrap().files,
+            player.list.tracks()
+        );
+        let saved = player.list.saved().expect("it has a name now");
+        assert_eq!((saved.name.as_str(), &saved.path), ("late q", &file));
+        assert!(!player.list.changed());
+        assert_eq!(news(&player), Some("saved late q: 2 files"));
+    }
+
+    #[test]
+    fn saving_again_offers_the_name_it_has_and_writes_the_same_file() {
+        let scratch = Scratch::new();
+        let mut player = player_at_home(&scratch, &["a", "b", "c"]);
+        player.ask_for_name();
+        type_name(&mut player, "chill");
+        player.save_key(Key::Enter);
+        player.remove_under_cursor();
+        assert!(player.list.changed());
+
+        player.ask_for_name();
+        assert_eq!(typed_name(&player), Some("chill"));
+        assert_eq!(
+            player.name_hint("chill"),
+            "writes ~/data/playlists/chill.m3u8"
+        );
+        player.save_key(Key::Enter);
+        assert!(!player.list.changed());
+        let file = scratch.path().join("data/playlists/chill.m3u8");
+        assert_eq!(library::read_list(&file).unwrap().files.len(), 2);
+        assert_eq!(news(&player), Some("saved chill: 2 files"));
+
+        // Under another name it is another playlist, and the first stays as it was.
+        player.remove_under_cursor();
+        player.ask_for_name();
+        player.save_key(Key::Backspace);
+        type_name(&mut player, "y");
+        assert_eq!(typed_name(&player), Some("chily"));
+        player.save_key(Key::Enter);
+        assert_eq!(player.list.saved().unwrap().name, "chily");
+        assert_eq!(library::read_list(&file).unwrap().files.len(), 2);
+        let other = scratch.path().join("data/playlists/chily.m3u8");
+        assert_eq!(library::read_list(&other).unwrap().files.len(), 1);
+        // The name of the first one is taken, which is said before Enter is pressed.
+        assert_eq!(
+            player.name_hint(" chill "),
+            "takes the place of the playlist saved under that name"
+        );
+    }
+
+    #[test]
+    fn a_name_that_will_not_do_is_not_saved_under() {
+        let scratch = Scratch::new();
+        let mut player = player_at_home(&scratch, &["a"]);
+        player.ask_for_name();
+        // No name at all.
+        player.save_key(Key::Enter);
+        assert_eq!(player.at(), At::Save, "it gave up on the name");
+        assert_eq!(
+            player.name_hint(""),
+            "a playlist needs a name to be saved under"
+        );
+        type_name(&mut player, "a/b");
+        player.save_key(Key::Enter);
+        assert_eq!(player.at(), At::Save);
+        assert_eq!(player.name_hint("a/b"), "a name cannot have a / in it");
+        // Escape leaves without saving.
+        player.save_key(Key::Escape);
+        assert_eq!(player.at(), At::List);
+        assert_eq!(player.list.saved(), None);
+        assert!(
+            !scratch.path().join("data").exists(),
+            "something was written"
+        );
+        // With no typing going on, no key is a letter of a name.
+        assert!(!player.save_key(Key::Char('x')));
+    }
+
+    #[test]
+    fn with_no_home_folder_there_is_nowhere_to_save() {
+        let mut player = player(&["a"]);
+        player.ask_for_name();
+        type_name(&mut player, "chill");
+        let nowhere = "there is nowhere to save it: no home folder is known";
+        assert_eq!(player.name_hint("chill"), nowhere);
+        player.save_key(Key::Enter);
+        assert_eq!(news(&player), Some(nowhere));
+        assert_eq!(player.list.saved(), None);
+        // And nothing to open.
+        player.open_picker();
+        assert!(player.picker_key(Key::Enter));
+        assert_eq!(player.at(), At::Picker);
+    }
+
+    #[test]
+    fn a_playlist_from_elsewhere_is_written_back_where_it_came_from() {
+        let scratch = Scratch::new();
+        let mut player = player_at_home(&scratch, &["a", "b"]);
+        let elsewhere = scratch.path().join("lists/mix.m3u");
+        library::write_list(&elsewhere, player.list.tracks()).unwrap();
+        let mix = Saved {
+            name: "mix".into(),
+            path: elsewhere.clone(),
+        };
+        player.replace(player.list.tracks().to_vec(), Some(mix));
+        player.remove_under_cursor();
+
+        player.ask_for_name();
+        assert_eq!(player.name_hint("mix"), "writes ~/lists/mix.m3u");
+        player.save_key(Key::Enter);
+        assert_eq!(library::read_list(&elsewhere).unwrap().files.len(), 1);
+        assert!(
+            !scratch.path().join("data").exists(),
+            "a copy went to the saved playlists"
+        );
+    }
+
+    #[test]
+    fn opening_a_saved_playlist_puts_it_in_place_of_this_one_and_plays_it() {
+        let scratch = Scratch::new();
+        let mut player = player_at_home(&scratch, &["x", "y"]);
+        let files = |names: &[&str]| -> Vec<PathBuf> {
+            let paths = names.iter().map(|name| format!("/m/{name}.mp3"));
+            paths.map(PathBuf::from).collect()
+        };
+        let folder = scratch.path().join("data/playlists");
+        library::write_list(&folder.join("mix 10.m3u8"), &files(&["p", "q", "r"])).unwrap();
+        library::write_list(&folder.join("mix 2.m3u8"), &files(&["bad", "k"])).unwrap();
+
+        // Something is playing, paused, with a filter on.
+        player.play(1);
+        player.toggle();
+        type_filter(&mut player, "y");
+        player.filter_key(Key::Enter);
+
+        player.open_picker();
+        assert_eq!(player.at(), At::Picker);
+        let Over::Picker(picker) = &player.over else {
+            panic!("the saved playlists are not up");
+        };
+        let listed: Vec<&str> = picker
+            .lists
+            .iter()
+            .map(|saved| saved.name.as_str())
+            .collect();
+        assert_eq!(listed, ["mix 2", "mix 10"]);
+        assert_eq!(picker.counts, [Some(2), Some(3)]);
+        // The keys of the player are still its own.
+        assert!(!player.picker_key(Key::Char(' ')));
+        assert!(!player.picker_key(Key::Char('q')));
+
+        assert!(player.picker_key(Key::Enter));
+        assert_eq!(player.at(), At::List);
+        assert_eq!(names(&player), ["bad", "k"]);
+        assert_eq!(player.list.saved().unwrap().name, "mix 2");
+        assert!(!player.list.changed());
+        // It plays from the top, over the file that will not, and the pause and the filter
+        // of the playlist before it are gone.
+        assert_eq!(loaded(&player), Some("K"));
+        assert!(!player.deck.paused);
+        assert_eq!(player.shown, None);
+        assert_eq!(player.under_cursor(), Some(1));
+        assert_eq!(news(&player), Some("opened mix 2: 2 files"));
+    }
+
+    #[test]
+    fn a_saved_playlist_that_cannot_be_read_leaves_things_as_they_are() {
+        let scratch = Scratch::new();
+        let mut player = player_at_home(&scratch, &["x", "y"]);
+        let file = scratch.path().join("data/playlists/gone.m3u8");
+        library::write_list(&file, &[]).unwrap();
+        player.play(0);
+        player.open_picker();
+        fs::remove_file(&file).unwrap();
+        player.picker_key(Key::Enter);
+        assert_eq!(player.at(), At::Picker);
+        assert!(
+            news(&player)
+                .unwrap()
+                .starts_with("gone could not be opened"),
+            "{:?}",
+            news(&player)
+        );
+        assert_eq!(names(&player), ["x", "y"]);
+        assert_eq!(loaded(&player), Some("X"));
+        // Escape leaves, and so does nothing else by itself.
+        assert!(player.picker_key(Key::Tab));
+        assert_eq!(player.at(), At::Picker);
+        assert!(player.picker_key(Key::Escape));
+        assert_eq!(player.at(), At::List);
+    }
+
+    #[test]
+    fn an_empty_saved_playlist_opens_empty_and_stops_the_sound() {
+        let scratch = Scratch::new();
+        let mut player = player_at_home(&scratch, &["x"]);
+        let file = scratch.path().join("data/playlists/empty.m3u8");
+        library::write_list(&file, &[]).unwrap();
+        player.play(0);
+        player.open_picker();
+        player.picker_key(Key::Enter);
+        assert_eq!(player.list.len(), 0);
+        assert_eq!(loaded(&player), None);
+        assert_eq!(news(&player), Some("opened empty: no files"));
+        // It is there to be filled: Enter brings up the folders, as in any empty playlist.
+        player.enter();
+        assert_eq!(player.at(), At::Browser);
     }
 
     #[test]

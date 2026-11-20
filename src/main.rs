@@ -26,7 +26,7 @@ mod views;
 use std::env;
 use std::fmt;
 use std::io::{self, IsTerminal};
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 use audio::Audio;
 use clock::Clock;
 use layout::Layout;
+use library::Saved;
 use media::{VideoInfo, VideoPipe};
 use music::Start;
 use term::{Blitter, Caps, Key, Term};
@@ -44,11 +45,14 @@ const USAGE: &str = "\
 Play a video, or music from a playlist with visuals, in the terminal as truecolour
 block glyphs.
 
-Usage: demors [OPTIONS] [FILE|FOLDER]...
+Usage: demors [OPTIONS] [FILE|FOLDER|PLAYLIST]...
 
 A video plays alone. Music files go into a playlist, which is what the player shows,
 and start to play at once. A folder stands for the music in it and in the folders
-in it. With nothing named the playlist starts out empty.
+in it, and an .m3u8 or .m3u playlist for the files it names. A playlist named alone
+is opened under its own name. With nothing named the playlist starts out empty.
+A playlist is not kept unless it is saved. Saved ones are .m3u8 files in
+~/.local/share/demors/playlists.
 
 Options:
   -b, --blitter <SET>   Glyph set: auto, half, quad, sex or oct [default: auto]
@@ -73,7 +77,8 @@ In the playlist: up and down or j and k move, page up, page down, home and end
             folders on disk, which enter does too while the playlist is empty,
             d remove the file under the cursor, J and K move it down and up,
             / show only the files with what is typed then in their title or
-            path, where enter keeps that filter and escape ends it
+            path, where enter keeps that filter and escape ends it,
+            w save the playlist under a name, o open a saved one
 Adding music: up and down move, right go into a folder or mark a file, left go
             back out, m mark a file or a whole folder, enter add what is
             marked, or what is under the cursor when nothing is, escape leave
@@ -646,13 +651,41 @@ fn play(options: &Options) -> Result<String> {
     if options.paths.is_empty() {
         return Ok(music::run(options, Start::default(), notes)?.to_string());
     }
-    // A folder is for music, whatever the files in it turn out to be.
-    if options.paths.iter().any(|path| path.is_dir()) {
+    // A playlist that is named alone is opened as itself: it keeps its name, and saving
+    // it writes the file it came from.
+    let is_list = |path: &PathBuf| library::is_list(path) && path.is_file();
+    if let [only] = options.paths.as_slice()
+        && is_list(only)
+    {
+        let path = path::absolute(only)?;
+        let read = library::read_list(&path).map_err(|e| format!("{}: {e}", only.display()))?;
+        let start = Start {
+            tracks: read.files,
+            said: library::left_out_note(read.left_out).into_iter().collect(),
+            saved: Some(Saved {
+                name: tags::stem(&path).into_owned(),
+                path,
+            }),
+        };
+        return Ok(music::run(options, start, notes)?.to_string());
+    }
+    // A folder or a playlist among the things named makes it music, whatever the files
+    // turn out to be.
+    if options
+        .paths
+        .iter()
+        .any(|path| path.is_dir() || is_list(path))
+    {
         let (tracks, said) = library::expand(&options.paths);
         if tracks.is_empty() {
             return Err(said.join("; ").into());
         }
-        return Ok(music::run(options, Start { tracks, said }, notes)?.to_string());
+        let start = Start {
+            tracks,
+            said,
+            saved: None,
+        };
+        return Ok(music::run(options, start, notes)?.to_string());
     }
 
     // The first file that can be read decides what kind of playing this is. A list of music
@@ -684,7 +717,12 @@ fn play(options: &Options) -> Result<String> {
         }
         None => {
             let (tracks, said) = library::expand(&options.paths);
-            Ok(music::run(options, Start { tracks, said }, notes)?.to_string())
+            let start = Start {
+                tracks,
+                said,
+                saved: None,
+            };
+            Ok(music::run(options, start, notes)?.to_string())
         }
     }
 }
