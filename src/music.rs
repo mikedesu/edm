@@ -627,9 +627,19 @@ impl fmt::Display for Report {
     }
 }
 
-/// Run the music player on a playlist of `tracks`, which may be empty. The first of them
-/// that will play starts at once. `notes` are added to and end up in the report.
-pub fn run(options: &Options, tracks: Vec<PathBuf>, mut notes: Vec<String>) -> Result<Report> {
+/// What the music player starts out with.
+#[derive(Debug, Default)]
+pub struct Start {
+    /// The files to put in the playlist. There may be none.
+    pub tracks: Vec<PathBuf>,
+    /// What there is to say about how they were found. It is shown at the start, and
+    /// again in the report.
+    pub said: Vec<String>,
+}
+
+/// Run the music player on what `start` holds. The first file of the playlist that will
+/// play starts at once. `notes` are added to and end up in the report.
+pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Report> {
     // The sound device is opened before the terminal is taken over, so that anything the
     // sound libraries print lands on an ordinary screen.
     let clock = Clock::new();
@@ -674,8 +684,13 @@ pub fn run(options: &Options, tracks: Vec<PathBuf>, mut notes: Vec<String>) -> R
         volume: options.volume,
         loaded: None,
     };
-    let mut player = Player::new(deck, Tags::new(), tracks, notes);
+    notes.extend(start.said.iter().cloned());
+    let mut player = Player::new(deck, Tags::new(), start.tracks, notes);
     player.start_from(0, 1, options.start);
+    // What went wrong with finding the files is worth more than a file that was skipped.
+    if !start.said.is_empty() {
+        player.say(start.said.join("; "));
+    }
 
     let (sub_x, sub_y) = blitter.subpixels();
     let fresh_canvas = |term: &Term| {

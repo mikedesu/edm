@@ -14,6 +14,7 @@ mod clock;
 mod effects;
 mod fft;
 mod layout;
+mod library;
 mod media;
 mod music;
 mod playlist;
@@ -24,7 +25,7 @@ mod views;
 use std::env;
 use std::fmt;
 use std::io::{self, IsTerminal};
-use std::path::{self, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,6 +34,7 @@ use audio::Audio;
 use clock::Clock;
 use layout::Layout;
 use media::{VideoInfo, VideoPipe};
+use music::Start;
 use term::{Blitter, Caps, Key, Term};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -41,10 +43,11 @@ const USAGE: &str = "\
 Play a video, or music from a playlist with visuals, in the terminal as truecolour
 block glyphs.
 
-Usage: demors [OPTIONS] [FILE]...
+Usage: demors [OPTIONS] [FILE|FOLDER]...
 
 A video plays alone. Music files go into a playlist, which is what the player shows,
-and start to play at once. With no file the playlist starts out empty.
+and start to play at once. A folder stands for the music in it and in the folders
+in it. With nothing named the playlist starts out empty.
 
 Options:
   -b, --blitter <SET>   Glyph set: auto, half, quad, sex or oct [default: auto]
@@ -99,7 +102,8 @@ const STATS_PERIOD: f64 = 0.5;
 
 #[derive(Debug, PartialEq)]
 struct Options {
-    /// The files to play. With none, the music player opens on an empty playlist.
+    /// The files to play, and folders of them. With none, the music player opens on an
+    /// empty playlist.
     paths: Vec<PathBuf>,
     /// `None` picks the glyph set automatically.
     blitter: Option<Blitter>,
@@ -632,7 +636,15 @@ fn play(options: &Options) -> Result<String> {
     // With nothing named there is nothing to play yet, and the music player is where
     // something can be found to play.
     if options.paths.is_empty() {
-        return Ok(music::run(options, Vec::new(), notes)?.to_string());
+        return Ok(music::run(options, Start::default(), notes)?.to_string());
+    }
+    // A folder is for music, whatever the files in it turn out to be.
+    if options.paths.iter().any(|path| path.is_dir()) {
+        let (tracks, said) = library::expand(&options.paths);
+        if tracks.is_empty() {
+            return Err(said.join("; ").into());
+        }
+        return Ok(music::run(options, Start { tracks, said }, notes)?.to_string());
     }
 
     // The first file that can be read decides what kind of playing this is. A list of music
@@ -663,11 +675,8 @@ fn play(options: &Options) -> Result<String> {
             Ok(report.to_string())
         }
         None => {
-            // A playlist can outlive the folder the program was started in, so it holds
-            // the whole of each path.
-            let whole = |path: &PathBuf| path::absolute(path).unwrap_or_else(|_| path.clone());
-            let tracks = options.paths.iter().map(whole).collect();
-            Ok(music::run(options, tracks, notes)?.to_string())
+            let (tracks, said) = library::expand(&options.paths);
+            Ok(music::run(options, Start { tracks, said }, notes)?.to_string())
         }
     }
 }
