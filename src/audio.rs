@@ -1702,9 +1702,12 @@ mod tests {
         std::fs::remove_file(&path).expect("the file is still there");
 
         assert_eq!(audio.failure(), None);
-        // A device is never ahead of the sound. How far behind it gets on a busy machine is
-        // nothing this can put a number to.
-        assert!(took >= 0.25, "a quarter second took {took} s");
+        // The device gives the sound its pace: a quarter second of it is not over at once.
+        // How long it takes at most on a busy machine is nothing this can put a number
+        // to, and the least is not a quarter second sharp either: the thread that stands
+        // in for a device takes sound for the time since it last looked, which is longer
+        // when it was held up.
+        assert!(took >= 0.2, "a quarter second took {took} s");
         let power = heard.iter().map(|sample| sample * sample).sum::<f32>() / heard.len() as f32;
         let level = power.sqrt();
         assert!(
@@ -1748,12 +1751,13 @@ mod tests {
             (0.24..0.2501).contains(&back),
             "the clock was put back by {back} s"
         );
-        // A device is never ahead of the sound, though it may be held up.
+        // The device gives the sound its pace, as in the test above, give or take what
+        // it takes in one go after it was held up.
         assert!(
-            went_over >= 0.25,
+            went_over >= 0.2,
             "the first quarter second took {went_over} s"
         );
-        assert!(took >= 0.5, "half a second took {took} s");
+        assert!(took >= 0.45, "half a second took {took} s");
         {
             let state = audio.shared.lock();
             assert_eq!(
@@ -2023,10 +2027,12 @@ mod tests {
         wait_for("the end of the file", || audio.ended());
         std::fs::remove_file(&path).expect("the file is still there");
 
-        // The clock runs on once the sound is over, so how far past the end it reads says
-        // only how long this took to look.
+        // The clock was set to the middle of the file and has run to about its end, a
+        // quarter second in. Not to it exactly: the clock follows what the device says
+        // by degrees, and on a busy machine it is a few hundredths behind. Past the end
+        // it runs on, so how far past it reads says only how long this took to look.
         let now = clock.now().expect("started");
-        assert!(now >= 0.25, "the clock reads {now} at the end");
+        assert!(now >= 0.2, "the clock reads {now} at the end");
         let played = audio.shared.lock().played();
         assert!(
             (4750..4850).contains(&played),
