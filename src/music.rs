@@ -214,6 +214,10 @@ const SCRUB_PERIOD: Duration = Duration::from_millis(120);
 /// further that way.
 const PULL_PERIOD: Duration = Duration::from_millis(80);
 
+/// How long after the window of the terminal has come to the front a click is taken for
+/// the one that brought it there. A terminal reports the two in one go.
+const FRONT_CLICK: Duration = Duration::from_millis(150);
+
 /// How long before the end of a file the one that follows it is lined up, in seconds, so
 /// that the two play with no gap between them. A decoder needs a tenth of a second to
 /// deliver its first sound. The rest is to spare, for a disk that has to wake up first.
@@ -433,6 +437,9 @@ struct Player {
     grab: Option<Grab>,
     /// The mouse holds the place in the file, on the line of the bar.
     scrub: Option<Scrub>,
+    /// When the window of the terminal came to the front, until the next click has been
+    /// looked at. A terminal that does not tell leaves this empty.
+    front_since: Option<Instant>,
 }
 
 /// The place in the file held by the mouse: the left button went down on the line of the
@@ -524,6 +531,7 @@ impl Player {
             forgetful: false,
             grab: None,
             scrub: None,
+            front_since: None,
         }
     }
 
@@ -1198,6 +1206,16 @@ impl Player {
     /// Over a visual the wheel is the volume wherever it is turned, a click on the picture
     /// goes on to the next visual, and the right button goes back to the playlist.
     fn mouse(&mut self, mouse: Mouse, size: (u32, u32), bar_up: bool) -> Option<Key> {
+        // The click that brings the window of the terminal to the front was meant for the
+        // window, and not for what happens to be under the mouse: with one click playing
+        // a file, every such click would play one. The button coming up again finds
+        // nothing held, and does nothing.
+        if let MouseDid::Down(_) = mouse.did
+            && let Some(since) = self.front_since.take()
+            && since.elapsed() < FRONT_CLICK
+        {
+            return None;
+        }
         let (cols, rows) = size;
         let frame = Frame::of(rows);
         // Once the mouse holds the place in the file, it is the place it moves, wherever
@@ -1315,6 +1333,15 @@ impl Player {
         }
         let keys = self.keys_for();
         key_named(keys[views::key_at(keys, x)?].0)
+    }
+
+    /// The window of the terminal came to the front, or went to the back. Whatever the
+    /// mouse was holding is let go of: its button may come up where nobody reports it, and
+    /// a click that began before the window was in front was not a click on this.
+    fn focus(&mut self, front: bool) {
+        self.grab = None;
+        self.scrub = None;
+        self.front_since = front.then(Instant::now);
     }
 
     /// The place in the loaded file that column `x` of the bar stands for, in seconds, in
@@ -2169,6 +2196,10 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
             match key {
                 Key::Eof => break 'play,
                 Key::Other => continue,
+                Key::Focus(front) => {
+                    player.focus(front);
+                    continue;
+                }
                 Key::Resize => {
                     term.refresh()?;
                     canvas = fresh_canvas(&term);
@@ -3562,6 +3593,67 @@ mod tests {
         assert_eq!(news(&player), None);
         mouse(&mut player, MouseDid::Up(Button::Left), 10, 3);
         assert_eq!(loaded(&player), None);
+    }
+
+    #[test]
+    fn the_click_that_brings_the_window_to_the_front_does_nothing_more() {
+        let scratch = Scratch::new();
+        let mut player = player_at_home(&scratch, &["a", "b", "c"]);
+        player.page = 10;
+        player.play(0);
+        let (down, up) = (MouseDid::Down(Button::Left), MouseDid::Up(Button::Left));
+
+        // On a file, which a click would play.
+        player.focus(true);
+        click(&mut player, 4);
+        assert_eq!(loaded(&player), Some("A"));
+        assert_eq!(player.scroll.cursor, 0, "the cursor went to the line");
+        assert_eq!(player.grab, None);
+        // The next click is a click.
+        click(&mut player, 4);
+        assert_eq!(loaded(&player), Some("C"));
+
+        // On the bar, on a key named on the bottom line, with the right button.
+        player.focus(true);
+        assert_eq!(mouse(&mut player, down, 5, 14), None);
+        assert!(!player.deck.paused);
+        player.focus(true);
+        assert_eq!(mouse(&mut player, down, 2, 12), None);
+        player.focus(true);
+        assert_eq!(mouse(&mut player, down, 39, 13), None);
+        assert_eq!(player.scrub, None);
+        player.open_browser();
+        player.focus(true);
+        mouse(&mut player, MouseDid::Down(Button::Right), 5, 5);
+        assert_eq!(player.at(), At::Browser);
+        player.close_browser();
+        // And on a visual, where a click goes on to the next.
+        player.visual = true;
+        player.focus(true);
+        assert_eq!(mouse(&mut player, down, 5, 5), None);
+        assert_eq!(mouse(&mut player, down, 5, 5), Some(Key::Char('v')));
+        player.visual = false;
+
+        // The wheel is no click, and a click some time after is meant.
+        player.focus(true);
+        mouse(&mut player, MouseDid::WheelUp, 5, 14);
+        player.front_since = Some(Instant::now() - FRONT_CLICK);
+        click(&mut player, 2);
+        assert_eq!(loaded(&player), Some("A"));
+
+        // A button that went down before the window was in front was no click on this,
+        // and one that is held when the window goes to the back is let go of.
+        mouse(&mut player, down, 5, 3);
+        player.focus(true);
+        mouse(&mut player, up, 5, 3);
+        assert_eq!(loaded(&player), Some("A"));
+        // Some time later.
+        player.front_since = None;
+        mouse(&mut player, down, 39, 13);
+        assert!(player.scrub.is_some());
+        player.focus(false);
+        assert_eq!(player.scrub, None);
+        assert_eq!(player.front_since, None);
     }
 
     #[test]

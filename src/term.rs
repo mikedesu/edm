@@ -3,6 +3,7 @@
 //! This is the only module that touches notcurses. Everything else deals in RGBA buffers, so a
 //! different output (a web canvas, a video encoder) can take its place later.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr;
 
@@ -116,6 +117,9 @@ pub enum Key {
     Eof,
     /// Something a mouse did. It comes only once [`Term::hear_mouse`] has asked for it.
     Mouse(Mouse),
+    /// The window of the terminal came to the front, or went to the back. It comes only
+    /// once [`Term::hear_mouse`] has asked, and only from a terminal that tells.
+    Focus(bool),
     Other,
 }
 
@@ -175,6 +179,8 @@ pub struct Term {
     /// The terminal has been asked to report the mouse.
     mouse: bool,
     held: Held,
+    /// Keys that were read ahead of their turn, to see whether they were one report.
+    read_ahead: VecDeque<Key>,
 }
 
 /// Leave the signals that tell of a resized terminal to notcurses. This has to be called
@@ -233,6 +239,7 @@ impl Term {
             panels: Vec::new(),
             mouse: false,
             held: None,
+            read_ahead: VecDeque::new(),
         })
     }
 
@@ -242,6 +249,11 @@ impl Term {
     ///
     /// While a program has the mouse, a terminal selects text with it only with the shift
     /// key held.
+    ///
+    /// The terminal is also asked to tell when its window comes to the front and goes to
+    /// the back, which comes out of `poll` as [`Key::Focus`]. The click that brings a
+    /// window to the front is reported like any other, and with this it can be told from
+    /// one that was meant for what is under it.
     pub fn hear_mouse(&mut self) -> bool {
         let events = ffi::NCMICE_BUTTON_EVENT | ffi::NCMICE_DRAG_EVENT;
         // SAFETY: the context is live.
@@ -249,7 +261,8 @@ impl Term {
             return false;
         }
         self.mouse = true;
-        leave_shift_to_the_terminal();
+        tell_the_terminal(SHIFT_IS_YOURS);
+        tell_the_terminal(REPORT_FOCUS);
         true
     }
 
@@ -496,6 +509,18 @@ impl Term {
 
     /// Next pending input event. Never blocks.
     pub fn poll(&mut self) -> Option<Key> {
+        if !self.mouse {
+            return self.read();
+        }
+        // Only a terminal that was asked reports where its window is.
+        let mut read_ahead = std::mem::take(&mut self.read_ahead);
+        let key = next_key(&mut || self.read(), &mut read_ahead);
+        self.read_ahead = read_ahead;
+        key
+    }
+
+    /// Next pending input event as notcurses gives it. Never blocks.
+    fn read(&mut self) -> Option<Key> {
         // notcurses takes an absolute deadline on the monotonic clock. Zero has always passed.
         let deadline = ffi::timespec {
             tv_sec: 0,
@@ -593,18 +618,61 @@ fn mouse_did(id: u32, released: bool, x: i32, y: i32, held: &mut Held) -> Option
     Some(Mouse { did, x, y })
 }
 
-/// Tell the terminal that the shift key with the mouse is its own again.
+/// The next key from `read`, with a report that the window of the terminal came to the
+/// front or went to the back made out for what it is.
+///
+/// A terminal sends `ESC [ I` and `ESC [ O` for those. notcurses does not know them and
+/// hands them on as three keys: escape, a bracket and a letter. All three arrive in one
+/// go, where somebody typing them would not be that quick, so an escape with the other two
+/// already waiting behind it is taken for the report. `read_ahead` keeps the keys that were
+/// looked at and were something else, for the next calls.
+fn next_key(read: &mut impl FnMut() -> Option<Key>, read_ahead: &mut VecDeque<Key>) -> Option<Key> {
+    let mut next = |read_ahead: &mut VecDeque<Key>| read_ahead.pop_front().or_else(&mut *read);
+    let key = next(read_ahead)?;
+    if key != Key::Escape {
+        return Some(key);
+    }
+    let Some(second) = next(read_ahead) else {
+        return Some(Key::Escape);
+    };
+    if second != Key::Char('[') {
+        read_ahead.push_front(second);
+        return Some(Key::Escape);
+    }
+    match next(read_ahead) {
+        Some(Key::Char('I')) => Some(Key::Focus(true)),
+        Some(Key::Char('O')) => Some(Key::Focus(false)),
+        third => {
+            // Put back in the order they came in.
+            if let Some(third) = third {
+                read_ahead.push_front(third);
+            }
+            read_ahead.push_front(second);
+            Some(Key::Escape)
+        }
+    }
+}
+
+/// Tells the terminal that the shift key with the mouse is its own again.
 ///
 /// With every request for the mouse, and again when it gives the mouse back, notcurses
 /// asks the terminal to send it the shift key as well (`CSI > 1 s`, XTSHIFTESCAPE). A
 /// terminal that does as asked no longer selects text while shift is held, which is the
 /// one way left to select any while a program has the mouse. This takes the request
 /// back. A terminal that knows nothing of either request ignores both.
-fn leave_shift_to_the_terminal() {
+const SHIFT_IS_YOURS: &[u8] = b"\x1b[>0s";
+
+/// Asks the terminal to tell when its window comes to the front and goes to the back, and
+/// to stop telling.
+const REPORT_FOCUS: &[u8] = b"\x1b[?1004h";
+const KEEP_FOCUS_TO_YOURSELF: &[u8] = b"\x1b[?1004l";
+
+/// Send the terminal a request of our own, past notcurses.
+fn tell_the_terminal(request: &[u8]) {
     use std::io::Write;
     // The terminal itself, whatever the output of the program has been pointed at.
     if let Ok(mut terminal) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
-        let _ = terminal.write_all(b"\x1b[>0s");
+        let _ = terminal.write_all(request);
     }
 }
 
@@ -711,7 +779,8 @@ impl Drop for Term {
         unsafe { ffi::notcurses_stop(self.nc) };
         if self.mouse {
             // Giving the mouse back, notcurses asked for the shift key once more.
-            leave_shift_to_the_terminal();
+            tell_the_terminal(SHIFT_IS_YOURS);
+            tell_the_terminal(KEEP_FOCUS_TO_YOURSELF);
         }
     }
 }
@@ -807,6 +876,69 @@ mod tests {
                 None,
             ]
         );
+    }
+
+    /// What comes of these keys arriving in these goes: within one go the keys are all
+    /// there at once, and between two the reader finds nothing more for the moment.
+    fn keys_from(goes: &[&[Key]]) -> Vec<Key> {
+        let mut read_ahead = VecDeque::new();
+        let mut out = Vec::new();
+        for go in goes {
+            let mut waiting: VecDeque<Key> = go.iter().copied().collect();
+            let mut read = || waiting.pop_front();
+            while let Some(key) = next_key(&mut read, &mut read_ahead) {
+                out.push(key);
+            }
+        }
+        out.extend(read_ahead);
+        out
+    }
+
+    #[test]
+    fn three_keys_that_come_at_once_are_the_window_coming_to_the_front_or_going_back() {
+        let (escape, bracket) = (Key::Escape, Key::Char('['));
+        let front = [escape, bracket, Key::Char('I')];
+        let back = [escape, bracket, Key::Char('O')];
+        assert_eq!(keys_from(&[&front]), [Key::Focus(true)]);
+        assert_eq!(keys_from(&[&back]), [Key::Focus(false)]);
+        // Among other keys, and one right after the other.
+        let mixed = [Key::Char('j'), escape, bracket, Key::Char('I'), Key::Enter];
+        assert_eq!(
+            keys_from(&[&mixed, &back, &front]),
+            [
+                Key::Char('j'),
+                Key::Focus(true),
+                Key::Enter,
+                Key::Focus(false),
+                Key::Focus(true)
+            ]
+        );
+    }
+
+    #[test]
+    fn keys_that_only_begin_like_that_report_are_kept_as_they_came() {
+        let (escape, bracket) = (Key::Escape, Key::Char('['));
+        // Escape alone, as it is pressed to leave something.
+        assert_eq!(keys_from(&[&[escape]]), [escape]);
+        assert_eq!(keys_from(&[&[escape], &[escape]]), [escape, escape]);
+        // Escape and then something else, each in its place.
+        let other = [
+            escape,
+            Key::Char('q'),
+            escape,
+            bracket,
+            Key::Char('x'),
+            Key::Down,
+        ];
+        assert_eq!(keys_from(&[&other]), other);
+        let cut_short = [escape, bracket];
+        assert_eq!(keys_from(&[&cut_short]), cut_short);
+        // Typed one after another, they are three keys: a person is not that quick.
+        let typed: [&[Key]; 3] = [&[escape], &[bracket], &[Key::Char('I')]];
+        assert_eq!(keys_from(&typed), [escape, bracket, Key::Char('I')]);
+        // Two escapes and then the report.
+        let twice = [escape, escape, bracket, Key::Char('O')];
+        assert_eq!(keys_from(&[&twice]), [escape, Key::Focus(false)]);
     }
 
     #[test]
