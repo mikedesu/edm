@@ -100,8 +100,10 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("click", "play a file, open a playlist"),
             ("", "go into a folder, mark a file there"),
+            ("", "on the line of the bar: go to that place in the file"),
+            ("", "on the title in the bar: stop and start the sound"),
             ("right button", "go back out"),
-            ("wheel", "move through a list"),
+            ("wheel", "move through a list, or the volume over the bar"),
             ("shift", "held, leaves the mouse to the terminal"),
         ],
     ),
@@ -197,6 +199,10 @@ const AUTO_WAIT: f32 = 2.0;
 /// How many lines a list moves for one step of the wheel.
 const WHEEL_LINES: isize = 3;
 
+/// The least time between two starts of the sound while the mouse drags the place in the
+/// file along. Every one of them starts a decoder.
+const SCRUB_PERIOD: Duration = Duration::from_millis(120);
+
 /// How long before the end of a file the one that follows it is lined up, in seconds, so
 /// that the two play with no gap between them. A decoder needs a tenth of a second to
 /// deliver its first sound. The rest is to spare, for a disk that has to wake up first.
@@ -271,6 +277,11 @@ impl Deck {
     }
 
     fn seek_by(&mut self, seconds: f64) {
+        self.seek_to(self.position() + seconds);
+    }
+
+    /// Go to `to` seconds into the loaded file, or as near as there is sound.
+    fn seek_to(&mut self, to: f64) {
         let Some(loaded) = &self.loaded else {
             return;
         };
@@ -278,7 +289,7 @@ impl Deck {
         let last = loaded
             .duration
             .map_or(f64::INFINITY, |end| (end - 1.0).max(0.0));
-        let to = (self.position() + seconds).clamp(0.0, last);
+        let to = to.clamp(0.0, last);
         // The sound starts afresh, and what was lined up behind it is let go of with it.
         self.lined_up = LinedUp::Nothing;
         if self.audio.play(&loaded.path, to).is_ok() {
@@ -409,6 +420,28 @@ struct Player {
     forgetful: bool,
     /// The line of a list that the left button of the mouse is held on.
     grab: Option<Grab>,
+    /// The mouse holds the place in the file, on the line of the bar.
+    scrub: Option<Scrub>,
+}
+
+/// The place in the file held by the mouse: the left button went down on the line of the
+/// bar that shows how far the file has played, and has not come up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Scrub {
+    /// Where in the file the mouse has moved to since the sound last went anywhere, in
+    /// seconds.
+    wanted: Option<f64>,
+    /// When the sound last went to a place.
+    sought: Instant,
+}
+
+/// The two lines of the bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BarLine {
+    /// The line that shows how far the file has played.
+    Played,
+    /// The line with the title, the time and the volume.
+    Title,
 }
 
 /// A line of a list that the left button of the mouse went down on. A click is the button
@@ -453,6 +486,7 @@ impl Player {
             places,
             forgetful: false,
             grab: None,
+            scrub: None,
         }
     }
 
@@ -1112,13 +1146,74 @@ impl Player {
 
     /// Something the mouse did, in a terminal of `size` columns and lines. Where that comes
     /// to the same as a key being pressed, the key is returned, and the caller is to take
-    /// it for one.
+    /// it for one. `bar_up` says whether the bar is showing where a visual fills the
+    /// terminal: it comes and goes there. Under a list it is there if it has the room.
     ///
     /// One click does the thing: it plays a file, goes into a folder, marks a file there,
     /// opens a saved playlist. A click is the left button going down on a line and coming
     /// up on the same one. The right button goes back.
-    fn mouse(&mut self, mouse: Mouse, size: (u32, u32)) -> Option<Key> {
-        let frame = Frame::of(size.1);
+    ///
+    /// The bar is the same wherever it shows. A click on its upper line goes to that place
+    /// in the file, and with the button held the place goes along with the mouse. A click
+    /// on its lower line stops the sound and starts it, and the wheel over either is the
+    /// volume.
+    fn mouse(&mut self, mouse: Mouse, size: (u32, u32), bar_up: bool) -> Option<Key> {
+        let (cols, rows) = size;
+        let frame = Frame::of(rows);
+        // Once the mouse holds the place in the file, it is the place it moves, wherever
+        // on the screen it goes.
+        if self.scrub.is_some() {
+            match mouse.did {
+                MouseDid::Dragged(Button::Left) => {
+                    self.scrub_to(mouse.x, cols, false);
+                    return None;
+                }
+                MouseDid::Up(Button::Left) => {
+                    self.scrub_to(mouse.x, cols, true);
+                    self.scrub = None;
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        let bar_up = if self.at() == At::Visual {
+            bar_up && rows >= 2
+        } else {
+            frame.bar
+        };
+        let on_bar = match rows.checked_sub(mouse.y) {
+            Some(2) if bar_up => Some(BarLine::Played),
+            Some(1) if bar_up => Some(BarLine::Title),
+            _ => None,
+        };
+        if let Some(bar_line) = on_bar {
+            match (mouse.did, bar_line) {
+                (MouseDid::Down(Button::Left), BarLine::Played) => {
+                    self.grab = None;
+                    // A file that does not say how long it is has no place on the line.
+                    if self.place_at(mouse.x, cols).is_some() {
+                        self.scrub = Some(Scrub {
+                            wanted: None,
+                            sought: Instant::now(),
+                        });
+                        self.scrub_to(mouse.x, cols, true);
+                    }
+                    return None;
+                }
+                (MouseDid::Down(Button::Left), BarLine::Title) => {
+                    self.grab = None;
+                    self.toggle();
+                    self.changed = true;
+                    return None;
+                }
+                (MouseDid::WheelUp | MouseDid::WheelDown, _) => {
+                    self.deck.change_volume(mouse.did == MouseDid::WheelUp);
+                    self.changed = true;
+                    return None;
+                }
+                _ => {}
+            }
+        }
         let line = self.line_at(&frame, mouse.y);
         match mouse.did {
             MouseDid::WheelUp => self.roll(-WHEEL_LINES),
@@ -1136,6 +1231,52 @@ impl Player {
             _ => {}
         }
         None
+    }
+
+    /// The place in the loaded file that column `x` of the bar stands for, in seconds, in
+    /// a terminal `cols` columns wide: the middle of the column. `None` if no file is
+    /// loaded, or one that does not say how long it is.
+    fn place_at(&self, x: u32, cols: u32) -> Option<f64> {
+        let duration = self.deck.loaded.as_ref()?.duration?;
+        (cols > 0).then(|| (f64::from(x.min(cols - 1)) + 0.5) / f64::from(cols) * duration)
+    }
+
+    /// The mouse holds the place in the file and is over column `x` of the bar. The sound
+    /// goes there at once if `now` says so. Otherwise it goes there when it is next due
+    /// to, which `scrub_along` sees to: the mouse comes over many columns in a moment, and
+    /// every start of the sound starts a decoder.
+    fn scrub_to(&mut self, x: u32, cols: u32, now: bool) {
+        let to = self.place_at(x, cols);
+        let Some(scrub) = &mut self.scrub else {
+            return;
+        };
+        scrub.wanted = to.or(scrub.wanted);
+        if now {
+            self.scrub_now();
+        }
+    }
+
+    /// Take the sound to where the mouse has dragged the place in the file, if it has
+    /// been long enough since it last went anywhere. This is done every time round the
+    /// loop.
+    fn scrub_along(&mut self) {
+        if self
+            .scrub
+            .is_some_and(|scrub| scrub.sought.elapsed() >= SCRUB_PERIOD)
+        {
+            self.scrub_now();
+        }
+    }
+
+    /// Take the sound to where the mouse holds the place in the file, if it has moved.
+    fn scrub_now(&mut self) {
+        if let Some(scrub) = &mut self.scrub
+            && let Some(to) = scrub.wanted.take()
+        {
+            scrub.sought = Instant::now();
+            self.deck.seek_to(to);
+            self.changed = true;
+        }
     }
 
     /// The line of the list that is showing which is on line `y` of the terminal, counted
@@ -1862,12 +2003,15 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
                 }
                 _ => {}
             }
+            // Whether the bar is up over a visual, before this key or this click brings
+            // it up: a click on a bar that was not there was a click on the picture.
+            let bar_up = bar_pinned || player.deck.paused || Instant::now() < bar_until;
             stale = true;
             bar_until = Instant::now() + BAR_LINGER;
             // The mouse is not a key, and the screens that take every key for their own
             // must not get it. What it did may come to the same as a key, though.
             let key = match key {
-                Key::Mouse(mouse) => match player.mouse(mouse, term.size()) {
+                Key::Mouse(mouse) => match player.mouse(mouse, term.size(), bar_up) {
                     Some(key) => key,
                     None => continue,
                 },
@@ -1938,6 +2082,7 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
         if player.collect_tags() {
             stale = true;
         }
+        player.scrub_along();
         player.follow();
         match player.deck.audio.failure() {
             Some(Failure::Device(reason)) => {
@@ -2613,7 +2758,7 @@ mod tests {
 
     /// What the player makes of the mouse doing `did` over column `x` of line `y`.
     fn mouse(player: &mut Player, did: MouseDid, x: u32, y: u32) -> Option<Key> {
-        player.mouse(Mouse { did, x, y }, SIZE)
+        player.mouse(Mouse { did, x, y }, SIZE, true)
     }
 
     /// Click the left button on line `y` of the terminal.
@@ -2697,7 +2842,7 @@ mod tests {
         player.end_filter();
         player.scroll = Scroll::default();
         for did in [MouseDid::Down(Button::Left), MouseDid::Up(Button::Left)] {
-            player.mouse(Mouse { did, x: 0, y: 1 }, small);
+            player.mouse(Mouse { did, x: 0, y: 1 }, small, true);
         }
         assert_eq!(loaded(&player), Some("FILE1"));
     }
@@ -2806,6 +2951,169 @@ mod tests {
             player.list.saved().map(|saved| saved.name.as_str()),
             Some("morning")
         );
+    }
+
+    /// Whether the sound is `seconds` into the file, to a millionth of a second.
+    fn is_at(player: &Player, seconds: f64) -> bool {
+        (player.deck.position() - seconds).abs() < 1e-6
+    }
+
+    /// Where in the file the sound is.
+    fn position(player: &Player) -> f64 {
+        player.deck.position()
+    }
+
+    #[test]
+    fn a_click_on_the_line_of_the_bar_goes_to_that_place_in_the_file() {
+        let mut player = player(&["a", "b"]);
+        player.play(0);
+        // The file is a hundred seconds long and the line eighty columns wide. Column 39
+        // is just short of the middle.
+        mouse(&mut player, MouseDid::Down(Button::Left), 39, 13);
+        let at = position(&player);
+        assert!((49.3..49.5).contains(&at), "at {at}");
+        mouse(&mut player, MouseDid::Up(Button::Left), 39, 13);
+        let at = position(&player);
+        assert!((49.3..49.5).contains(&at), "at {at}");
+        assert_eq!(player.scrub, None);
+        assert_eq!(loaded(&player), Some("A"));
+
+        // The first column is the start of the file, and the last is as near to its end
+        // as a seek goes: a second short of it.
+        click_at(&mut player, 0, 13);
+        assert!(position(&player) < 1.0);
+        click_at(&mut player, 79, 13);
+        let at = position(&player);
+        assert!((99.0..99.1).contains(&at), "at {at}");
+
+        // A pause is kept, and the place moves all the same.
+        player.toggle();
+        click_at(&mut player, 20, 13);
+        assert!(player.deck.paused);
+        assert!(is_at(&player, 25.625), "at {}", position(&player));
+    }
+
+    /// Click the left button on column `x` of line `y`.
+    fn click_at(player: &mut Player, x: u32, y: u32) {
+        mouse(player, MouseDid::Down(Button::Left), x, y);
+        mouse(player, MouseDid::Up(Button::Left), x, y);
+    }
+
+    #[test]
+    fn with_the_button_held_the_place_goes_along_with_the_mouse() {
+        let mut player = player(&["a", "b", "c"]);
+        player.page = 10;
+        player.play(0);
+        player.toggle();
+        mouse(&mut player, MouseDid::Down(Button::Left), 8, 13);
+        assert!(is_at(&player, 10.625), "at {}", position(&player));
+
+        // The mouse moves on at once. The sound does not start again for every column it
+        // comes over: it goes where the mouse is when it is next due to.
+        mouse(&mut player, MouseDid::Dragged(Button::Left), 9, 13);
+        mouse(&mut player, MouseDid::Dragged(Button::Left), 40, 13);
+        player.scrub.as_mut().expect("held").sought = Instant::now() + Duration::from_secs(60);
+        player.scrub_along();
+        assert!(is_at(&player, 10.625), "it went there before it was due to");
+        player.scrub.as_mut().expect("held").sought = Instant::now() - SCRUB_PERIOD;
+        player.scrub_along();
+        assert!(is_at(&player, 50.625), "at {}", position(&player));
+        assert_eq!(player.scrub.expect("held").wanted, None);
+
+        // It follows the mouse off the line too, over the list, where nothing is clicked.
+        player.scrub.as_mut().expect("held").sought = Instant::now() + Duration::from_secs(60);
+        mouse(&mut player, MouseDid::Dragged(Button::Left), 60, 4);
+        let wanted = player.scrub.expect("held").wanted.expect("a place");
+        assert!((wanted - 75.625).abs() < 1e-6, "wanted {wanted}");
+        assert!(is_at(&player, 50.625), "it went there before it was due to");
+        assert_eq!(player.scroll.cursor, 0);
+        // Where the button is let go is where the sound ends up, due or not.
+        mouse(&mut player, MouseDid::Up(Button::Left), 16, 4);
+        assert!(is_at(&player, 20.625), "at {}", position(&player));
+        assert_eq!(player.scrub, None);
+        assert_eq!(loaded(&player), Some("A"), "the list took the button");
+
+        // Nothing is left over for the next time round.
+        player.scrub_along();
+        assert!(is_at(&player, 20.625), "at {}", position(&player));
+    }
+
+    #[test]
+    fn a_file_with_no_stated_length_has_no_place_on_the_line() {
+        let mut player = player(&["endless"]);
+        player.play(0);
+        player.toggle();
+        player.deck.clock.seek(30.0);
+        click_at(&mut player, 60, 13);
+        assert!(is_at(&player, 30.0), "at {}", position(&player));
+        assert_eq!(player.scrub, None);
+        // Nor has a player with nothing loaded.
+        player.stop();
+        click_at(&mut player, 60, 13);
+        assert_eq!(loaded(&player), None);
+        assert_eq!(player.scrub, None);
+    }
+
+    #[test]
+    fn a_click_on_the_title_in_the_bar_stops_the_sound_and_starts_it() {
+        let mut player = player(&["a", "b"]);
+        player.page = 10;
+        player.play(0);
+        click_at(&mut player, 5, 14);
+        assert!(player.deck.paused);
+        click_at(&mut player, 70, 14);
+        assert!(!player.deck.paused);
+        assert_eq!(loaded(&player), Some("A"));
+
+        // With nothing loaded it starts the file under the cursor, as the space bar does.
+        player.stop();
+        player.move_cursor(1);
+        click_at(&mut player, 5, 14);
+        assert_eq!(loaded(&player), Some("B"));
+    }
+
+    #[test]
+    fn the_wheel_over_the_bar_is_the_volume() {
+        let names: Vec<String> = (0..40).map(|n| format!("file{n}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut player = player(&names);
+        player.page = 10;
+        player.deck.volume = 50;
+        mouse(&mut player, MouseDid::WheelUp, 10, 13);
+        mouse(&mut player, MouseDid::WheelUp, 10, 14);
+        assert_eq!(player.deck.volume, 60);
+        mouse(&mut player, MouseDid::WheelDown, 10, 14);
+        assert_eq!(player.deck.volume, 55);
+        assert_eq!(player.scroll, Scroll::default(), "the list moved with it");
+        // Over the list it moves the list, and the volume stays.
+        mouse(&mut player, MouseDid::WheelDown, 10, 12);
+        mouse(&mut player, MouseDid::WheelDown, 10, 5);
+        assert_eq!(player.deck.volume, 55);
+        assert_eq!(player.scroll.top, 6);
+    }
+
+    #[test]
+    fn the_bar_is_the_bar_whatever_lies_over_the_playlist() {
+        let mut player = player(&["a", "b"]);
+        player.page = 10;
+        player.play(0);
+        // The list of keys is up. A click on the bar is for the bar, and leaves it up.
+        player.help = Some(0);
+        click_at(&mut player, 39, 13);
+        let at = position(&player);
+        assert!((49.3..49.5).contains(&at), "at {at}");
+        click_at(&mut player, 5, 14);
+        assert!(player.deck.paused);
+        assert_eq!(player.help, Some(0));
+
+        // A terminal of two lines has no room for the bar: its last lines are the list.
+        player.help = None;
+        let tiny = (80, 2);
+        for did in [MouseDid::Down(Button::Left), MouseDid::Up(Button::Left)] {
+            player.mouse(Mouse { did, x: 5, y: 1 }, tiny, true);
+        }
+        assert_eq!(loaded(&player), Some("B"));
+        assert!(!player.deck.paused, "a click on a file ends a pause");
     }
 
     #[test]
