@@ -102,8 +102,13 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
             ("", "go into a folder, mark a file there"),
             ("", "on the line of the bar: go to that place in the file"),
             ("", "on the title in the bar: stop and start the sound"),
-            ("right button", "go back out"),
-            ("wheel", "move through a list, or the volume over the bar"),
+            ("", "on a visual: the next visual"),
+            (
+                "right button",
+                "go back: out of a folder, a list or a visual",
+            ),
+            ("wheel", "move through a list"),
+            ("", "the volume, over the bar and over a visual"),
             ("shift", "held, leaves the mouse to the terminal"),
         ],
     ),
@@ -1157,6 +1162,9 @@ impl Player {
     /// in the file, and with the button held the place goes along with the mouse. A click
     /// on its lower line stops the sound and starts it, and the wheel over either is the
     /// volume.
+    ///
+    /// Over a visual the wheel is the volume wherever it is turned, a click on the picture
+    /// goes on to the next visual, and the right button goes back to the playlist.
     fn mouse(&mut self, mouse: Mouse, size: (u32, u32), bar_up: bool) -> Option<Key> {
         let (cols, rows) = size;
         let frame = Frame::of(rows);
@@ -1176,7 +1184,8 @@ impl Player {
                 _ => {}
             }
         }
-        let bar_up = if self.at() == At::Visual {
+        let at = self.at();
+        let bar_up = if at == At::Visual {
             bar_up && rows >= 2
         } else {
             frame.bar
@@ -1213,6 +1222,20 @@ impl Player {
                 }
                 _ => {}
             }
+        }
+        if at == At::Visual {
+            return match mouse.did {
+                MouseDid::WheelUp | MouseDid::WheelDown => {
+                    self.deck.change_volume(mouse.did == MouseDid::WheelUp);
+                    self.changed = true;
+                    None
+                }
+                // What these come to is in the hands of whoever draws the visuals, and
+                // has a key each already.
+                MouseDid::Down(Button::Left) => Some(Key::Char('v')),
+                MouseDid::Down(Button::Right) => Some(Key::Escape),
+                _ => None,
+            };
         }
         let line = self.line_at(&frame, mouse.y);
         match mouse.did {
@@ -3117,6 +3140,55 @@ mod tests {
     }
 
     #[test]
+    fn over_a_visual_the_mouse_is_the_volume_the_next_visual_and_the_way_back() {
+        let mut player = player(&["a", "b"]);
+        player.page = 10;
+        player.play(0);
+        player.visual = true;
+        player.deck.volume = 50;
+        // The wheel is the volume wherever it is turned.
+        assert_eq!(mouse(&mut player, MouseDid::WheelUp, 40, 5), None);
+        assert_eq!(mouse(&mut player, MouseDid::WheelUp, 40, 13), None);
+        assert_eq!(mouse(&mut player, MouseDid::WheelDown, 40, 0), None);
+        assert_eq!(player.deck.volume, 55);
+        assert_eq!(player.scroll, Scroll::default());
+
+        // A click on the picture comes to the key for the next visual, and the right
+        // button to the key that goes back to the playlist. Letting go comes to nothing.
+        let left = MouseDid::Down(Button::Left);
+        assert_eq!(mouse(&mut player, left, 40, 5), Some(Key::Char('v')));
+        assert_eq!(mouse(&mut player, MouseDid::Up(Button::Left), 40, 5), None);
+        let right = MouseDid::Down(Button::Right);
+        assert_eq!(mouse(&mut player, right, 40, 5), Some(Key::Escape));
+        assert_eq!(
+            loaded(&player),
+            Some("A"),
+            "a click on the picture played a file"
+        );
+        assert_eq!(player.scroll.cursor, 0);
+
+        // The bar is the bar while it is up.
+        assert_eq!(mouse(&mut player, left, 39, 13), None);
+        mouse(&mut player, MouseDid::Up(Button::Left), 39, 13);
+        let at = position(&player);
+        assert!((49.3..49.5).contains(&at), "at {at}");
+        assert_eq!(mouse(&mut player, left, 5, 14), None);
+        assert!(player.deck.paused);
+
+        // While it is not, its two lines are picture like the rest.
+        let hidden =
+            |player: &mut Player, did, y| player.mouse(Mouse { did, x: 39, y }, SIZE, false);
+        assert_eq!(hidden(&mut player, left, 13), Some(Key::Char('v')));
+        assert_eq!(hidden(&mut player, left, 14), Some(Key::Char('v')));
+        assert!(
+            player.deck.paused,
+            "a click on the picture started the sound"
+        );
+        assert_eq!(hidden(&mut player, MouseDid::WheelUp, 14), None);
+        assert_eq!(player.deck.volume, 60);
+    }
+
+    #[test]
     fn a_click_puts_the_list_of_keys_away_and_does_nothing_else() {
         let mut player = player(&["a", "b", "c"]);
         player.page = 10;
@@ -3156,14 +3228,12 @@ mod tests {
         mouse(&mut player, MouseDid::WheelDown, 5, 5);
         assert_eq!(player.scroll.top, 1, "eleven lines leave one to move by");
 
-        // Behind a visual the playlist stays where it is.
+        // Behind a visual the playlist stays where it is: the wheel is the volume there.
         player.end_filter();
         let before = player.scroll;
         player.visual = true;
-        player.take_changed();
         mouse(&mut player, MouseDid::WheelDown, 5, 5);
         assert_eq!(player.scroll, before);
-        assert!(!player.take_changed());
     }
 
     #[test]
