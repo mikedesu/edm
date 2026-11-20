@@ -5,11 +5,18 @@
 # touched. Its screen is captured and painted to a PNG by termshot.py, then it is sent a key to
 # quit. Its stderr and exit status are printed at the end.
 #
-# usage: tools/headless-shot.sh [-s COLSxROWS] [-k KEYS] [-w SECONDS] [-o OUT.png] -- COMMAND [ARG...]
+# usage: tools/headless-shot.sh [-s COLSxROWS] [-k KEYS] [-p KEYS] [-w SECONDS] [-n COUNT]
+#                               [-i SECONDS] [-o OUT.png] -- COMMAND [ARG...]
 #
 #   -s  terminal size [default: 190x50]
 #   -k  keys that make the program quit, in `tmux send-keys` form [default: q]
+#   -p  keys that pause the program and start it again. They are sent before each capture
+#       and after it. Without them a capture can catch a picture half drawn, the top of one
+#       over the bottom of the one before, which shows in anything that moves fast
 #   -w  seconds to let the program draw before the capture [default: 0.5]
+#   -n  pictures to take, to see how something moves [default: 1]. More than one are
+#       numbered before the extension: shot-1.png, shot-2.png
+#   -i  seconds between two pictures [default: 0.5]
 #   -o  picture to write [default: shot.png]
 #
 # Pass --volume 0 to anything that plays sound: a test should not come out of the speakers.
@@ -27,13 +34,19 @@ usage() {
 
 size=190x50
 keys=q
+pause=
 settle=0.5
+count=1
+interval=0.5
 out=shot.png
-while getopts "s:k:w:o:" option; do
+while getopts "s:k:p:w:n:i:o:" option; do
     case "$option" in
         s) size=$OPTARG ;;
         k) keys=$OPTARG ;;
+        p) pause=$OPTARG ;;
         w) settle=$OPTARG ;;
+        n) count=$OPTARG ;;
+        i) interval=$OPTARG ;;
         o) out=$OPTARG ;;
         *) usage ;;
     esac
@@ -73,14 +86,35 @@ for _ in $(seq 1 500); do
     sleep 0.02
 done
 sleep "$settle"
-# -N keeps the blank cells at the end of each line. They can have a background colour, and
-# without them a stretch of plain colour at the right edge would come out black.
-"${private_tmux[@]}" capture-pane -p -e -N -t shot >"$work/capture"
+# All the captures are taken before any is painted, so that painting does not stretch the time
+# between them.
+for shot in $(seq 1 "$count"); do
+    [ "$shot" -eq 1 ] || sleep "$interval"
+    if [ -n "$pause" ]; then
+        # shellcheck disable=SC2086  # the keys are several arguments on purpose
+        "${private_tmux[@]}" send-keys -t shot $pause
+        sleep 0.2
+    fi
+    # -N keeps the blank cells at the end of each line. They can have a background colour, and
+    # without them a stretch of plain colour at the right edge would come out black.
+    "${private_tmux[@]}" capture-pane -p -e -N -t shot >"$work/capture-$shot"
+    if [ -n "$pause" ]; then
+        # shellcheck disable=SC2086
+        "${private_tmux[@]}" send-keys -t shot $pause
+    fi
+done
 
 if [ -e "$work/status" ]; then
     echo "the program exited before the capture" >&2
 else
-    python3 "$here/termshot.py" "$work/capture" "$out"
+    for shot in $(seq 1 "$count"); do
+        if [ "$count" -eq 1 ]; then
+            picture=$out
+        else
+            picture=${out%.*}-$shot.${out##*.}
+        fi
+        python3 "$here/termshot.py" "$work/capture-$shot" "$picture"
+    done
     # shellcheck disable=SC2086  # the keys are several arguments on purpose
     "${private_tmux[@]}" send-keys -t shot $keys
     timeout 30 "${private_tmux[@]}" wait-for finished || echo "the program did not quit on: $keys" >&2
