@@ -149,6 +149,14 @@ struct State {
     /// The last error the device reported, and when it last asked for sound.
     device_error: Option<String>,
     last_asked: Instant,
+    /// Review harness: every file asked for, by the number of its decode, with where in
+    /// the file it was asked to start.
+    #[cfg(test)]
+    review_log: Vec<(u64, std::path::PathBuf, f64)>,
+    /// Review harness: an output that decodes nothing does not make out that a file has
+    /// begun. The test queues the sound and hands out the buffers.
+    #[cfg(test)]
+    review_faithful: bool,
 }
 
 impl State {
@@ -219,6 +227,10 @@ impl Shared {
             xruns: 0,
             device_error: None,
             last_asked: Instant::now(),
+            #[cfg(test)]
+            review_log: Vec::new(),
+            #[cfg(test)]
+            review_faithful: false,
         };
         Self {
             state: Mutex::new(state),
@@ -558,7 +570,13 @@ impl Audio {
             // As if the device had taken the first frame of it.
             let mut state = self.shared.lock();
             state.line.origin = start;
-            state.handed = 1;
+            if state.review_faithful {
+                state.gain_now = if start > 0.0 { 0.0 } else { state.gain };
+            } else {
+                state.handed = 1;
+            }
+            let generation = state.feed.generation;
+            state.review_log.push((generation, path.to_path_buf(), start));
             return Ok(());
         }
         let pipe = PcmPipe::spawn(path, start, self.shared.rate)?;
@@ -610,6 +628,11 @@ impl Audio {
             state.next = Some(feed);
             // A file that has just run out is not over after all: this one follows it.
             state.ended_at = None;
+            #[cfg(test)]
+            {
+                let generation = state.decodes;
+                state.review_log.push((generation, path.to_path_buf(), 0.0));
+            }
             state.decodes
         };
         self.next_decode = pipe.map(|pipe| self.read(pipe, generation));
@@ -804,6 +827,96 @@ impl Audio {
             _ => summary += &format!(", ran dry {dry} times"),
         }
         summary
+    }
+}
+
+/// Review harness: what the engine holds, for a test outside this file to look at.
+#[cfg(test)]
+#[derive(Debug)]
+pub struct ReviewPeek {
+    pub current: u64,
+    pub next: Option<u64>,
+    pub leaving: bool,
+    pub spent: bool,
+    pub ended_at: bool,
+    pub handed: u64,
+    pub played: u64,
+    pub current_done: bool,
+    pub current_queued: usize,
+    pub paused: bool,
+    /// The time, by the clock's timeline, of the frame that is handed over next.
+    pub handed_time: f64,
+    /// The time, by the clock's timeline, at which the file lined up began, if the clock
+    /// has not gone over to it yet.
+    pub joined_at: Option<f64>,
+}
+
+#[cfg(test)]
+impl Audio {
+    pub fn review_faithful(&self) {
+        self.shared.lock().review_faithful = true;
+    }
+
+    pub fn review_peek(&self) -> ReviewPeek {
+        let state = self.shared.lock();
+        let rate = self.shared.rate;
+        ReviewPeek {
+            current: state.feed.generation,
+            next: state.next.as_ref().map(|next| next.generation),
+            leaving: state.leaving.is_some(),
+            spent: state.spent.is_some(),
+            ended_at: state.ended_at.is_some(),
+            handed: state.handed,
+            played: state.played(),
+            current_done: state.feed.decoded_all,
+            current_queued: state.feed.queue.len() / CHANNELS,
+            paused: state.paused,
+            handed_time: state.clock_line().time_of(state.handed, rate),
+            joined_at: state
+                .leaving
+                .map(|leaving| leaving.time_of(state.line.base, rate)),
+        }
+    }
+
+    /// The file each decode was asked for, and from where in it.
+    pub fn review_asked(&self, generation: u64) -> Option<(std::path::PathBuf, f64)> {
+        let state = self.shared.lock();
+        let found = state.review_log.iter().rev().find(|(of, ..)| *of == generation);
+        found.map(|(_, path, start)| (path.clone(), *start))
+    }
+
+    /// As a decoder would: queue up to `frames` frames for the decode numbered
+    /// `generation`, as far as there is room. Returns how many were taken.
+    pub fn review_feed(&self, generation: u64, frames: usize) -> usize {
+        let full = self.shared.samples_in(QUEUE_SECONDS);
+        let mut state = self.shared.lock();
+        let Some(feed) = state.feed_of(generation) else {
+            return 0;
+        };
+        let count = frames.min(full.saturating_sub(feed.queue.len()) / CHANNELS);
+        feed.queue
+            .extend(std::iter::repeat_n(0.25, count * CHANNELS));
+        count
+    }
+
+    pub fn review_finish(&self, generation: u64) {
+        self.shared.finish_decoding(generation);
+    }
+
+    /// As the device would: take a buffer. Returns how many frames of sound were in it.
+    pub fn review_render(&self, frames: usize, latency: f64, reporter: &Reporter) -> usize {
+        let before = self.shared.lock().handed;
+        let mut out = vec![0.0; frames * CHANNELS];
+        self.shared.render(&mut out, latency, reporter);
+        (self.shared.lock().handed - before) as usize
+    }
+
+    /// As if the time had passed in which the last of the sound is heard.
+    pub fn review_hasten_end(&self) {
+        let mut state = self.shared.lock();
+        if state.ended_at.is_some() {
+            state.ended_at = Some(Instant::now());
+        }
     }
 }
 
@@ -2056,5 +2169,738 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
         drop(audio);
         std::fs::remove_file(&path).expect("the file is still there");
+    }
+}
+
+/// Review harness (scratch copy only): the engine against a model of it, driven by one
+/// thread with made-up files, every step picked at random.
+#[cfg(test)]
+mod review_model {
+    use super::*;
+    use crate::clock::Clock;
+
+    const RATE: u32 = 1000;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    struct File {
+        id: u32,
+        generation: u64,
+        len: usize,
+        fed: usize,
+        done: bool,
+        queue: VecDeque<[f32; 2]>,
+    }
+
+    struct Model {
+        cur: File,
+        next: Option<File>,
+        log: Vec<[f32; 2]>,
+        line: Timeline,
+        leaving: Option<Timeline>,
+        ids: u32,
+        joins: usize,
+        late_joins: usize,
+        ends: usize,
+    }
+
+    fn length(rng: &mut Rng) -> usize {
+        match rng.below(10) {
+            0 => 0,
+            1..=3 => 1 + rng.below(10),
+            4..=7 => 11 + rng.below(200),
+            _ => 200 + rng.below(1800),
+        }
+    }
+
+    fn new_file(m_ids: &mut u32, generation: u64, rng: &mut Rng) -> File {
+        *m_ids += 1;
+        File {
+            id: *m_ids,
+            generation,
+            len: length(rng),
+            fed: 0,
+            done: false,
+            queue: VecDeque::new(),
+        }
+    }
+
+    fn play(audio: &mut Audio, rng: &mut Rng, ids: &mut u32) -> (File, Timeline) {
+        let start = if rng.below(3) == 0 { 12.5 } else { 0.0 };
+        audio.stop();
+        let generation = {
+            let mut state = audio.shared.lock();
+            state.line.origin = start;
+            state.gain_now = if start > 0.0 { 0.0 } else { state.gain };
+            state.feed.generation
+        };
+        (
+            new_file(ids, generation, rng),
+            Timeline {
+                origin: start,
+                base: 0,
+            },
+        )
+    }
+
+    fn feed(audio: &Audio, file: &mut File, rng: &mut Rng, full: usize) {
+        if file.done || file.fed >= file.len || file.queue.len() >= full {
+            return;
+        }
+        let count = (1 + rng.below(64)).min(file.len - file.fed);
+        let frames: Vec<[f32; 2]> = (file.fed..file.fed + count)
+            .map(|n| [file.id as f32, n as f32])
+            .collect();
+        let samples: Vec<f32> = frames.iter().flatten().copied().collect();
+        assert!(audio.shared.push(file.generation, &samples));
+        file.queue.extend(frames);
+        file.fed += count;
+    }
+
+    fn finish(audio: &Audio, file: &mut File, rng: &mut Rng) {
+        if file.done {
+            return;
+        }
+        if file.fed == file.len || rng.below(8) == 0 {
+            audio.shared.finish_decoding(file.generation);
+            file.done = true;
+        }
+    }
+
+    fn check(audio: &Audio, m: &Model, step: usize) {
+        let state = audio.shared.lock();
+        let what = format!("step {step}");
+        assert_eq!(state.next.is_some(), m.next.is_some(), "{what}");
+        assert_eq!(state.leaving, m.leaving, "{what}");
+        assert_eq!(state.spent.is_some(), m.leaving.is_some(), "{what}");
+        assert_eq!(state.line, m.line, "{what}");
+        assert!(state.handed >= state.line.base, "{what}");
+        assert_eq!(state.handed as usize, m.log.len(), "{what}");
+        assert_eq!(state.feed.generation, m.cur.generation, "{what}");
+        assert_eq!(state.feed.queue.len(), m.cur.queue.len() * 2, "{what}");
+        assert_eq!(state.feed.decoded_all, m.cur.done, "{what}");
+        if let (Some(next), Some(model)) = (&state.next, &m.next) {
+            assert_eq!(next.generation, model.generation, "{what}");
+            assert_eq!(next.queue.len(), model.queue.len() * 2, "{what}");
+            assert_eq!(next.decoded_all, model.done, "{what}");
+        }
+        let nothing_to_come = m.cur.done
+            && m.cur.queue.is_empty()
+            && m.next
+                .as_ref()
+                .is_none_or(|next| next.done && next.queue.is_empty());
+        if state.ended_at.is_some() {
+            assert!(nothing_to_come, "{what}: said to end with sound to come");
+        }
+        let played = state.handed - state.line.base;
+        drop(state);
+        let no_sound = m.cur.done && played == 0 && m.cur.queue.is_empty();
+        assert_eq!(
+            audio.failure() == Some(Failure::NoSound),
+            no_sound,
+            "{what}"
+        );
+        if audio.ended() {
+            assert!(nothing_to_come && m.leaving.is_none(), "{what}");
+        }
+    }
+
+    fn run(seed: u64, steps: usize) -> (usize, usize, usize) {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut audio = Audio {
+            shared: Arc::new(Shared::new(RATE)),
+            decode: None,
+            next_decode: None,
+            _output: Output::Deaf,
+            device: "a model".into(),
+        };
+        let prefill = audio.shared.samples_in(PREFILL_SECONDS) / CHANNELS;
+        let full = audio.shared.samples_in(QUEUE_SECONDS) / CHANNELS;
+        let mut clock = Clock::new();
+        let mut ids = 0;
+        let (cur, line) = play(&mut audio, &mut rng, &mut ids);
+        let mut m = Model {
+            cur,
+            next: None,
+            log: Vec::new(),
+            line,
+            leaving: None,
+            ids,
+            joins: 0,
+            late_joins: 0,
+            ends: 0,
+        };
+        for step in 0..steps {
+            let what = format!("seed {seed} step {step}");
+            match rng.below(100) {
+                0..=24 => feed(&audio, &mut m.cur, &mut rng, full),
+                25..=29 => finish(&audio, &mut m.cur, &mut rng),
+                30..=44 => {
+                    if let Some(next) = &mut m.next {
+                        feed(&audio, next, &mut rng, full);
+                    }
+                }
+                45..=49 => {
+                    if let Some(next) = &mut m.next {
+                        finish(&audio, next, &mut rng);
+                    }
+                }
+                50..=79 => {
+                    let wanted = rng.below(65);
+                    let latency = [0.0, 0.01, 0.04][rng.below(3)];
+                    let (paused, gain, gain_now, before, starved, ended_before) = {
+                        let state = audio.shared.lock();
+                        (
+                            state.paused,
+                            state.gain,
+                            state.gain_now,
+                            state.handed,
+                            state.starved,
+                            state.ended_at.is_some(),
+                        )
+                    };
+                    let fresh = Clock::new();
+                    let mut out = vec![9.9f32; wanted * CHANNELS];
+                    audio.shared.render(&mut out, latency, &fresh.reporter());
+
+                    let holding = paused && gain_now == 0.0;
+                    let played = before - m.line.base;
+                    let primed = played > 0 || m.cur.done || m.cur.queue.len() >= prefill;
+                    let here = if holding || !primed {
+                        0
+                    } else {
+                        wanted.min(m.cur.queue.len())
+                    };
+                    let mut expected: Vec<[f32; 2]> = m.cur.queue.drain(..here).collect();
+                    let ready = m.next.as_ref().is_some_and(|next| {
+                        next.queue.len() >= prefill || (next.done && !next.queue.is_empty())
+                    });
+                    let mut joined = false;
+                    if !holding && here < wanted && m.cur.done && ready {
+                        let mut next = m.next.take().expect("ready");
+                        let there = (wanted - here).min(next.queue.len());
+                        expected.extend(next.queue.drain(..there));
+                        m.leaving.get_or_insert(m.line);
+                        m.line = Timeline {
+                            origin: 0.0,
+                            base: before + here as u64,
+                        };
+                        m.cur = next;
+                        joined = true;
+                        m.joins += 1;
+                        if here == 0 {
+                            m.late_joins += 1;
+                        }
+                    }
+                    let take = expected.len();
+                    m.log.extend(expected.iter().copied());
+
+                    let state = audio.shared.lock();
+                    assert_eq!(state.handed, before + take as u64, "{what}");
+                    for (index, frame) in expected.iter().enumerate() {
+                        let kept = state.history[(before as usize + index) % HISTORY_FRAMES];
+                        assert_eq!(kept, *frame, "{what}: frame {index} of the buffer");
+                    }
+                    assert!(
+                        out[take * CHANNELS..].iter().all(|&sample| sample == 0.0),
+                        "{what}"
+                    );
+                    if !paused && gain == gain_now && gain == 1.0 {
+                        let flat: Vec<f32> = expected.iter().flatten().copied().collect();
+                        assert_eq!(out[..take * CHANNELS], flat[..], "{what}");
+                    }
+                    // What the clock was told: the time of the first frame of the buffer,
+                    // on the timeline of the file whose end is still to be heard.
+                    if take > 0 {
+                        let by = m.leaving.unwrap_or(m.line);
+                        let told = by.time_of(before, RATE) - latency;
+                        let now = fresh.now().expect("told");
+                        assert!((told - 1e-9..told + 0.02).contains(&now), "{what}: {now} for {told}");
+                    } else {
+                        assert_eq!(fresh.now(), None, "{what}");
+                    }
+                    // Running dry.
+                    let grew = state.starved - starved;
+                    let short = !paused && take < wanted;
+                    let mid_file = !m.cur.done && before > m.line.base;
+                    if grew > 0 {
+                        assert!(grew == 1 && short && mid_file && !joined, "{what}");
+                    }
+                    if short && mid_file && take > 0 {
+                        assert_eq!(grew, 1, "{what}");
+                    }
+                    // The end.
+                    let nothing_to_come = m.cur.done
+                        && m.cur.queue.is_empty()
+                        && m.next
+                            .as_ref()
+                            .is_none_or(|next| next.done && next.queue.is_empty());
+                    if short && nothing_to_come {
+                        assert!(state.ended_at.is_some(), "{what}: no end");
+                        if !ended_before {
+                            m.ends += 1;
+                        }
+                    }
+                }
+                80..=82 => {
+                    let paused = audio.shared.lock().paused;
+                    audio.set_paused(!paused);
+                }
+                83..=88 => {
+                    let lined = audio.play_next(Path::new("next"));
+                    if m.leaving.is_some() {
+                        assert!(lined.is_err(), "{what}");
+                    } else {
+                        lined.expect("lined up");
+                        let state = audio.shared.lock();
+                        assert_eq!(state.ended_at, None, "{what}");
+                        let generation = state.next.as_ref().expect("lined up").generation;
+                        drop(state);
+                        m.next = Some(new_file(&mut m.ids, generation, &mut rng));
+                    }
+                }
+                89..=90 => {
+                    let dropped = audio.drop_next();
+                    assert_eq!(dropped, m.leaving.is_none(), "{what}");
+                    if dropped {
+                        m.next = None;
+                    }
+                }
+                91..=96 => match m.leaving {
+                    None => assert!(!audio.gone_over(&mut clock), "{what}"),
+                    Some(leaving) => {
+                        let joined_at = leaving.time_of(m.line.base, RATE);
+                        let by = [-0.5, -0.05, 0.002, 0.5][rng.below(4)];
+                        let over = |audio: &Audio| {
+                            let at = audio.shared.lock().ended_at;
+                            at.is_some_and(|at| Instant::now() >= at)
+                        };
+                        let over_before = over(&audio);
+                        if rng.below(4) == 0 {
+                            clock.pause();
+                        }
+                        clock.seek(joined_at + by);
+                        let went = audio.gone_over(&mut clock);
+                        let over_after = over(&audio);
+                        if by > 0.0 || over_before {
+                            assert!(went, "{what}");
+                        } else if !over_after {
+                            assert!(!went, "{what}");
+                        }
+                        if went {
+                            m.leaving = None;
+                            let now = clock.now().expect("started");
+                            assert!((by - 1e-9..by + 0.02).contains(&now), "{what}: {now} for {by}");
+                            assert!(!audio.gone_over(&mut clock), "{what}: said twice");
+                        }
+                        clock.resume();
+                    }
+                },
+                97 => {
+                    let (cur, line) = play(&mut audio, &mut rng, &mut m.ids);
+                    m.cur = cur;
+                    m.next = None;
+                    m.log.clear();
+                    m.line = line;
+                    m.leaving = None;
+                }
+                98 => audio.set_volume([0, 50, 100][rng.below(3)]),
+                _ => {
+                    if !m.log.is_empty() {
+                        let kept = m.log.len().saturating_sub(HISTORY_FRAMES);
+                        let count = kept + rng.below(m.log.len() - kept);
+                        let by = m.leaving.unwrap_or(m.line);
+                        let mut out = [9.9f32; 2];
+                        audio.window(by.time_of(count as u64 + 1, RATE), &mut out);
+                        assert_eq!(out, m.log[count], "{what}: frame {count}");
+                    }
+                }
+            }
+            check(&audio, &m, step);
+        }
+        (m.joins, m.late_joins, m.ends)
+    }
+
+    #[test]
+    fn review_the_engine_does_what_a_model_of_it_does() {
+        let mut totals = (0, 0, 0);
+        for seed in 1..=300 {
+            let (joins, late, ends) = run(seed, 4000);
+            totals = (totals.0 + joins, totals.1 + late, totals.2 + ends);
+        }
+        println!(
+            "{} joins, {} of them after the file before had run out, {} ends",
+            totals.0, totals.1, totals.2
+        );
+        assert!(totals.0 > 1000 && totals.2 > 100);
+    }
+}
+
+/// Review harness (scratch copy only): the engine with real decoders and real threads. One
+/// thread stands in for the device, and the test's own thread does what the owner of the
+/// sound does, picked at random. No sound device is opened.
+#[cfg(test)]
+mod review_threads {
+    use super::*;
+    use crate::clock::Clock;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU64;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    const LENGTHS: [usize; 9] = [0, 0, 7, 300, 2000, 12_000, 30_000, 100_000, 48_017];
+
+    /// A WAV file whose frame `n` tells both `n` and which file it is.
+    fn numbered(dir: &Path, id: usize) -> PathBuf {
+        let samples: Vec<u8> = (0..LENGTHS[id])
+            .flat_map(|n| {
+                let left = (n % 30_000) as i16 - 15_000;
+                let right = ((n / 30_000) * 64 + id) as i16;
+                [left.to_le_bytes(), right.to_le_bytes()].concat()
+            })
+            .collect();
+        let rate = SILENT_RATE;
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + samples.len() as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(2u16.to_le_bytes());
+        wav.extend(rate.to_le_bytes());
+        wav.extend((rate * 4).to_le_bytes());
+        wav.extend(4u16.to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend((samples.len() as u32).to_le_bytes());
+        wav.extend(samples);
+        let path = dir.join(format!("{id}.wav"));
+        std::fs::write(&path, wav).expect("written");
+        path
+    }
+
+    fn told(frame: [f32; 2]) -> (usize, usize) {
+        let left = (frame[0] * 32768.0).round() as i64 + 15_000;
+        let right = (frame[1] * 32768.0).round() as i64;
+        ((right % 64) as usize, ((right / 64) * 30_000 + left) as usize)
+    }
+
+    fn decoders_left() -> usize {
+        let me = std::process::id().to_string();
+        let mut left = 0;
+        for entry in std::fs::read_dir("/proc").expect("proc").flatten() {
+            let stat = std::fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
+            // pid (comm) state ppid ...
+            let Some((_, rest)) = stat.rsplit_once(") ") else {
+                continue;
+            };
+            let parent = rest.split(' ').nth(1).unwrap_or("");
+            // A child that has ended and not been waited for counts too.
+            if parent == me && stat.contains("(ffmpeg)") {
+                left += 1;
+            }
+        }
+        left
+    }
+
+    fn stress(seed: u64, ops: usize, dir: &Path) -> String {
+        let files: Vec<PathBuf> = (0..LENGTHS.len()).map(|id| numbered(dir, id)).collect();
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut clock = Clock::new();
+        let mut audio = Audio {
+            shared: Arc::new(Shared::new(SILENT_RATE)),
+            decode: None,
+            next_decode: None,
+            _output: Output::Silent {
+                stop: Arc::default(),
+                thread: None,
+            },
+            device: "a test".into(),
+        };
+        // Odd while the owner is in the middle of something.
+        let seq = Arc::new(AtomicU64::new(0));
+        // Counts the times the sound was cut off and started afresh.
+        let cut = Arc::new(AtomicU64::new(0));
+        let progress = Arc::new(AtomicU64::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let wrong: Arc<Mutex<Option<String>>> = Arc::default();
+        let seen = Arc::new(Mutex::new((0u64, 0u64, 0u64))); // frames checked, joins, buffers
+
+        let device = {
+            let (shared, reporter) = (Arc::clone(&audio.shared), clock.reporter());
+            let (seq, cut, done) = (Arc::clone(&seq), Arc::clone(&cut), Arc::clone(&done));
+            let (wrong, seen) = (Arc::clone(&wrong), Arc::clone(&seen));
+            let mut rng = Rng(seed.wrapping_mul(77) | 1);
+            thread::spawn(move || {
+                let mut expect: Option<(usize, usize)> = None;
+                let mut last_cut = 0;
+                let mut out = Vec::new();
+                while !done.load(Ordering::SeqCst) {
+                    let wanted = match rng.below(4) {
+                        0 => 1 + rng.below(64),
+                        1 => 480,
+                        2 => 1024,
+                        _ => 4096,
+                    };
+                    let latency = [0.0, 0.01, 0.03][rng.below(3)];
+                    out.clear();
+                    out.resize(wanted * CHANNELS, 9.9);
+                    let seq_before = seq.load(Ordering::SeqCst);
+                    let cut_before = cut.load(Ordering::SeqCst);
+                    let before = shared.lock().handed;
+                    shared.render(&mut out, latency, &reporter);
+                    let frames: Vec<[f32; 2]> = {
+                        let state = shared.lock();
+                        (before..state.handed.max(before))
+                            .map(|count| state.history[count as usize % HISTORY_FRAMES])
+                            .collect()
+                    };
+                    let clean = seq_before % 2 == 0 && seq.load(Ordering::SeqCst) == seq_before;
+                    if !clean {
+                        expect = None;
+                    } else {
+                        if cut_before != last_cut {
+                            expect = None;
+                            last_cut = cut_before;
+                        }
+                        let mut seen = seen.lock().unwrap();
+                        seen.2 += 1;
+                        for frame in frames {
+                            let (id, n) = told(frame);
+                            let fault = match expect {
+                                None => None,
+                                Some((was, at)) if was == id && at == n => None,
+                                Some((was, at)) if at == LENGTHS[was] && n == 0 => {
+                                    seen.1 += 1;
+                                    None
+                                }
+                                Some((was, at)) => Some(format!(
+                                    "seed {seed}: frame {n} of file {id} came where frame {at} \
+                                     of file {was} was due"
+                                )),
+                            };
+                            if let Some(fault) = fault {
+                                wrong.lock().unwrap().get_or_insert(fault);
+                            }
+                            if id == 0 || id >= LENGTHS.len() || n >= LENGTHS[id] {
+                                wrong
+                                    .lock()
+                                    .unwrap()
+                                    .get_or_insert(format!("seed {seed}: no such frame: {frame:?}"));
+                            }
+                            expect = Some((id, n + 1));
+                            seen.0 += 1;
+                        }
+                    }
+                    match rng.below(8) {
+                        0 => thread::sleep(Duration::from_millis(3)),
+                        1 => thread::yield_now(),
+                        _ => thread::sleep(Duration::from_millis(1)),
+                    }
+                }
+            })
+        };
+        let watchdog = {
+            let (progress, done) = (Arc::clone(&progress), Arc::clone(&done));
+            thread::spawn(move || {
+                let (mut last, mut since) = (0, Instant::now());
+                while !done.load(Ordering::SeqCst) {
+                    let now = progress.load(Ordering::SeqCst);
+                    if now != last {
+                        (last, since) = (now, Instant::now());
+                    } else if since.elapsed() > Duration::from_secs(20) {
+                        eprintln!("seed {seed}: the owner of the sound hangs after {now} steps");
+                        std::process::abort();
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            })
+        };
+
+        let (mut lined, mut refused, mut went) = (0, 0, 0);
+        let mut slowest = Duration::ZERO;
+        // Do one thing as the owner of the sound, between the marks that tell the device
+        // thread that it is being done.
+        macro_rules! owner {
+            ($cuts:expr, $what:expr) => {{
+                let began = Instant::now();
+                seq.fetch_add(1, Ordering::SeqCst);
+                if $cuts {
+                    cut.fetch_add(1, Ordering::SeqCst);
+                }
+                let came = $what;
+                seq.fetch_add(1, Ordering::SeqCst);
+                slowest = slowest.max(began.elapsed());
+                progress.fetch_add(1, Ordering::SeqCst);
+                came
+            }};
+        }
+        for _ in 0..ops {
+            let pick = |rng: &mut Rng| files[1 + rng.below(files.len() - 1)].clone();
+            let first = pick(&mut rng);
+            owner!(true, {
+                audio.play(&first, 0.0).expect("ffmpeg starts");
+                clock.seek(0.0);
+            });
+            thread::sleep(Duration::from_millis(rng.below(60) as u64));
+            let second = pick(&mut rng);
+            if owner!(false, audio.play_next(&second)).is_ok() {
+                lined += 1;
+            }
+            for _ in 0..5 + rng.below(40) {
+                thread::sleep(Duration::from_millis(rng.below(10) as u64));
+                match rng.below(100) {
+                    0..=69 => {
+                        if owner!(false, audio.gone_over(&mut clock)) {
+                            went += 1;
+                            {
+                                let state = audio.shared.lock();
+                                assert!(state.leaving.is_none() && state.spent.is_none());
+                            }
+                            if rng.below(5) > 0 {
+                                let another = pick(&mut rng);
+                                owner!(false, audio.play_next(&another)).expect("gone over");
+                                lined += 1;
+                            }
+                        }
+                    }
+                    70..=74 => {
+                        let leaving = audio.shared.lock().leaving.is_some();
+                        let dropped = owner!(false, audio.drop_next());
+                        // Only the owner ends the time in which it is too late.
+                        assert!(!(leaving && dropped), "seed {seed}");
+                        if dropped {
+                            assert!(audio.shared.lock().next.is_none(), "seed {seed}");
+                        }
+                    }
+                    75..=82 => {
+                        let another = pick(&mut rng);
+                        match owner!(false, audio.play_next(&another)) {
+                            Ok(()) => lined += 1,
+                            Err(_) => {
+                                refused += 1;
+                                assert!(audio.shared.lock().leaving.is_some(), "seed {seed}");
+                            }
+                        }
+                    }
+                    83..=90 => {
+                        owner!(false, {
+                            audio.set_paused(true);
+                            clock.pause();
+                        });
+                        thread::sleep(Duration::from_millis(rng.below(6) as u64));
+                        owner!(false, {
+                            audio.set_paused(false);
+                            clock.resume();
+                        });
+                    }
+                    91..=92 => {
+                        owner!(true, audio.stop());
+                        assert!(!audio.begun() && !audio.ended(), "seed {seed}");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Whatever is going on, letting go of it all must come back.
+        drop(audio);
+        progress.fetch_add(1, Ordering::SeqCst);
+        done.store(true, Ordering::SeqCst);
+        device.join().expect("the device thread ended");
+        watchdog.join().expect("the watchdog ended");
+        if let Some(fault) = wrong.lock().unwrap().take() {
+            panic!("{fault}");
+        }
+        assert_eq!(decoders_left(), 0, "seed {seed}: decoders left behind");
+        let seen = seen.lock().unwrap();
+        format!(
+            "seed {seed}: {lined} lined up, {refused} refused, went over {went} times, {} joins \
+             seen in {} frames of {} buffers, slowest step {slowest:?}",
+            seen.1, seen.0, seen.2
+        )
+    }
+
+    #[test]
+    fn review_the_engine_holds_up_with_real_decoders_and_threads() {
+        let dir = std::env::temp_dir().join(format!("edm-review-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("made");
+        let seeds: u64 = std::env::var("REVIEW_SEEDS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(3);
+        let first: u64 = std::env::var("REVIEW_FIRST")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(1);
+        for seed in first..first + seeds {
+            println!("{}", stress(seed, 60, &dir));
+        }
+        std::fs::remove_dir_all(&dir).expect("removed");
+    }
+}
+
+#[cfg(test)]
+mod review_seek {
+    use super::*;
+    use crate::clock::Clock;
+
+    /// Review (scratch copy only): what a start beyond the end of a file comes to.
+    #[test]
+    fn review_a_start_past_the_end_of_a_file_is_taken_for_a_file_with_no_sound() {
+        // A quarter second of sound, as a 16-bit stereo WAV file.
+        let frames = SILENT_RATE / 4;
+        let samples: Vec<u8> = (0..frames).flat_map(|n| [(n % 200) as u8, 1, 0, 2]).collect();
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + samples.len() as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(2u16.to_le_bytes());
+        wav.extend(SILENT_RATE.to_le_bytes());
+        wav.extend((SILENT_RATE * 4).to_le_bytes());
+        wav.extend(4u16.to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend((samples.len() as u32).to_le_bytes());
+        wav.extend(samples);
+        let path = std::env::temp_dir().join(format!("edm-review-seek-{}.wav", std::process::id()));
+        std::fs::write(&path, wav).expect("written");
+
+        let clock = Clock::new();
+        let mut audio = Audio::open_silent(clock.reporter());
+        audio.play(&path, 5.0).expect("ffmpeg starts");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while audio.failure().is_none() && !audio.ended() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (failure, ended) = (audio.failure(), audio.ended());
+        std::fs::remove_file(&path).expect("removed");
+        println!("failure: {failure:?}, ended: {ended}");
+        assert_eq!(failure, Some(Failure::NoSound));
     }
 }

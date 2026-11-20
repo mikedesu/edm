@@ -223,6 +223,12 @@ const FRONT_CLICK: Duration = Duration::from_millis(150);
 /// deliver its first sound. The rest is to spare, for a disk that has to wake up first.
 const LINE_UP_AHEAD: f64 = 5.0;
 
+#[cfg(test)]
+thread_local! {
+    /// Review harness: every file the mark in the playlist went to, in order.
+    static REVIEW_MARKS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// A file that is loaded, or about to be.
 struct Loaded {
     path: PathBuf,
@@ -1023,6 +1029,8 @@ impl Player {
         self.list.set_playing(Some(index));
         if let Some(path) = self.list.get(index) {
             self.heard.insert(path.to_path_buf());
+            #[cfg(test)]
+            REVIEW_MARKS.with(|marks| marks.borrow_mut().push(path.to_path_buf()));
         }
         self.changed = true;
     }
@@ -4673,5 +4681,547 @@ note: skipped a.txt: there is no sound in it
         assert_eq!(count_of(0, "file"), "no files");
         assert_eq!(count_of(1, "file"), "1 file");
         assert_eq!(count_of(1400, "file"), "1400 files");
+    }
+}
+
+/// Review harness (scratch copy only): the player with an engine that the test feeds and
+/// drains, keys pressed at random, and what shows held against what sounds at every step.
+#[cfg(test)]
+mod review_fuzz {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+
+    const RATE: f64 = 48_000.0;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    const KINDS: [&str; 8] = [
+        "long",
+        "mid",
+        "tiny",
+        "endless",
+        "liarshort",
+        "liarlong",
+        "mute",
+        "bad",
+    ];
+
+    /// How long a file says it is, by its name. `None` for one that cannot be played.
+    fn stated(name: &str) -> Option<Option<f64>> {
+        Some(match name {
+            n if n.starts_with("long") => Some(8.0),
+            n if n.starts_with("mid") => Some(1.0),
+            n if n.starts_with("tiny") => Some(0.02),
+            n if n.starts_with("endless") => None,
+            n if n.starts_with("liarshort") => Some(8.0),
+            n if n.starts_with("liarlong") => Some(1.0),
+            n if n.starts_with("mute") => Some(1.0),
+            _ => return None,
+        })
+    }
+
+    /// How many frames of sound a file holds, by its name.
+    fn actual(name: &str) -> usize {
+        let seconds = match name {
+            n if n.starts_with("long") => 8.0,
+            n if n.starts_with("mid") => 1.0,
+            n if n.starts_with("tiny") => 0.02,
+            n if n.starts_with("endless") => 1.5,
+            n if n.starts_with("liarshort") => 1.0,
+            n if n.starts_with("liarlong") => 3.0,
+            _ => 0.0,
+        };
+        (seconds * RATE) as usize
+    }
+
+    fn made_up(path: &Path) -> Tag {
+        let name = tags::stem(path);
+        match stated(&name) {
+            None => Tag::Bad("it is bad".into()),
+            Some(duration) => Tag::Sound {
+                title: Some(name.to_uppercase()),
+                duration,
+            },
+        }
+    }
+
+    struct Rig {
+        player: Player,
+        rng: Rng,
+        /// Frames delivered so far by each decode, and the decodes that are done.
+        fed: HashMap<u64, usize>,
+        done: HashSet<u64>,
+        names: usize,
+        loud: bool,
+        /// The decodes that have had sound of theirs handed to the device, in that order.
+        sounded: Vec<u64>,
+        /// Times a step began with the sound gone over and the player not yet.
+        between: usize,
+        keys_between: usize,
+        went: usize,
+    }
+
+    impl Rig {
+        fn new(seed: u64, loud: bool) -> Self {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let audio = Audio::open_deaf();
+            audio.review_faithful();
+            let deck = Deck {
+                analyzer: Analyzer::new(audio.rate()),
+                audio,
+                clock: Clock::new(),
+                paused: false,
+                volume: 100,
+                loaded: None,
+                lined_up: LinedUp::Nothing,
+                began_at: 0.0,
+            };
+            let mut names = 0;
+            let count = 2 + rng.below(8);
+            let tracks: Vec<PathBuf> = (0..count).map(|_| name(&mut rng, &mut names)).collect();
+            let tags = Tags::reading_with(Arc::new(made_up), 0);
+            let mut player = Player::new(deck, tags, Places::default(), tracks, None, Vec::new());
+            if rng.below(3) > 0 {
+                for path in player.list.tracks().to_vec() {
+                    player.tags.get_now(&path);
+                }
+            }
+            player.start_from(0, 1, 0.0);
+            Self {
+                player,
+                rng,
+                fed: HashMap::new(),
+                done: HashSet::new(),
+                names,
+                loud,
+                sounded: Vec::new(),
+                between: 0,
+                keys_between: 0,
+                went: 0,
+            }
+        }
+
+        fn say(&self, what: impl FnOnce() -> String) {
+            if self.loud {
+                eprintln!("  {}", what());
+            }
+        }
+
+        /// The frames the decode numbered `generation` has to deliver in all.
+        fn holds(&self, generation: u64) -> Option<usize> {
+            let (path, start) = self.player.deck.audio.review_asked(generation)?;
+            Some(actual(&tags::stem(&path)).saturating_sub((start * RATE) as usize))
+        }
+
+        fn decoders(&mut self) {
+            let peek = self.player.deck.audio.review_peek();
+            for generation in [Some(peek.current), peek.next].into_iter().flatten() {
+                let Some(total) = self.holds(generation) else {
+                    continue;
+                };
+                if self.done.contains(&generation) || self.rng.below(6) == 0 {
+                    continue;
+                }
+                let most = [4096, 4096, 24_000][self.rng.below(3)];
+                let fed = self.fed.entry(generation).or_default();
+                if *fed < total {
+                    let audio = &self.player.deck.audio;
+                    *fed += audio.review_feed(generation, (total - *fed).min(most));
+                }
+                if *fed >= total {
+                    self.player.deck.audio.review_finish(generation);
+                    self.done.insert(generation);
+                }
+            }
+        }
+
+        fn device(&mut self) {
+            let frames = [480, 480, 1024, 4800, 24_000][self.rng.below(5)];
+            let latency = [0.0, 0.03, 0.09, 0.3][self.rng.below(4)];
+            let deck = &mut self.player.deck;
+            let before = deck.audio.review_peek();
+            let take = deck
+                .audio
+                .review_render(frames, latency, &deck.clock.reporter());
+            if take > 0 {
+                let after = deck.audio.review_peek();
+                let mut heard = Vec::new();
+                if before.current != after.current
+                    && (before.played > 0 || before.current_queued > 0)
+                {
+                    heard.push(before.current);
+                }
+                heard.push(after.current);
+                for generation in heard {
+                    if !self.sounded.contains(&generation) {
+                        self.sounded.push(generation);
+                    }
+                }
+            }
+            // Time passes: as long as the buffer is.
+            if !deck.paused {
+                if take > 0 {
+                    let heard = deck.audio.review_peek().handed_time - latency;
+                    deck.clock.seek(heard);
+                } else {
+                    let now = deck.clock.now().unwrap_or(0.0);
+                    deck.clock.seek(now + frames as f64 / RATE);
+                }
+            }
+            if self.rng.below(2) == 0 {
+                deck.audio.review_hasten_end();
+            }
+            if let Some(now) = deck.clock.now() {
+                let mut sound = vec![0.0f32; deck.analyzer.input_len()];
+                deck.audio.window(now + LOOKAHEAD, &mut sound);
+            }
+            self.say(|| format!("device: {frames} wanted, {take} taken, {latency} s late"));
+        }
+
+        fn near_playing(&mut self) {
+            let by = self.rng.below(4) as isize - 1;
+            let player = &mut self.player;
+            if let Some(row) = player.list.playing().and_then(|at| player.row_of(at)) {
+                let rows = player.rows().max(1) as isize;
+                player.scroll.cursor = (row as isize + by).clamp(0, rows - 1) as usize;
+            }
+        }
+
+        fn key(&mut self) {
+            let pick = self.rng.below(100);
+            match pick {
+                0..=9 => {
+                    self.say(|| "key: space".into());
+                    self.player.toggle();
+                }
+                10..=17 => {
+                    self.say(|| "key: n".into());
+                    self.player.next();
+                }
+                18..=24 => {
+                    self.say(|| "key: p".into());
+                    self.player.previous();
+                }
+                25..=32 => {
+                    self.say(|| "key: left".into());
+                    self.player.deck.seek_by(-SEEK_STEP);
+                }
+                33..=42 => {
+                    self.say(|| "key: right".into());
+                    self.player.deck.seek_by(SEEK_STEP);
+                }
+                43..=50 => {
+                    self.near_playing();
+                    self.say(|| format!("key: enter on line {}", self.player.scroll.cursor));
+                    self.player.enter();
+                }
+                51..=58 => {
+                    let by = self.rng.below(7) as isize - 3;
+                    self.player.move_cursor(by);
+                }
+                59..=66 => {
+                    self.near_playing();
+                    self.say(|| format!("key: d on line {}", self.player.scroll.cursor));
+                    self.player.remove_under_cursor();
+                }
+                67..=74 => {
+                    self.near_playing();
+                    let down = self.rng.below(2) == 0;
+                    self.say(|| format!("key: J/K on line {}", self.player.scroll.cursor));
+                    self.player.shift_under_cursor(down);
+                }
+                75..=82 => {
+                    let letters = ['l', 'm', 't', 'e', 'i', '1', '2', 'o', 'n', 'g', 'a'];
+                    let letter = letters[self.rng.below(letters.len())];
+                    self.say(|| format!("key: / {letter}"));
+                    self.player.over = Over::Filter;
+                    if self.rng.below(4) == 0 {
+                        self.player.filter_key(Key::Backspace);
+                    } else {
+                        self.player.filter_key(Key::Char(letter));
+                    }
+                    self.player.filter_key(Key::Enter);
+                }
+                83..=86 => {
+                    self.say(|| "key: escape".into());
+                    self.player.end_filter();
+                }
+                87..=90 => {
+                    let count = 1 + self.rng.below(3);
+                    let files = (0..count)
+                        .map(|_| name(&mut self.rng, &mut self.names))
+                        .collect();
+                    self.say(|| format!("added {files:?}"));
+                    self.player.add(files);
+                }
+                91..=92 => {
+                    let count = self.rng.below(6);
+                    let files: Vec<PathBuf> = (0..count)
+                        .map(|_| name(&mut self.rng, &mut self.names))
+                        .collect();
+                    self.say(|| format!("opened {files:?}"));
+                    self.player.replace(files, None);
+                }
+                _ => {
+                    let tracks = self.player.list.tracks();
+                    if !tracks.is_empty() {
+                        let path = tracks[self.rng.below(tracks.len())].clone();
+                        self.player.tags.get_now(&path);
+                        if self.player.shown.is_some() {
+                            self.player.sift_in_place();
+                        }
+                    }
+                }
+            }
+        }
+
+        /// What the loop of the player does every time round, after the keys.
+        fn round(&mut self, what: &str) {
+            let before = self.player.deck.audio.review_peek();
+            self.player.follow();
+            if before.leaving && !self.player.deck.audio.review_peek().leaving {
+                self.went += 1;
+            }
+            // The device does not wait for the loop: it may ask in the middle of a round.
+            if self.rng.below(4) == 0 {
+                self.decoders();
+                self.device();
+            }
+            match self.player.deck.audio.failure() {
+                Some(Failure::Device(_)) => unreachable!(),
+                Some(Failure::NoSound) => {
+                    let peek = self.player.deck.audio.review_peek();
+                    let (path, _) = self.asked(peek.current).expect("something was asked for");
+                    assert_eq!(self.holds(peek.current), Some(0), "{what}: {path:?} has sound");
+                    let loaded = self.player.deck.loaded.as_ref().map(|loaded| &loaded.path);
+                    assert_eq!(Some(&path), loaded, "{what}: the wrong file is blamed");
+                    self.say(|| format!("no sound in {path:?}"));
+                    self.player.give_up_on_playing();
+                }
+                None if self.player.deck.audio.ended() => {
+                    self.say(|| "ended".into());
+                    self.player.go_on();
+                }
+                None => {}
+            }
+            self.check(what);
+        }
+
+        fn asked(&self, generation: u64) -> Option<(PathBuf, f64)> {
+            self.player.deck.audio.review_asked(generation)
+        }
+
+        fn check(&self, what: &str) {
+            let player = &self.player;
+            let peek = player.deck.audio.review_peek();
+            let loaded = player.deck.loaded.as_ref().map(|loaded| loaded.path.clone());
+            let marked = player.list.playing().and_then(|at| player.list.get(at));
+            let state = format!(
+                "{what}: loaded {loaded:?}, marked {marked:?}, {peek:?}, list {:?}",
+                player.list.tracks()
+            );
+            assert_eq!(loaded.as_deref(), marked, "{state}: the mark is not on what is loaded");
+            let lined = match &player.deck.lined_up {
+                LinedUp::File(next) => Some(next.path.clone()),
+                _ => None,
+            };
+            assert!(!(peek.next.is_some() && peek.leaving), "{state}");
+            assert_eq!(peek.leaving, peek.spent, "{state}");
+            assert_eq!(
+                lined.is_some(),
+                peek.next.is_some() || peek.leaving,
+                "{state}: the player and the engine differ on what is lined up ({lined:?})"
+            );
+            let sounding = self.asked(peek.current).map(|(path, _)| path);
+            if peek.leaving {
+                assert_eq!(sounding, lined, "{state}: gone over to another file");
+            } else {
+                assert_eq!(sounding, loaded, "{state}: one file shows and another sounds");
+                if let Some(next) = peek.next {
+                    assert_eq!(self.asked(next).map(|(path, _)| path), lined, "{state}");
+                }
+            }
+            if let Some(next) = &lined {
+                // What is lined up is what comes next, once the loop has been round.
+                let coming = player.coming().and_then(|at| player.list.get(at));
+                assert!(
+                    coming == Some(next.as_path()) || peek.leaving || peek.next.is_some(),
+                    "{state}"
+                );
+            }
+        }
+
+        fn step(&mut self, what: &str) {
+            self.decoders();
+            self.device();
+            let peek = self.player.deck.audio.review_peek();
+            let lined = !matches!(self.player.deck.lined_up, LinedUp::Nothing);
+            self.between += usize::from(peek.leaving);
+            let keen = if peek.leaving {
+                2
+            } else if lined {
+                3
+            } else {
+                5
+            };
+            let mut keys = 0;
+            while self.rng.below(keen) == 0 && keys < 3 {
+                self.key();
+                keys += 1;
+                if self.rng.below(4) == 0 {
+                    self.decoders();
+                    self.device();
+                }
+            }
+            if peek.leaving {
+                self.keys_between += keys;
+            }
+            self.round(what);
+        }
+
+        /// With no more keys pressed, the rest of what shows plays through in its order,
+        /// each file once, and then the player stops.
+        fn play_out(&mut self, what: &str) {
+            if self.player.deck.paused {
+                self.say(|| "key: space, to go on".into());
+                self.player.toggle();
+            }
+            let playing = self.player.list.playing();
+            let player = &self.player;
+            let due: Vec<usize> = match playing {
+                None => Vec::new(),
+                Some(playing) => (playing + 1..player.list.len())
+                    .filter(|&at| player.row_of(at).is_some())
+                    .filter(|&at| {
+                        let path = player.list.get(at).expect("in the list");
+                        stated(&tags::stem(path)).is_some() && player.tags.bad(path).is_none()
+                    })
+                    .collect(),
+            };
+            REVIEW_MARKS.with(|marks| marks.borrow_mut().clear());
+            // What is to sound from here on: the file that is playing if nothing of it has
+            // yet, and then every file that is due and has sound in it, but for one that
+            // the device has the first of already.
+            let peek = self.player.deck.audio.review_peek();
+            let mut to_sound: Vec<String> = Vec::new();
+            if self.player.deck.loaded.is_some()
+                && !self.sounded.contains(&peek.current)
+                && self.holds(peek.current).is_some_and(|frames| frames > 0)
+            {
+                let (path, _) = self.asked(peek.current).expect("asked for");
+                to_sound.push(tags::stem(&path).into_owned());
+            }
+            for (nth, &at) in due.iter().enumerate() {
+                let path = self.player.list.get(at).expect("in the list");
+                let name = tags::stem(path).into_owned();
+                let has_begun = nth == 0 && peek.leaving && self.sounded.contains(&peek.current);
+                if actual(&name) > 0 && !has_begun {
+                    to_sound.push(name);
+                }
+            }
+            let sounded_before = self.sounded.len();
+            for _ in 0..20_000 {
+                if self.player.deck.loaded.is_none() {
+                    break;
+                }
+                self.decoders();
+                self.device();
+                self.round(what);
+            }
+            let names = |places: &[usize]| -> Vec<String> {
+                let paths = places.iter().filter_map(|&at| self.player.list.get(at));
+                paths.map(|path| tags::stem(path).into_owned()).collect()
+            };
+            let came: Vec<String> = REVIEW_MARKS.with(|marks| {
+                let marks = marks.borrow();
+                marks.iter().map(|path| tags::stem(path).into_owned()).collect()
+            });
+            assert!(
+                self.player.deck.loaded.is_none(),
+                "{what}: it never ends: {:?}, {:?} came of {:?}",
+                self.player.deck.audio.review_peek(),
+                came,
+                names(&due),
+            );
+            assert_eq!(came, names(&due), "{what}: not what was to come");
+            let sounded: Vec<String> = self.sounded[sounded_before..]
+                .iter()
+                .map(|&generation| {
+                    let (path, _) = self.asked(generation).expect("asked for");
+                    tags::stem(&path).into_owned()
+                })
+                .collect();
+            assert_eq!(sounded, to_sound, "{what}: not what was to sound, each file once");
+            let peek = self.player.deck.audio.review_peek();
+            assert!(!peek.leaving && peek.next.is_none(), "{what}: {peek:?}");
+            assert!(matches!(self.player.deck.lined_up, LinedUp::Nothing), "{what}");
+        }
+    }
+
+    fn name(rng: &mut Rng, names: &mut usize) -> PathBuf {
+        *names += 1;
+        let kind = KINDS[rng.below(KINDS.len())];
+        PathBuf::from(format!("/m/{kind}{names}.mp3"))
+    }
+
+    fn run(seed: u64, loud: bool) -> (usize, usize, usize) {
+        let mut rig = Rig::new(seed, loud);
+        let steps = 100 + rig.rng.below(400);
+        rig.check(&format!("seed {seed} at the start"));
+        for step in 0..steps {
+            if loud {
+                eprintln!("step {step}");
+            }
+            rig.step(&format!("seed {seed} step {step}"));
+        }
+        if loud {
+            eprintln!("playing out");
+        }
+        rig.play_out(&format!("seed {seed} playing out"));
+        (rig.between, rig.keys_between, rig.went)
+    }
+
+    #[test]
+    fn review_what_shows_is_what_sounds_whatever_is_pressed() {
+        let env = |name: &str, or: u64| {
+            let set = std::env::var(name).ok();
+            set.and_then(|n| n.parse().ok()).unwrap_or(or)
+        };
+        let (first, seeds) = (env("REVIEW_FIRST", 1), env("REVIEW_SEEDS", 200));
+        if env("REVIEW_LOUD", 0) > 0 {
+            run(first, true);
+            return;
+        }
+        let mut totals = (0, 0, 0);
+        for seed in first..first + seeds {
+            let caught = std::panic::catch_unwind(|| run(seed, false));
+            match caught {
+                Ok((between, keys, went)) => {
+                    totals = (totals.0 + between, totals.1 + keys, totals.2 + went);
+                }
+                Err(_) => panic!("seed {seed} failed: REVIEW_FIRST={seed} REVIEW_LOUD=1 shows it"),
+            }
+        }
+        println!(
+            "seeds {first}..{}: {} steps began between the sound going over and the player, \
+             {} keys were pressed then, the player went over {} times",
+            first + seeds,
+            totals.0,
+            totals.1,
+            totals.2
+        );
     }
 }
