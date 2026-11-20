@@ -3,6 +3,7 @@
 
 mod bars;
 mod bars3d;
+mod burst;
 mod fall;
 mod fire;
 mod plasma;
@@ -51,6 +52,7 @@ pub fn all() -> Vec<Box<dyn Effect>> {
         Box::new(plasma::Plasma::default()),
         Box::new(tunnel::Tunnel::default()),
         Box::new(ridges::Ridges::default()),
+        Box::new(burst::Burst::default()),
     ]
 }
 
