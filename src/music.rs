@@ -217,6 +217,9 @@ struct Deck {
     volume: u8,
     loaded: Option<Loaded>,
     lined_up: LinedUp,
+    /// Where in the loaded file the sound that is playing was started, in seconds: at
+    /// nought, or further in after a seek.
+    began_at: f64,
 }
 
 impl Deck {
@@ -227,6 +230,7 @@ impl Deck {
         self.audio.play(path, at)?;
         self.clock.seek(at);
         self.analyzer.reset();
+        self.began_at = at;
         self.loaded = Some(Loaded {
             path: path.to_path_buf(),
             title,
@@ -267,6 +271,7 @@ impl Deck {
         if self.audio.play(&loaded.path, to).is_ok() {
             self.clock.seek(to);
             self.analyzer.reset();
+            self.began_at = to;
         }
     }
 
@@ -314,6 +319,7 @@ impl Deck {
         match std::mem::replace(&mut self.lined_up, LinedUp::Nothing) {
             LinedUp::File(next) => {
                 self.loaded = Some(next);
+                self.began_at = 0.0;
                 true
             }
             _ => false,
@@ -1050,10 +1056,15 @@ impl Player {
         self.stop();
     }
 
-    /// The file that is playing turned out to have no sound that can be decoded, whatever
-    /// its tags said. Say so, remember it, and go on.
+    /// The decoder had nothing to give of the file that is playing. Started at its
+    /// beginning, the file has no sound that can be decoded, whatever its tags said: say
+    /// so, remember it, and go on. Started further in, it may only have been started past
+    /// its end, which a seek can do in a file that does not say how long it is, or says it
+    /// wrong. Then the file is over, and nothing is held against it.
     fn give_up_on_playing(&mut self) {
-        if let Some(loaded) = &self.deck.loaded {
+        if self.deck.began_at == 0.0
+            && let Some(loaded) = &self.deck.loaded
+        {
             let path = loaded.path.clone();
             let reason = Failure::NoSound.to_string();
             self.tags.set_bad(&path, reason.clone());
@@ -1617,6 +1628,7 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
         volume: options.volume,
         loaded: None,
         lined_up: LinedUp::Nothing,
+        began_at: 0.0,
     };
     notes.extend(start.said.iter().cloned());
     let places = Places::from_env();
@@ -1895,6 +1907,7 @@ mod tests {
             volume: 100,
             loaded: None,
             lined_up: LinedUp::Nothing,
+            began_at: 0.0,
         };
         let tracks = names
             .iter()
@@ -2367,6 +2380,43 @@ mod tests {
         // Another file starts with a clean sheet.
         player.play(1);
         assert!(matches!(player.deck.lined_up, LinedUp::Nothing));
+    }
+
+    #[test]
+    fn a_seek_past_the_end_of_a_file_ends_it_and_is_not_held_against_it() {
+        let mut player = player(&["endless", "b"]);
+        player.play(0);
+        // The file does not say how long it is, so nothing keeps a seek from landing past
+        // its end, where the decoder has nothing to give.
+        player.deck.seek_by(500.0);
+        player.give_up_on_playing();
+        assert_eq!(loaded(&player), Some("B"));
+        assert_eq!(player.tags.bad(Path::new("/m/endless.mp3")), None);
+        assert_eq!(player.skipped, 0);
+        assert!(player.notes.is_empty());
+
+        // It plays again. And a file that gives nothing from its very start is still
+        // found out.
+        player.previous();
+        assert_eq!(loaded(&player), Some("ENDLESS"));
+        player.give_up_on_playing();
+        let reason = "ffmpeg found no sound to decode";
+        assert_eq!(player.tags.bad(Path::new("/m/endless.mp3")), Some(reason));
+        assert_eq!(player.skipped, 1);
+    }
+
+    #[test]
+    fn a_file_that_followed_another_with_no_gap_began_at_its_start() {
+        let mut player = near_the_end(&["a", "b", "c"]);
+        // The first file was sought in. The one that follows it was not.
+        player.deck.seek_by(1.0);
+        player.follow();
+        assert_eq!(lined_up(&player), Some("B"));
+        player.deck.audio.hand_over(100.0);
+        player.deck.clock.seek(100.5);
+        player.follow();
+        assert_eq!(loaded(&player), Some("B"));
+        assert_eq!(player.deck.began_at, 0.0);
     }
 
     /// A player whose home folder is `scratch`, with music in it to find.
