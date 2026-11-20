@@ -1,0 +1,340 @@
+//! What the music player shows as text: the playlist, and the bar with the title and the time.
+//!
+//! Everything here draws from what it is handed and decides nothing.
+
+use std::path::PathBuf;
+
+use crate::playlist::Scroll;
+use crate::tags::Tags;
+use crate::term::{self, PanelId, Rgb8, Term};
+
+/// What is behind the text.
+pub const GROUND: Rgb8 = [0, 0, 0];
+
+const TITLE: Rgb8 = [240, 240, 245];
+const DETAIL: Rgb8 = [165, 165, 190];
+const DIM: Rgb8 = [95, 95, 120];
+const PLAYED: Rgb8 = [255, 70, 150];
+/// What is behind the line the cursor is on.
+const CURSOR: Rgb8 = [44, 44, 74];
+/// A file that cannot be played.
+const BAD: Rgb8 = [160, 95, 105];
+
+/// A length of time as minutes and seconds, with hours when there are any.
+pub fn clock_text(seconds: f64) -> String {
+    let seconds = seconds.max(0.0) as u64;
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+/// Which lines of the terminal hold what, on a screen with a list on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Frame {
+    /// The line of the heading. A rule goes on the line under it.
+    pub heading: Option<u32>,
+    /// The first line of the list, and how many lines it has.
+    pub list: (u32, u32),
+    /// The line that says what the keys do, and what has just happened.
+    pub note: Option<u32>,
+    /// Whether the bar with the title and the time has room. It takes the last two lines.
+    pub bar: bool,
+}
+
+impl Frame {
+    /// Share out a terminal of `rows` lines. The list is the last to give up its room: a
+    /// small terminal loses the heading first, then the note, then the bar.
+    pub fn of(rows: u32) -> Self {
+        let bar = rows >= 3;
+        let under = if bar { 2 } else { 0 };
+        let note = (rows >= 5).then(|| rows - under - 1);
+        let heading = (rows >= 8).then_some(0);
+        let top = if heading.is_some() { 2 } else { 0 };
+        let end = rows - under - u32::from(note.is_some());
+        Self {
+            heading,
+            list: (top, end.saturating_sub(top)),
+            note,
+            bar,
+        }
+    }
+}
+
+/// One line of the screen as it is written. Text goes on from the left, as far as where the
+/// text at the right edge begins.
+struct Line<'a> {
+    term: &'a mut Term,
+    y: u32,
+    /// The column the next text from the left goes at, and the one it has to stop before.
+    x: u32,
+    end: u32,
+    ground: Rgb8,
+}
+
+impl<'a> Line<'a> {
+    /// Start a line, with `ground` behind all of it.
+    fn new(term: &'a mut Term, y: u32, ground: Rgb8) -> Self {
+        let (cols, _) = term.size();
+        if ground != GROUND {
+            term.text(0, y, &" ".repeat(cols as usize), ground, ground);
+        }
+        Self {
+            term,
+            y,
+            x: 0,
+            end: cols,
+            ground,
+        }
+    }
+
+    /// Put text at the right edge, or left of what is there already. It is kept whole while
+    /// there is room, and text from the left stops short of it.
+    fn right(&mut self, text: &str, colour: Rgb8) {
+        let width = term::columns(text) as u32;
+        let at = self.end.saturating_sub(width).max(self.x);
+        let shown = term::fit(text, (self.end - at) as usize);
+        self.term.text(at, self.y, &shown, colour, self.ground);
+        self.end = at;
+    }
+
+    /// Put text after what is there already, cut short if there is not the room for it.
+    fn put(&mut self, text: &str, colour: Rgb8) {
+        let shown = term::fit(text, (self.end - self.x) as usize);
+        let taken = self.term.text(self.x, self.y, &shown, colour, self.ground);
+        self.x = (self.x + taken).min(self.end);
+    }
+}
+
+/// Draw the heading: the name of the program, `left` after it, and `right` at the right edge.
+pub fn draw_heading(term: &mut Term, frame: &Frame, left: &str, right: &str) {
+    let Some(y) = frame.heading else {
+        return;
+    };
+    let (cols, _) = term.size();
+    let mut line = Line::new(term, y, GROUND);
+    line.right(&format!("  {right} "), DETAIL);
+    line.put(" demors  ", PLAYED);
+    line.put(left, TITLE);
+    term.text(0, y + 1, &"─".repeat(cols as usize), DIM, GROUND);
+}
+
+/// What goes on the note line.
+pub enum Note<'a> {
+    /// What the keys do: each key, and what it does.
+    Keys(&'a [(&'a str, &'a str)]),
+    /// Something that has just happened.
+    News(&'a str),
+}
+
+/// Draw the note line.
+pub fn draw_note(term: &mut Term, frame: &Frame, note: &Note) {
+    let Some(y) = frame.note else {
+        return;
+    };
+    let mut line = Line::new(term, y, GROUND);
+    match note {
+        Note::Keys(keys) => {
+            for (key, does) in *keys {
+                line.put(&format!(" {key}"), DETAIL);
+                line.put(&format!(" {does}  "), DIM);
+            }
+        }
+        Note::News(news) => line.put(&format!(" {news}"), TITLE),
+    }
+}
+
+/// The playlist as it is to be shown.
+pub struct List<'a> {
+    pub tracks: &'a [PathBuf],
+    pub tags: &'a Tags,
+    /// The place in the list of the file that is playing, and whether it is paused.
+    pub playing: Option<usize>,
+    pub paused: bool,
+    pub scroll: Scroll,
+    /// What to say in place of the list when it is empty.
+    pub empty: &'a [&'a str],
+}
+
+/// Draw the part of the playlist that is on screen: a line for each file, with its place in
+/// the list, its title and its length.
+pub fn draw_list(term: &mut Term, frame: &Frame, list: &List) {
+    let (first, height) = frame.list;
+    let (cols, _) = term.size();
+    if list.tracks.is_empty() {
+        draw_centred(term, frame, list.empty);
+        return;
+    }
+    let digits = list.tracks.len().to_string().len();
+    for row in 0..height {
+        let index = list.scroll.top + row as usize;
+        let Some(path) = list.tracks.get(index) else {
+            break;
+        };
+        let on_cursor = index == list.scroll.cursor;
+        let playing = list.playing == Some(index);
+        let bad = list.tags.bad(path);
+        let (colour, lesser) = match (playing, bad.is_some(), on_cursor) {
+            (true, _, _) => (PLAYED, PLAYED),
+            (_, true, _) => (BAD, BAD),
+            (_, _, true) => (TITLE, DETAIL),
+            _ => (DETAIL, DIM),
+        };
+        let ground = if on_cursor { CURSOR } else { GROUND };
+        let mut line = Line::new(term, first + row, ground);
+        // Why a file cannot be played stands where its length would. It may be long, and
+        // the name of the file matters more.
+        let right = match (bad, list.tags.duration(path)) {
+            (Some(reason), _) => format!("  {} ", term::fit(reason, cols as usize / 2)),
+            (None, Some(duration)) => format!("  {} ", clock_text(duration)),
+            (None, None) => " ".into(),
+        };
+        line.right(&right, lesser);
+        let mark = match (playing, list.paused) {
+            (true, false) => '▶',
+            (true, true) => '‖',
+            (false, _) => ' ',
+        };
+        line.put(&format!(" {mark} {:>digits$}  ", index + 1), lesser);
+        line.put(&list.tags.title(path), colour);
+    }
+}
+
+/// Write `lines` in the middle of where the list goes.
+fn draw_centred(term: &mut Term, frame: &Frame, lines: &[&str]) {
+    let (first, height) = frame.list;
+    let (cols, _) = term.size();
+    let lines = &lines[..lines.len().min(height as usize)];
+    let top = first + (height - lines.len() as u32) / 2;
+    for (row, text) in lines.iter().enumerate() {
+        let shown = term::fit(text, cols as usize);
+        let x = (cols as usize - term::columns(&shown).min(cols as usize)) / 2;
+        let colour = if row == 0 { DETAIL } else { DIM };
+        term.text(x as u32, top + row as u32, &shown, colour, GROUND);
+    }
+}
+
+/// What the bar shows.
+pub struct Bar<'a> {
+    /// What is playing. `None` when nothing is.
+    pub title: Option<&'a str>,
+    pub paused: bool,
+    /// How far into the file the sound is, in seconds, and how long the file is.
+    pub position: f64,
+    pub duration: Option<f64>,
+    /// What comes after the time: the volume and the like.
+    pub details: &'a str,
+}
+
+/// Draw the bar on the last two lines: a line showing how far through the file the sound is,
+/// and under it the title and the details.
+pub fn draw_bar(term: &mut Term, panel: PanelId, bar: &Bar) {
+    let (cols, rows) = term.size();
+    if rows < 2 {
+        term.hide_panel(panel);
+        return;
+    }
+    term.place_panel(panel, 0, rows - 2, cols, 2);
+
+    let played = bar.duration.map_or(0.0, |duration| bar.position / duration);
+    let played = ((played * f64::from(cols)).round() as usize).min(cols as usize);
+    term.panel_text(panel, 0, 0, &"━".repeat(played), PLAYED);
+    let to_play = cols as usize - played;
+    term.panel_text(panel, played as u32, 0, &"─".repeat(to_play), DIM);
+
+    let mut details = String::from("   ");
+    if bar.title.is_some() {
+        details += &clock_text(bar.position);
+        if let Some(duration) = bar.duration {
+            details += &format!(" / {}", clock_text(duration));
+        }
+        details += "   ";
+    }
+    details += bar.details;
+    details.push(' ');
+    let details = term::fit(&details, cols as usize);
+    let width = term::columns(&details) as u32;
+    term.panel_text(panel, cols - width.min(cols), 1, &details, DETAIL);
+
+    let (state, title, colour) = match bar.title {
+        Some(title) if bar.paused => ("‖", title, TITLE),
+        Some(title) => ("▶", title, TITLE),
+        None => ("■", "nothing is playing", DETAIL),
+    };
+    // The details are kept whole, and the title gets what is left.
+    let room = (cols.saturating_sub(width) as usize).saturating_sub(1);
+    let title = term::fit(&format!("{state} {title}"), room);
+    term.panel_text(panel, 1, 1, &title, colour);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_read_as_minutes_and_seconds() {
+        assert_eq!(clock_text(0.0), "0:00");
+        assert_eq!(clock_text(65.9), "1:05");
+        assert_eq!(clock_text(600.0), "10:00");
+        assert_eq!(clock_text(3725.0), "1:02:05");
+        assert_eq!(clock_text(-3.0), "0:00");
+    }
+
+    #[test]
+    fn a_full_terminal_has_a_heading_a_list_a_note_and_the_bar() {
+        let frame = Frame::of(50);
+        assert_eq!(
+            frame,
+            Frame {
+                heading: Some(0),
+                list: (2, 45),
+                note: Some(47),
+                bar: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_small_terminal_gives_the_list_what_room_there_is() {
+        // The heading goes first.
+        let frame = Frame::of(7);
+        assert_eq!(frame.heading, None);
+        assert_eq!((frame.list, frame.note, frame.bar), ((0, 4), Some(4), true));
+        // Then the note.
+        let frame = Frame::of(4);
+        assert_eq!((frame.list, frame.note, frame.bar), ((0, 2), None, true));
+        // Then the bar.
+        let frame = Frame::of(2);
+        assert_eq!((frame.list, frame.note, frame.bar), ((0, 2), None, false));
+        let frame = Frame::of(0);
+        assert_eq!((frame.list, frame.note, frame.bar), ((0, 0), None, false));
+    }
+
+    #[test]
+    fn no_two_parts_of_the_screen_share_a_line() {
+        for rows in 0..60 {
+            let frame = Frame::of(rows);
+            let mut used = vec![0; rows as usize];
+            if let Some(heading) = frame.heading {
+                used[heading as usize] += 1;
+                used[heading as usize + 1] += 1;
+            }
+            for line in frame.list.0..frame.list.0 + frame.list.1 {
+                used[line as usize] += 1;
+            }
+            if let Some(note) = frame.note {
+                used[note as usize] += 1;
+            }
+            if frame.bar {
+                used[rows as usize - 2] += 1;
+                used[rows as usize - 1] += 1;
+            }
+            assert!(
+                used.iter().all(|&times| times == 1),
+                "{rows} lines: {used:?}"
+            );
+        }
+    }
+}

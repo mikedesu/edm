@@ -1,5 +1,7 @@
-//! Music, with a visual that moves to it filling the terminal.
+//! The music player: a playlist, the sound of the file that is playing, and a visual that
+//! moves to the sound when one is asked for.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -10,8 +12,10 @@ use crate::audio::{Audio, Failure};
 use crate::canvas::Canvas;
 use crate::clock::Clock;
 use crate::effects::{self, Scene};
-use crate::media;
-use crate::term::{Blitter, Key, PanelId, Rgb8, Term};
+use crate::playlist::{Playlist, Scroll};
+use crate::tags::{self, Tag, Tags};
+use crate::term::{Blitter, Key, PanelId, Term};
+use crate::views::{self, Bar, Frame, Note};
 use crate::{DEFAULT_CELL_PX, IDLE_POLL, Options, Result};
 
 /// Pictures drawn each second, unless `--fps` asks for fewer.
@@ -26,8 +30,29 @@ const VOLUME_STEP: u8 = 5;
 /// its start, it goes to the file before.
 const RESTART_AFTER: f64 = 3.0;
 
-/// How long the bar at the bottom stays up after a key or a new file.
+/// How long the bar at the bottom stays up over a visual after a key or a new file.
 const BAR_LINGER: Duration = Duration::from_secs(4);
+
+/// How long word of what has just happened stays on the note line.
+const NEWS_LINGER: Duration = Duration::from_secs(5);
+
+/// How often the playlist is drawn again while a file plays, so that the time moves on.
+const LIST_PERIOD: Duration = Duration::from_millis(100);
+
+/// The most files that the report at the end names as skipped. The rest are counted.
+const SKIPS_NAMED: usize = 12;
+
+/// What the keys do while the playlist is showing, for the note line.
+const LIST_KEYS: &[(&str, &str)] = &[
+    ("enter", "play"),
+    ("space", "pause"),
+    ("tab", "visual"),
+    ("- +", "volume"),
+    ("q", "quit"),
+];
+
+/// What to say where the playlist would be when there is nothing in it.
+const EMPTY_LIST: &[&str] = &["The playlist is empty."];
 
 /// How far past the sound being heard the analysis looks, in seconds. A spectrum is taken
 /// from a stretch of sound and tells most about the middle of it, and a picture takes a
@@ -47,96 +72,77 @@ const PACE_PERIOD: Duration = Duration::from_millis(500);
 const AUTO_EVERY: f32 = 20.0;
 const AUTO_WAIT: f32 = 2.0;
 
-const TITLE: Rgb8 = [240, 240, 245];
-const DETAIL: Rgb8 = [165, 165, 190];
-const PLAYED: Rgb8 = [255, 70, 150];
-const TO_PLAY: Rgb8 = [95, 95, 120];
-
-/// The file that is playing, and what plays it.
-struct Deck<'a> {
-    files: &'a [PathBuf],
-    index: usize,
+/// The file that is loaded.
+struct Loaded {
+    path: PathBuf,
     title: String,
     duration: Option<f64>,
+}
+
+/// What plays a file: the sound output, the clock that follows it, and the analysis of what
+/// is heard.
+struct Deck {
     audio: Audio,
     clock: Clock,
     analyzer: Analyzer,
     paused: bool,
     volume: u8,
-    /// Which of the files have begun to play at some point.
-    heard: Vec<bool>,
-    notes: Vec<String>,
+    loaded: Option<Loaded>,
 }
 
-impl Deck<'_> {
-    /// Start file `index` at `at` seconds. If that fails the reason is noted, and what was
-    /// playing goes on.
-    fn start(&mut self, index: usize, at: f64) -> bool {
-        let path = &self.files[index];
-        let begun = media::probe(path).and_then(|info| {
-            if !info.has_audio {
-                return Err("there is no sound in it".into());
-            }
-            self.audio.play(path, at)?;
-            Ok(info)
+impl Deck {
+    /// Start the file at `path` at `at` seconds, in place of what was playing.
+    fn load(&mut self, path: &Path, title: String, duration: Option<f64>, at: f64) -> Result<()> {
+        self.audio.play(path, at)?;
+        self.clock.seek(at);
+        self.analyzer.reset();
+        self.loaded = Some(Loaded {
+            path: path.to_path_buf(),
+            title,
+            duration,
         });
-        match begun {
-            Ok(info) => {
-                self.index = index;
-                self.title = info.title.unwrap_or_else(|| stem(path));
-                self.duration = info.duration;
-                self.clock.seek(at);
-                self.analyzer.reset();
-                self.heard[index] = true;
-                true
-            }
-            Err(e) => {
-                // ffprobe's own complaint starts with the name of the file already.
-                let (name, reason) = (path.display().to_string(), e.to_string());
-                let reason = reason.strip_prefix(&format!("{name}: ")).unwrap_or(&reason);
-                self.notes.push(format!("skipped {name}: {reason}"));
-                false
-            }
-        }
+        Ok(())
     }
 
-    /// Start the nearest file that will play, trying `from` first and going on `step` files
-    /// at a time. Only `from` itself starts at `at` seconds. Returns `false` when no file that
-    /// way will play.
-    fn start_from(&mut self, from: isize, step: isize, mut at: f64) -> bool {
-        let mut index = from;
-        while (0..self.files.len() as isize).contains(&index) {
-            if self.start(index as usize, at) {
-                return true;
-            }
-            index += step;
-            at = 0.0;
-        }
-        false
+    /// Stop the sound and forget the file. A pause ends with it: there is nothing to hold.
+    fn unload(&mut self) {
+        self.audio.stop();
+        self.analyzer.reset();
+        self.loaded = None;
+        self.set_paused(false);
     }
 
     /// Where in the file the sound is, in seconds.
     fn position(&self) -> f64 {
+        let Some(loaded) = &self.loaded else {
+            return 0.0;
+        };
         let position = self.clock.now().unwrap_or(0.0).max(0.0);
-        self.duration.map_or(position, |end| position.min(end))
+        loaded.duration.map_or(position, |end| position.min(end))
     }
 
     fn seek_by(&mut self, seconds: f64) {
+        let Some(loaded) = &self.loaded else {
+            return;
+        };
         // Not into the very end of the file: that would be the next file, by a slow route.
-        let last = self
+        let last = loaded
             .duration
             .map_or(f64::INFINITY, |end| (end - 1.0).max(0.0));
         let to = (self.position() + seconds).clamp(0.0, last);
-        if self.audio.play(&self.files[self.index], to).is_ok() {
+        if self.audio.play(&loaded.path, to).is_ok() {
             self.clock.seek(to);
             self.analyzer.reset();
         }
     }
 
-    fn toggle_pause(&mut self) {
-        self.paused = !self.paused;
-        self.audio.set_paused(self.paused);
-        if self.paused {
+    fn set_paused(&mut self, paused: bool) {
+        if paused == self.paused {
+            return;
+        }
+        self.paused = paused;
+        self.audio.set_paused(paused);
+        if paused {
             self.clock.pause();
         } else {
             self.clock.resume();
@@ -152,76 +158,285 @@ impl Deck<'_> {
         self.audio.set_volume(self.volume);
     }
 
-    /// Go to the next file that will play. Returns `false` at the end of the list.
+    /// What the bar says of the file that is loaded. `details` come after the time.
+    fn bar<'a>(&'a self, details: &'a str) -> Bar<'a> {
+        Bar {
+            title: self.loaded.as_ref().map(|loaded| loaded.title.as_str()),
+            paused: self.paused,
+            position: self.position(),
+            duration: self.loaded.as_ref().and_then(|loaded| loaded.duration),
+            details,
+        }
+    }
+}
+
+/// The playlist, and what plays the files in it.
+struct Player {
+    deck: Deck,
+    list: Playlist,
+    tags: Tags,
+    /// Where the cursor is in the playlist.
+    scroll: Scroll,
+    /// Lines of the playlist that fit on screen, as of the last time it was drawn.
+    page: usize,
+    /// The files that have begun to play at some time.
+    heard: HashSet<PathBuf>,
+    /// Files that would not play.
+    skipped: usize,
+    /// What went wrong, for the report at the end.
+    notes: Vec<String>,
+    /// What has just happened, to show until the time given.
+    news: Option<(String, Instant)>,
+    /// Something on screen is out of date: another file plays, or none does.
+    changed: bool,
+}
+
+impl Player {
+    fn new(deck: Deck, mut tags: Tags, tracks: Vec<PathBuf>, notes: Vec<String>) -> Self {
+        tags.want(tracks.iter().map(PathBuf::as_path));
+        Self {
+            deck,
+            list: Playlist::new(tracks),
+            tags,
+            scroll: Scroll::default(),
+            page: 0,
+            heard: HashSet::new(),
+            skipped: 0,
+            notes,
+            news: None,
+            changed: true,
+        }
+    }
+
+    /// Start the file at place `index` of the playlist at `at` seconds. If it will not play,
+    /// that is said and noted, and what was playing goes on.
+    fn start(&mut self, index: usize, at: f64) -> bool {
+        let Some(path) = self.list.get(index).map(Path::to_path_buf) else {
+            return false;
+        };
+        // The tags are nearly always in by now. If not, reading them here holds things up
+        // for a moment, once.
+        let begun = match self.tags.get_now(&path) {
+            Tag::Bad(reason) => Err(reason.clone()),
+            Tag::Sound { title, duration } => {
+                let title = title.clone();
+                let title = title.unwrap_or_else(|| tags::stem(&path).into_owned());
+                self.deck
+                    .load(&path, title, *duration, at)
+                    .map_err(|e| e.to_string())
+            }
+        };
+        match begun {
+            Ok(()) => {
+                // The cursor goes along with the file that is playing while it is on it.
+                let was = self.list.playing();
+                if was.is_none() || was == Some(self.scroll.cursor) {
+                    self.scroll.cursor = index;
+                }
+                self.list.set_playing(Some(index));
+                self.heard.insert(path);
+                self.changed = true;
+                true
+            }
+            Err(reason) => {
+                self.skip(&path, &reason);
+                false
+            }
+        }
+    }
+
+    /// Start the nearest file that will play, trying `from` first and going on `step` files
+    /// at a time. Only `from` itself starts at `at` seconds. Returns `false` when no file that
+    /// way will play.
+    fn start_from(&mut self, from: isize, step: isize, mut at: f64) -> bool {
+        let mut index = from;
+        while (0..self.list.len() as isize).contains(&index) {
+            if self.start(index as usize, at) {
+                return true;
+            }
+            index += step;
+            at = 0.0;
+        }
+        false
+    }
+
+    /// Say that the file at `path` would not play and why, and keep it for the report.
+    fn skip(&mut self, path: &Path, reason: &str) {
+        self.skipped += 1;
+        if self.skipped <= SKIPS_NAMED {
+            self.notes
+                .push(format!("skipped {}: {reason}", path.display()));
+        }
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        self.say(format!("cannot play {}: {reason}", name.to_string_lossy()));
+    }
+
+    /// Put word of what has just happened on the note line for a while.
+    fn say(&mut self, news: String) {
+        self.news = Some((news, Instant::now() + NEWS_LINGER));
+        self.changed = true;
+    }
+
+    /// Play the file at place `index` from its start, whatever was going on.
+    fn play(&mut self, index: usize) {
+        if self.start(index, 0.0) {
+            self.deck.set_paused(false);
+        }
+    }
+
+    /// Start the sound or stop it. With nothing loaded, the file under the cursor starts, or
+    /// the first one after it that will play.
+    fn toggle(&mut self) {
+        if self.deck.loaded.is_some() {
+            self.deck.set_paused(!self.deck.paused);
+        } else {
+            self.start_from(self.scroll.cursor as isize, 1, 0.0);
+        }
+    }
+
+    /// Go to the next file that will play. Returns `false` when there is none.
     fn next(&mut self) -> bool {
-        self.start_from(self.index as isize + 1, 1, 0.0)
+        match self.list.playing() {
+            Some(playing) => self.start_from(playing as isize + 1, 1, 0.0),
+            None => false,
+        }
     }
 
     /// Go back: to the start of this file from well into it, else to the file before.
     fn previous(&mut self) {
-        if self.position() < RESTART_AFTER && self.start_from(self.index as isize - 1, -1, 0.0) {
+        let Some(playing) = self.list.playing() else {
+            return;
+        };
+        if self.deck.position() < RESTART_AFTER && self.start_from(playing as isize - 1, -1, 0.0) {
             return;
         }
-        self.seek_by(f64::NEG_INFINITY);
+        self.deck.seek_by(f64::NEG_INFINITY);
+    }
+
+    /// The file that was playing is over: go on to the next, and stop if there is none.
+    fn go_on(&mut self) {
+        if self.next() {
+            return;
+        }
+        // The list has been played through. A cursor that came along with the playing goes
+        // back to the top, where the space bar starts it all again.
+        if self.list.playing() == Some(self.scroll.cursor) {
+            self.scroll.cursor = 0;
+        }
+        self.stop();
+    }
+
+    /// The file that is playing turned out to have no sound that can be decoded, whatever
+    /// its tags said. Say so, remember it, and go on.
+    fn give_up_on_playing(&mut self) {
+        if let Some(loaded) = &self.deck.loaded {
+            let path = loaded.path.clone();
+            let reason = Failure::NoSound.to_string();
+            self.tags.set_bad(&path, reason.clone());
+            self.skip(&path, &reason);
+        }
+        self.go_on();
+    }
+
+    fn stop(&mut self) {
+        self.deck.unload();
+        self.list.set_playing(None);
+        self.changed = true;
+    }
+
+    fn move_cursor(&mut self, by: isize) {
+        self.scroll.step(by, self.list.len());
+    }
+
+    /// Whether something on screen has gone out of date since this was last asked.
+    fn take_changed(&mut self) -> bool {
+        if let Some((_, until)) = self.news
+            && Instant::now() >= until
+        {
+            self.news = None;
+            self.changed = true;
+        }
+        std::mem::take(&mut self.changed)
+    }
+
+    /// How many files the playlist has, and how long it plays, once the length of every
+    /// file in it is known. Files that cannot be played count for no time.
+    fn summary(&self) -> String {
+        let tracks = self.list.tracks();
+        let mut summary = match tracks.len() {
+            0 => return String::new(),
+            1 => "1 file".to_string(),
+            count => format!("{count} files"),
+        };
+        let total: Option<f64> = tracks
+            .iter()
+            .map(|path| match self.tags.get(path) {
+                Some(Tag::Sound { duration, .. }) => *duration,
+                Some(Tag::Bad(_)) => Some(0.0),
+                None => None,
+            })
+            .sum();
+        if let Some(total) = total {
+            summary += &format!("   {}", views::clock_text(total));
+        }
+        summary
     }
 }
 
-/// The name of a file without its folder and extension.
-fn stem(path: &Path) -> String {
-    path.file_stem()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
-}
+/// Draw the playlist and everything around it.
+fn draw_playlist(term: &mut Term, bar: PanelId, player: &mut Player) {
+    let (_, rows) = term.size();
+    let frame = Frame::of(rows);
+    player.page = frame.list.1 as usize;
+    player.scroll.settle(player.list.len(), player.page);
+    // The files on screen are the ones whose tags are wanted soonest.
+    let on_screen = player.list.tracks().iter();
+    let on_screen = on_screen.skip(player.scroll.top).take(player.page);
+    player.tags.want_first(on_screen.map(PathBuf::as_path));
 
-/// A length of time as minutes and seconds, with hours when there are any.
-fn clock_text(seconds: f64) -> String {
-    let seconds = seconds.max(0.0) as u64;
-    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-    if hours > 0 {
-        format!("{hours}:{minutes:02}:{seconds:02}")
+    term.erase();
+    views::draw_heading(term, &frame, "playlist", &player.summary());
+    let list = views::List {
+        tracks: player.list.tracks(),
+        tags: &player.tags,
+        playing: player.list.playing(),
+        paused: player.deck.paused,
+        scroll: player.scroll,
+        empty: EMPTY_LIST,
+    };
+    views::draw_list(term, &frame, &list);
+    let note = match &player.news {
+        Some((news, _)) => Note::News(news),
+        None => Note::Keys(LIST_KEYS),
+    };
+    views::draw_note(term, &frame, &note);
+    if frame.bar {
+        let details = format!("vol {}", player.deck.volume);
+        views::draw_bar(term, bar, &player.deck.bar(&details));
     } else {
-        format!("{minutes}:{seconds:02}")
+        term.hide_panel(bar);
     }
 }
 
-/// The right-hand side of the bar: time, volume, visual, and place in the list.
-fn bar_details(deck: &Deck, effect: &str) -> String {
-    let mut details = clock_text(deck.position());
-    if let Some(duration) = deck.duration {
-        details += &format!(" / {}", clock_text(duration));
-    }
-    details += &format!("   vol {}   {effect}", deck.volume);
-    if deck.files.len() > 1 {
-        details += &format!("   {}/{}", deck.index + 1, deck.files.len());
+/// What comes after the time in the bar while a visual shows: the volume, the visual, and
+/// the place in the playlist of the file that is playing.
+fn visual_details(player: &Player, visual: &str) -> String {
+    let mut details = format!("vol {}   {visual}", player.deck.volume);
+    if let Some(playing) = player.list.playing()
+        && player.list.len() > 1
+    {
+        details += &format!("   {}/{}", playing + 1, player.list.len());
     }
     details
 }
 
-/// Draw the bar: a line showing how far through the file the sound is, and under it the title
-/// and the details.
-fn draw_bar(term: &mut Term, bar: PanelId, deck: &Deck, effect: &str) {
-    let (cols, rows) = term.size();
-    if rows < 2 {
-        term.hide_panel(bar);
-        return;
-    }
-    term.place_panel(bar, 0, rows - 2, cols, 2);
-
-    let played = deck
-        .duration
-        .map_or(0.0, |duration| deck.position() / duration);
-    let played = (played * f64::from(cols)).round() as usize;
-    term.panel_text(bar, 0, 0, &"━".repeat(played.min(cols as usize)), PLAYED);
-    let to_play = (cols as usize).saturating_sub(played);
-    term.panel_text(bar, played as u32, 0, &"─".repeat(to_play), TO_PLAY);
-
-    let state = if deck.paused { "‖" } else { "▶" };
-    term.panel_text(bar, 1, 1, &format!("{state} {}", deck.title), TITLE);
-    // The details go on last, over the end of a title too long for the bar.
-    let details = format!("   {} ", bar_details(deck, effect));
-    let width = details.chars().count() as u32;
-    term.panel_text(bar, cols.saturating_sub(width), 1, &details, DETAIL);
+/// What fills the terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Screen {
+    /// The playlist.
+    List,
+    /// A visual that moves to the sound.
+    Visual,
 }
 
 /// Changes the visual by itself. Each one is shown for a time, and the change is then held
@@ -351,10 +566,20 @@ impl Pace {
     }
 }
 
+/// A count of things with the word for them: "1 file", "3 files".
+fn count_of(count: usize, what: &str) -> String {
+    match count {
+        0 => format!("no {what}s"),
+        1 => format!("1 {what}"),
+        _ => format!("{count} {what}s"),
+    }
+}
+
 /// What happened, printed once the terminal is restored.
 pub struct Report {
-    files: usize,
+    /// Files that began to play.
     started: usize,
+    /// Pictures of a visual that were drawn, and the time they were drawn in.
     frames: u64,
     playing: Duration,
     draw_total: Duration,
@@ -368,35 +593,33 @@ pub struct Report {
 
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let rate = if self.playing.is_zero() {
-            0.0
+        write!(f, "demors: played {}", count_of(self.started, "file"))?;
+        // How fast pictures were drawn says something only if a visual was shown.
+        if self.frames > 0 {
+            let rate = if self.playing.is_zero() {
+                0.0
+            } else {
+                self.frames as f64 / self.playing.as_secs_f64()
+            };
+            writeln!(f, ", {} pictures at {rate:.1} a second", self.frames)?;
+            writeln!(
+                f,
+                "  {} glyphs: {}x{} sub-pixels in {}x{} cells",
+                self.blitter.name(),
+                self.picture.0,
+                self.picture.1,
+                self.terminal.0,
+                self.terminal.1,
+            )?;
+            writeln!(
+                f,
+                "  draw {:.1} ms average, {:.1} ms worst",
+                self.draw_total.as_secs_f64() * 1e3 / self.frames as f64,
+                self.draw_worst.as_secs_f64() * 1e3
+            )?;
         } else {
-            self.frames as f64 / self.playing.as_secs_f64()
-        };
-        let draw_average = if self.frames > 0 {
-            self.draw_total.as_secs_f64() * 1e3 / self.frames as f64
-        } else {
-            0.0
-        };
-        writeln!(
-            f,
-            "demors: played {} of {} files, {} pictures at {rate:.1} a second",
-            self.started, self.files, self.frames
-        )?;
-        writeln!(
-            f,
-            "  {} glyphs: {}x{} sub-pixels in {}x{} cells",
-            self.blitter.name(),
-            self.picture.0,
-            self.picture.1,
-            self.terminal.0,
-            self.terminal.1,
-        )?;
-        writeln!(
-            f,
-            "  draw {draw_average:.1} ms average, {:.1} ms worst",
-            self.draw_worst.as_secs_f64() * 1e3
-        )?;
+            writeln!(f)?;
+        }
         writeln!(f, "  sound: {}", self.sound)?;
         self.notes
             .iter()
@@ -404,9 +627,9 @@ impl fmt::Display for Report {
     }
 }
 
-/// Play the files of `options` in turn, each with a visual. `notes` are added to and end up
-/// in the report.
-pub fn run(options: &Options, mut notes: Vec<String>) -> Result<Report> {
+/// Run the music player on a playlist of `tracks`, which may be empty. The first of them
+/// that will play starts at once. `notes` are added to and end up in the report.
+pub fn run(options: &Options, tracks: Vec<PathBuf>, mut notes: Vec<String>) -> Result<Report> {
     // The sound device is opened before the terminal is taken over, so that anything the
     // sound libraries print lands on an ordinary screen.
     let clock = Clock::new();
@@ -421,6 +644,7 @@ pub fn run(options: &Options, mut notes: Vec<String>) -> Result<Report> {
     audio.set_volume(options.volume);
 
     let mut term = Term::new()?;
+    term.set_backdrop(views::GROUND);
     let blitter = crate::choose_blitter(&mut term, options.blitter, &mut notes);
     let bar = term.add_panel()?;
     let mut effects = effects::all();
@@ -434,24 +658,24 @@ pub fn run(options: &Options, mut notes: Vec<String>) -> Result<Report> {
         .duration_since(UNIX_EPOCH)
         .map_or(0x9E37_79B9, |since| since.subsec_nanos());
     let mut auto = Auto::new(options.auto, seed);
+    // The playlist is what the player shows. A visual shows from the start only when the
+    // command line asked for one.
+    let mut screen = if options.effect.is_some() || options.auto.is_some() {
+        Screen::Visual
+    } else {
+        Screen::List
+    };
 
-    let mut deck = Deck {
-        files: &options.paths,
-        index: 0,
-        title: String::new(),
-        duration: None,
+    let deck = Deck {
         analyzer: Analyzer::new(audio.rate()),
         audio,
         clock,
         paused: false,
         volume: options.volume,
-        heard: vec![false; options.paths.len()],
-        notes,
+        loaded: None,
     };
-    if !deck.start_from(0, 1, options.start) {
-        drop(term);
-        return Err(format!("nothing could be played: {}", deck.notes.join("; ")).into());
-    }
+    let mut player = Player::new(deck, Tags::new(), tracks, notes);
+    player.start_from(0, 1, options.start);
 
     let (sub_x, sub_y) = blitter.subpixels();
     let fresh_canvas = |term: &Term| {
@@ -464,7 +688,7 @@ pub fn run(options: &Options, mut notes: Vec<String>) -> Result<Report> {
     };
     let mut canvas = fresh_canvas(&term);
     let mut rgba = vec![0u8; canvas.pixels().len() * 4];
-    let mut sound_window = vec![0.0f32; deck.analyzer.input_len()];
+    let mut sound_window = vec![0.0f32; player.deck.analyzer.input_len()];
 
     let period = Duration::from_secs_f64(1.0 / options.fps_cap.unwrap_or(DEFAULT_FPS));
     let mut pace = Pace::new();
@@ -472,8 +696,9 @@ pub fn run(options: &Options, mut notes: Vec<String>) -> Result<Report> {
     let mut bar_pinned = false;
     let mut bar_until = Instant::now() + BAR_LINGER;
     let mut last_frame = Instant::now();
-    // While paused, the screen is drawn again only when something on it has changed, and the
-    // visual itself only when it has to start afresh.
+    let mut list_drawn = Instant::now();
+    // The screen is drawn again when something on it has changed. A visual is drawn again
+    // all the time while the sound plays, and while paused only when it has to start afresh.
     let mut stale = true;
     let mut afresh = false;
 
@@ -481,130 +706,169 @@ pub fn run(options: &Options, mut notes: Vec<String>) -> Result<Report> {
         let frame_start = Instant::now();
         while let Some(key) = term.poll() {
             match key {
-                Key::Char('q' | 'Q') | Key::Eof => break 'play,
-                Key::Char(' ') => deck.toggle_pause(),
-                Key::Char('v' | 'V') => {
-                    effect = (effect + 1) % effects.len();
-                    afresh = true;
-                    auto.restart();
-                }
-                Key::Char('a' | 'A') => auto.toggle(),
-                Key::Char('n' | 'N') => {
-                    deck.next();
-                }
-                Key::Char('p' | 'P') => deck.previous(),
-                Key::Left => deck.seek_by(-SEEK_STEP),
-                Key::Right => deck.seek_by(SEEK_STEP),
-                Key::Up => deck.change_volume(true),
-                Key::Down => deck.change_volume(false),
-                Key::Char('i' | 'I') => bar_pinned = !bar_pinned,
-                Key::Char('s' | 'S') => show_pace = !show_pace,
+                Key::Eof => break 'play,
+                Key::Other => continue,
                 Key::Resize => {
                     term.refresh()?;
                     canvas = fresh_canvas(&term);
                     rgba.resize(canvas.pixels().len() * 4, 0);
                     afresh = true;
+                    stale = true;
+                    continue;
                 }
-                Key::Char(_) | Key::Other => continue,
+                _ => {}
             }
             stale = true;
-            if key != Key::Resize {
-                bar_until = Instant::now() + BAR_LINGER;
+            bar_until = Instant::now() + BAR_LINGER;
+            match (key, screen) {
+                // Keys that mean the same whatever is showing.
+                (Key::Char('q' | 'Q'), _) => break 'play,
+                (Key::Char(' '), _) => player.toggle(),
+                (Key::Char('n' | 'N'), _) => {
+                    player.next();
+                }
+                (Key::Char('p' | 'P'), _) => player.previous(),
+                (Key::Left, _) => player.deck.seek_by(-SEEK_STEP),
+                (Key::Right, _) => player.deck.seek_by(SEEK_STEP),
+                (Key::Char('+' | '='), _) => player.deck.change_volume(true),
+                (Key::Char('-' | '_'), _) => player.deck.change_volume(false),
+                (Key::Tab, Screen::List) => {
+                    screen = Screen::Visual;
+                    afresh = true;
+                    // The picture covers the playlist, but for a terminal with no room
+                    // for a picture at all.
+                    term.erase();
+                }
+                (Key::Tab | Key::Escape, Screen::Visual) => screen = Screen::List,
+
+                (Key::Char('v' | 'V'), Screen::Visual) => {
+                    effect = (effect + 1) % effects.len();
+                    afresh = true;
+                    auto.restart();
+                }
+                (Key::Char('a' | 'A'), Screen::Visual) => auto.toggle(),
+                (Key::Up, Screen::Visual) => player.deck.change_volume(true),
+                (Key::Down, Screen::Visual) => player.deck.change_volume(false),
+                (Key::Char('i' | 'I'), Screen::Visual) => bar_pinned = !bar_pinned,
+                (Key::Char('s' | 'S'), Screen::Visual) => show_pace = !show_pace,
+
+                (Key::Up | Key::Char('k'), Screen::List) => player.move_cursor(-1),
+                (Key::Down | Key::Char('j'), Screen::List) => player.move_cursor(1),
+                (Key::PageUp, Screen::List) => player.move_cursor(-(player.page as isize)),
+                (Key::PageDown, Screen::List) => player.move_cursor(player.page as isize),
+                (Key::Home | Key::Char('g'), Screen::List) => player.move_cursor(isize::MIN),
+                (Key::End | Key::Char('G'), Screen::List) => player.move_cursor(isize::MAX),
+                (Key::Enter, Screen::List) => player.play(player.scroll.cursor),
+                _ => {}
             }
         }
 
-        match deck.audio.failure() {
+        if player.tags.collect() {
+            stale = true;
+        }
+        match player.deck.audio.failure() {
             Some(Failure::Device(reason)) => {
-                deck.notes
+                player
+                    .notes
                     .push(format!("the sound device failed: {reason}"));
                 break;
             }
-            Some(Failure::NoSound) => {
-                let file = deck.files[deck.index].display();
-                deck.notes
-                    .push(format!("skipped {file}: {}", Failure::NoSound));
-                if !deck.next() {
-                    break;
-                }
-                bar_until = Instant::now() + BAR_LINGER;
-            }
-            None if deck.audio.ended() => {
-                if !deck.next() {
-                    break;
-                }
-                bar_until = Instant::now() + BAR_LINGER;
-            }
+            Some(Failure::NoSound) => player.give_up_on_playing(),
+            None if player.deck.audio.ended() => player.go_on(),
             None => {}
         }
-
-        if deck.paused && !stale {
-            last_frame = frame_start;
-            thread::sleep(IDLE_POLL);
-            continue;
+        if player.take_changed() {
+            stale = true;
+            bar_until = Instant::now() + BAR_LINGER;
         }
+
         let step = frame_start.duration_since(last_frame);
         last_frame = frame_start;
-        let draw_start = Instant::now();
-
-        if !deck.paused || afresh {
-            // No time passes while paused: the visual is drawn as it stands.
-            let dt = if deck.paused {
-                0.0
-            } else {
-                step.as_secs_f32().min(MAX_STEP)
-            };
-            afresh = false;
-            match deck.clock.now() {
-                Some(now) => deck.audio.window(now + LOOKAHEAD, &mut sound_window),
-                None => sound_window.fill(0.0),
+        let paused = player.deck.paused;
+        match screen {
+            Screen::List => {
+                // The time in the bar moves on while a file plays. Nothing else changes by
+                // itself.
+                let moving = player.deck.loaded.is_some() && !paused;
+                if stale || (moving && list_drawn.elapsed() >= LIST_PERIOD) {
+                    draw_playlist(&mut term, bar, &mut player);
+                    term.render()?;
+                    stale = false;
+                    list_drawn = Instant::now();
+                }
+                thread::sleep(IDLE_POLL);
             }
-            let sound = deck.analyzer.update(&sound_window, dt);
-            if auto.due(dt, sound.beats) {
-                effect = auto.pick(effect, effects.len());
-                auto.restart();
-            }
-            let scene = Scene {
-                dt,
-                sound,
-                pixel_aspect: pixel_aspect(&term),
-            };
-            effects[effect].draw(&mut canvas, &scene);
-        }
+            Screen::Visual => {
+                if paused && !stale {
+                    thread::sleep(IDLE_POLL);
+                    continue;
+                }
+                let draw_start = Instant::now();
+                if !paused || afresh {
+                    // No time passes while paused: the visual is drawn as it stands.
+                    let dt = if paused {
+                        0.0
+                    } else {
+                        step.as_secs_f32().min(MAX_STEP)
+                    };
+                    afresh = false;
+                    match player.deck.clock.now() {
+                        Some(now) => player.deck.audio.window(now + LOOKAHEAD, &mut sound_window),
+                        None => sound_window.fill(0.0),
+                    }
+                    let sound = player.deck.analyzer.update(&sound_window, dt);
+                    if auto.due(dt, sound.beats) {
+                        effect = auto.pick(effect, effects.len());
+                        auto.restart();
+                    }
+                    let scene = Scene {
+                        dt,
+                        sound,
+                        pixel_aspect: pixel_aspect(&term),
+                    };
+                    effects[effect].draw(&mut canvas, &scene);
+                }
 
-        canvas.write_rgba(&mut rgba);
-        let (width, height) = (canvas.width() as u32, canvas.height() as u32);
-        if width > 0 && height > 0 {
-            term.blit(&rgba, width, height, 0, 0, blitter)?;
-        }
-        if bar_pinned || deck.paused || Instant::now() < bar_until {
-            let mut visual = effects[effect].name().to_string();
-            if auto.on {
-                visual += " auto";
+                canvas.write_rgba(&mut rgba);
+                let (width, height) = (canvas.width() as u32, canvas.height() as u32);
+                if width > 0 && height > 0 {
+                    term.blit(&rgba, width, height, 0, 0, blitter)?;
+                }
+                if bar_pinned || paused || Instant::now() < bar_until {
+                    let mut visual = effects[effect].name().to_string();
+                    if auto.on {
+                        visual += " auto";
+                    }
+                    let details = visual_details(&player, &visual);
+                    views::draw_bar(&mut term, bar, &player.deck.bar(&details));
+                } else {
+                    term.hide_panel(bar);
+                }
+                if show_pace {
+                    term.put_text(0, 0, &pace.line);
+                }
+                term.render()?;
+                stale = false;
+                if !paused {
+                    pace.count(draw_start.elapsed(), step);
+                }
+                if let Some(rest) = period.checked_sub(frame_start.elapsed()) {
+                    thread::sleep(rest);
+                }
             }
-            draw_bar(&mut term, bar, &deck, &visual);
-        } else {
-            term.hide_panel(bar);
-        }
-        if show_pace {
-            term.put_text(0, 0, &pace.line);
-        }
-        term.render()?;
-        stale = false;
-        if !deck.paused {
-            pace.count(draw_start.elapsed(), step);
-        }
-
-        if let Some(rest) = period.checked_sub(frame_start.elapsed()) {
-            thread::sleep(rest);
         }
     }
 
-    let sound = deck.audio.summary();
+    let sound = player.deck.audio.summary();
     let terminal = term.size();
     drop(term); // restore the terminal before anything is printed
+    let mut notes = player.notes;
+    if player.skipped > SKIPS_NAMED {
+        let more = count_of(player.skipped - SKIPS_NAMED, "more file");
+        notes.push(format!("skipped {more}"));
+    }
     Ok(Report {
-        files: deck.files.len(),
-        started: deck.heard.iter().filter(|&&heard| heard).count(),
+        started: player.heard.len(),
         frames: pace.frames,
         playing: pace.playing,
         draw_total: pace.draw_total,
@@ -613,13 +877,282 @@ pub fn run(options: &Options, mut notes: Vec<String>) -> Result<Report> {
         picture: (canvas.width(), canvas.height()),
         terminal,
         sound,
-        notes: deck.notes,
+        notes,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    /// Tags made up from the name of a file: it is called by its name in capitals and is a
+    /// hundred seconds long, unless the name starts with `bad`: that one cannot be played.
+    fn made_up(path: &Path) -> Tag {
+        let name = tags::stem(path);
+        if name.starts_with("bad") {
+            return Tag::Bad("it is bad".into());
+        }
+        Tag::Sound {
+            title: Some(name.to_uppercase()),
+            duration: Some(100.0),
+        }
+    }
+
+    /// A player with files of these names in its playlist, and nothing playing. It has
+    /// no sound and reads no files. The tags of a file are made up when it is played.
+    fn player(names: &[&str]) -> Player {
+        let audio = Audio::open_deaf();
+        let deck = Deck {
+            analyzer: Analyzer::new(audio.rate()),
+            audio,
+            clock: Clock::new(),
+            paused: false,
+            volume: 100,
+            loaded: None,
+        };
+        let tracks = names
+            .iter()
+            .map(|name| PathBuf::from(format!("/m/{name}.mp3")))
+            .collect();
+        let tags = Tags::reading_with(Arc::new(made_up), 0);
+        Player::new(deck, tags, tracks, Vec::new())
+    }
+
+    /// The title of the file that is loaded.
+    fn loaded(player: &Player) -> Option<&str> {
+        player
+            .deck
+            .loaded
+            .as_ref()
+            .map(|loaded| loaded.title.as_str())
+    }
+
+    fn news(player: &Player) -> Option<&str> {
+        player.news.as_ref().map(|(news, _)| news.as_str())
+    }
+
+    #[test]
+    fn the_first_file_that_will_play_is_the_one_that_starts() {
+        let mut player = player(&["bad1", "bad2", "c", "d"]);
+        assert!(player.start_from(0, 1, 0.0));
+        assert_eq!(player.list.playing(), Some(2));
+        assert_eq!(loaded(&player), Some("C"));
+        assert_eq!(player.scroll.cursor, 2, "the cursor is not on what plays");
+        assert_eq!(player.heard.len(), 1);
+        // The two that would not play are noted for the report, and the last is on screen.
+        assert_eq!(player.skipped, 2);
+        assert_eq!(
+            player.notes,
+            [
+                "skipped /m/bad1.mp3: it is bad",
+                "skipped /m/bad2.mp3: it is bad"
+            ]
+        );
+        assert_eq!(news(&player), Some("cannot play bad2.mp3: it is bad"));
+    }
+
+    #[test]
+    fn an_empty_playlist_plays_nothing_whatever_is_pressed() {
+        let mut player = player(&[]);
+        assert!(!player.start_from(0, 1, 0.0));
+        player.toggle();
+        player.play(0);
+        player.previous();
+        player.move_cursor(1);
+        assert!(!player.next());
+        player.go_on();
+        assert_eq!(player.list.playing(), None);
+        assert_eq!(loaded(&player), None);
+        assert!(!player.deck.paused);
+        assert_eq!(player.scroll.cursor, 0);
+        assert_eq!(player.summary(), "");
+        assert_eq!(player.deck.position(), 0.0);
+    }
+
+    #[test]
+    fn the_space_bar_starts_the_sound_and_stops_it() {
+        let mut player = player(&["a", "bad", "c"]);
+        // With nothing loaded it starts what the cursor is on, or the next that will play.
+        player.move_cursor(1);
+        player.toggle();
+        assert_eq!(player.list.playing(), Some(2));
+        assert!(!player.deck.paused);
+        player.toggle();
+        assert!(player.deck.paused);
+        assert_eq!(player.list.playing(), Some(2), "a pause unloaded the file");
+        player.toggle();
+        assert!(!player.deck.paused);
+    }
+
+    #[test]
+    fn enter_plays_the_file_under_the_cursor_and_ends_a_pause() {
+        let mut player = player(&["a", "b", "bad", "d"]);
+        player.play(0);
+        player.toggle();
+        assert!(player.deck.paused);
+        player.play(3);
+        assert_eq!(loaded(&player), Some("D"));
+        assert!(!player.deck.paused, "it was asked to play and stays paused");
+        // A file that will not play leaves what was playing alone, and is not passed over
+        // for the one after it: it was this one that was asked for.
+        player.toggle();
+        player.play(2);
+        assert_eq!(player.list.playing(), Some(3));
+        assert_eq!(loaded(&player), Some("D"));
+        assert!(player.deck.paused);
+        assert_eq!(news(&player), Some("cannot play bad.mp3: it is bad"));
+    }
+
+    #[test]
+    fn the_cursor_goes_along_with_what_plays_only_while_it_is_on_it() {
+        let mut player = player(&["a", "b", "c", "d", "e"]);
+        player.start_from(0, 1, 0.0);
+        assert!(player.next());
+        assert_eq!((player.list.playing(), player.scroll.cursor), (Some(1), 1));
+        // Once the cursor has been moved off the file that plays, it stays where it was put.
+        player.move_cursor(3);
+        assert!(player.next());
+        assert_eq!((player.list.playing(), player.scroll.cursor), (Some(2), 4));
+        // Put back on it, it goes along again.
+        player.move_cursor(-2);
+        player.previous();
+        assert_eq!((player.list.playing(), player.scroll.cursor), (Some(1), 1));
+    }
+
+    #[test]
+    fn next_passes_over_what_will_not_play_and_stays_put_at_the_end() {
+        let mut player = player(&["a", "bad", "c", "bad too"]);
+        player.start_from(0, 1, 0.0);
+        assert!(player.next());
+        assert_eq!(loaded(&player), Some("C"));
+        assert!(!player.next(), "there is nothing after it that plays");
+        assert_eq!(loaded(&player), Some("C"));
+        assert_eq!(player.list.playing(), Some(2));
+    }
+
+    #[test]
+    fn going_back_restarts_a_file_that_is_well_under_way() {
+        let mut player = player(&["a", "bad", "c"]);
+        player.play(2);
+        // Near the start of a file, back means the file before, here over one that is bad.
+        player.previous();
+        assert_eq!(loaded(&player), Some("A"));
+        // Further in, it means the start of this one.
+        player.deck.clock.seek(50.0);
+        assert!(player.deck.position() >= 50.0);
+        player.previous();
+        assert_eq!(loaded(&player), Some("A"));
+        assert!(player.deck.position() < 1.0);
+        // There is nothing before the first file, so that starts again too.
+        player.deck.clock.seek(2.0);
+        player.previous();
+        assert_eq!(loaded(&player), Some("A"));
+        assert!(player.deck.position() < 1.0);
+    }
+
+    #[test]
+    fn seeking_stays_inside_the_file() {
+        let mut player = player(&["a"]);
+        player.play(0);
+        player.deck.seek_by(30.0);
+        let position = player.deck.position();
+        assert!((30.0..31.0).contains(&position), "at {position}");
+        // Not into the last second: that would be the end of the file by a slow route.
+        player.deck.seek_by(1000.0);
+        let position = player.deck.position();
+        assert!((99.0..100.0).contains(&position), "at {position}");
+        player.deck.seek_by(-1000.0);
+        assert!(player.deck.position() < 1.0);
+        // With nothing loaded there is nothing to seek in.
+        player.stop();
+        player.deck.seek_by(10.0);
+        assert_eq!(player.deck.position(), 0.0);
+    }
+
+    #[test]
+    fn a_list_that_is_played_through_stops_with_the_cursor_back_at_the_top() {
+        let mut player = player(&["a", "b"]);
+        player.play(1);
+        player.toggle();
+        player.go_on();
+        assert_eq!(player.list.playing(), None);
+        assert_eq!(loaded(&player), None);
+        assert!(!player.deck.paused, "there is nothing left to hold");
+        assert_eq!(player.scroll.cursor, 0);
+        // The space bar then starts it all again.
+        player.toggle();
+        assert_eq!(loaded(&player), Some("A"));
+
+        // A cursor that was somewhere else stays there.
+        let mut player = self::player(&["a", "b", "c"]);
+        player.play(2);
+        player.move_cursor(-1);
+        player.go_on();
+        assert_eq!(player.list.playing(), None);
+        assert_eq!(player.scroll.cursor, 1);
+    }
+
+    #[test]
+    fn a_file_that_turns_out_to_have_no_sound_is_remembered_as_bad() {
+        let mut player = player(&["a", "b"]);
+        player.start_from(0, 1, 0.0);
+        player.give_up_on_playing();
+        assert_eq!(loaded(&player), Some("B"));
+        let reason = "ffmpeg found no sound to decode";
+        assert_eq!(player.tags.bad(Path::new("/m/a.mp3")), Some(reason));
+        assert_eq!(player.notes, [format!("skipped /m/a.mp3: {reason}")]);
+        // It is not tried again.
+        player.previous();
+        assert_eq!(loaded(&player), Some("B"));
+        // When it was the last one, the playing stops.
+        player.give_up_on_playing();
+        assert_eq!(player.list.playing(), None);
+        assert_eq!(player.skipped, 3);
+    }
+
+    #[test]
+    fn the_report_names_only_so_many_skipped_files() {
+        let names: Vec<String> = (0..40).map(|n| format!("bad{n}")).collect();
+        let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
+        names.push("good");
+        let mut player = player(&names);
+        assert!(player.start_from(0, 1, 0.0));
+        assert_eq!(loaded(&player), Some("GOOD"));
+        assert_eq!(player.skipped, 40);
+        assert_eq!(player.notes.len(), SKIPS_NAMED);
+    }
+
+    #[test]
+    fn the_heading_adds_up_the_lengths_once_every_one_is_known() {
+        let mut player = player(&["a", "bad", "c"]);
+        assert_eq!(player.summary(), "3 files");
+        player.start_from(0, 1, 0.0);
+        assert_eq!(player.summary(), "3 files", "one length is not known yet");
+        player.next();
+        player.next();
+        // A file that cannot be played takes no time.
+        assert_eq!(player.summary(), "3 files   3:20");
+        assert_eq!(self::player(&["a"]).summary(), "1 file");
+    }
+
+    #[test]
+    fn the_screen_is_out_of_date_after_a_change_and_when_news_runs_out() {
+        let mut player = player(&["a", "b"]);
+        assert!(player.take_changed(), "nothing has been drawn yet");
+        assert!(!player.take_changed());
+        player.start_from(0, 1, 0.0);
+        assert!(player.take_changed());
+        assert!(!player.take_changed());
+        player.say("something happened".into());
+        assert!(player.take_changed());
+        assert!(!player.take_changed());
+        assert_eq!(news(&player), Some("something happened"));
+        // Old news goes away by itself.
+        player.news = Some(("something happened".into(), Instant::now()));
+        assert!(player.take_changed());
+        assert_eq!(news(&player), None);
+    }
 
     #[test]
     fn the_visual_changes_by_itself_only_when_that_is_switched_on() {
@@ -699,28 +1232,8 @@ mod tests {
     }
 
     #[test]
-    fn times_read_as_minutes_and_seconds() {
-        assert_eq!(clock_text(0.0), "0:00");
-        assert_eq!(clock_text(65.9), "1:05");
-        assert_eq!(clock_text(600.0), "10:00");
-        assert_eq!(clock_text(3725.0), "1:02:05");
-        assert_eq!(clock_text(-3.0), "0:00");
-    }
-
-    #[test]
-    fn a_file_without_tags_goes_by_its_name() {
-        assert_eq!(
-            stem(Path::new("/music/104 Voodoo People.flac")),
-            "104 Voodoo People"
-        );
-        assert_eq!(stem(Path::new("no-extension")), "no-extension");
-        assert_eq!(stem(Path::new("a.b.mp3")), "a.b");
-    }
-
-    #[test]
     fn the_report_says_what_was_played_and_how_fast() {
         let report = Report {
-            files: 5,
             started: 2,
             frames: 600,
             playing: Duration::from_secs(10),
@@ -733,12 +1246,39 @@ mod tests {
             notes: vec!["skipped a.txt: there is no sound in it".into()],
         };
         let expected = "\
-demors: played 2 of 5 files, 600 pictures at 60.0 a second
+demors: played 2 files, 600 pictures at 60.0 a second
   sextant glyphs: 380x150 sub-pixels in 190x50 cells
   draw 4.0 ms average, 12.0 ms worst
   sound: alsa:default, 48000 Hz, 30 ms latency
 note: skipped a.txt: there is no sound in it
 ";
         assert_eq!(report.to_string(), expected);
+    }
+
+    #[test]
+    fn the_report_leaves_out_pictures_when_no_visual_was_shown() {
+        let report = Report {
+            started: 1,
+            frames: 0,
+            playing: Duration::ZERO,
+            draw_total: Duration::ZERO,
+            draw_worst: Duration::ZERO,
+            blitter: Blitter::Sextant,
+            picture: (380, 150),
+            terminal: (190, 50),
+            sound: "no device, 48000 Hz".into(),
+            notes: Vec::new(),
+        };
+        assert_eq!(
+            report.to_string(),
+            "demors: played 1 file\n  sound: no device, 48000 Hz\n"
+        );
+    }
+
+    #[test]
+    fn things_are_counted_in_words() {
+        assert_eq!(count_of(0, "file"), "no files");
+        assert_eq!(count_of(1, "file"), "1 file");
+        assert_eq!(count_of(1400, "file"), "1400 files");
     }
 }

@@ -94,17 +94,35 @@ impl Caps {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
+    /// A key that types a character, with shift already applied to it. Keys held down with
+    /// control or alt are not among these.
     Char(char),
     Left,
     Right,
     Up,
     Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Enter,
+    Escape,
+    Tab,
+    Backspace,
+    Delete,
     /// The terminal changed size.
     Resize,
     /// Input is closed.
     Eof,
     Other,
 }
+
+/// The keys that turn a letter into a command instead of text when held down with it.
+const CHORD: u32 = ffi::NCKEY_MOD_CTRL
+    | ffi::NCKEY_MOD_ALT
+    | ffi::NCKEY_MOD_SUPER
+    | ffi::NCKEY_MOD_HYPER
+    | ffi::NCKEY_MOD_META;
 
 /// A colour as red, green and blue.
 pub type Rgb8 = [u8; 3];
@@ -279,12 +297,28 @@ impl Term {
 
     /// Write text at cell (`x`, `y`), white on black, clipped to the terminal.
     pub fn put_text(&mut self, x: u32, y: u32, text: &str) {
+        self.text(x, y, text, [255, 255, 255], [0, 0, 0]);
+    }
+
+    /// Write text at cell (`x`, `y`) in `colour` on `ground`, clipped to the terminal.
+    /// Returns the columns the text took.
+    pub fn text(&mut self, x: u32, y: u32, text: &str, colour: Rgb8, ground: Rgb8) -> u32 {
+        let [red, green, blue] = colour.map(u32::from);
+        let [ground_red, ground_green, ground_blue] = ground.map(u32::from);
         // SAFETY: the plane is live.
         unsafe {
-            ffi::ncplane_set_fg_rgb8(self.plane, 255, 255, 255);
-            ffi::ncplane_set_bg_rgb8(self.plane, 0, 0, 0);
+            ffi::ncplane_set_fg_rgb8(self.plane, red, green, blue);
+            ffi::ncplane_set_bg_rgb8(self.plane, ground_red, ground_green, ground_blue);
         }
-        put_clusters(self.plane, x, y, text);
+        put_clusters(self.plane, x, y, text)
+    }
+
+    /// Have every cell that nothing is drawn on show `colour`, in place of whatever the
+    /// terminal shows behind its text. It takes effect at the next `erase`.
+    pub fn set_backdrop(&mut self, colour: Rgb8) {
+        let ground = channel(colour, ffi::NCALPHA_OPAQUE);
+        // SAFETY: the plane is live and the string is NUL-terminated.
+        unsafe { ffi::ncplane_set_base(self.plane, c" ".as_ptr(), 0, ground << 32 | ground) };
     }
 
     /// Make a panel: a see-through pane over the picture, for text. What is under it shows
@@ -400,10 +434,72 @@ impl Term {
             c_api::NCKEY_RIGHT => Some(Key::Right),
             c_api::NCKEY_UP => Some(Key::Up),
             c_api::NCKEY_DOWN => Some(Key::Down),
-            // Synthesised keys lie above the Unicode range, so they are not chars.
-            _ => Some(char::from_u32(id).map_or(Key::Other, Key::Char)),
+            c_api::NCKEY_PGUP => Some(Key::PageUp),
+            c_api::NCKEY_PGDOWN => Some(Key::PageDown),
+            c_api::NCKEY_HOME => Some(Key::Home),
+            c_api::NCKEY_END => Some(Key::End),
+            c_api::NCKEY_ENTER => Some(Key::Enter),
+            c_api::NCKEY_ESC => Some(Key::Escape),
+            c_api::NCKEY_TAB => Some(Key::Tab),
+            c_api::NCKEY_BACKSPACE => Some(Key::Backspace),
+            c_api::NCKEY_DEL => Some(Key::Delete),
+            // Control and U is not the letter U.
+            _ if input.modifiers & CHORD != 0 => Some(Key::Other),
+            // A terminal that reports keys one by one gives the key and, apart from it, the
+            // text it types: `=` and `+` for the plus sign. The text is what is wanted.
+            // notcurses fills it in with the key itself where the terminal gave none.
+            _ => Some(typed(input.eff_text[0])),
         }
     }
+}
+
+/// The key that types the character with this code. Synthesised keys lie above the Unicode
+/// range, so they are not characters, and a control character is not text either.
+fn typed(code: u32) -> Key {
+    char::from_u32(code)
+        .filter(|typed| !typed.is_control())
+        .map_or(Key::Other, Key::Char)
+}
+
+/// Columns `text` takes on screen. Characters that sit on top of the one before them count
+/// as nothing, where libc knows that they do.
+pub fn columns(text: &str) -> usize {
+    text.chars()
+        .map(|ch| wcwidth(ch as libc::wchar_t).max(0) as usize)
+        .sum()
+}
+
+/// `text` made fit to show in `width` columns: cut short with an ellipsis if it is longer,
+/// and with anything that cannot be shown replaced. A control character becomes a space, so
+/// that a line break in a title does not end the line on screen, and a character libc does
+/// not know becomes a mark of its own: notcurses refuses those, and with them the rest of
+/// the line.
+pub fn fit(text: &str, width: usize) -> String {
+    let mut shown = String::with_capacity(text.len());
+    let mut used = 0;
+    // How much of `shown` leaves a column free for the ellipsis.
+    let mut cut = 0;
+    for ch in text.chars() {
+        let ch = match ch {
+            ch if ch.is_control() => ' ',
+            ch if wcwidth(ch as libc::wchar_t) < 0 => '\u{FFFD}',
+            ch => ch,
+        };
+        let wide = wcwidth(ch as libc::wchar_t).max(0) as usize;
+        if used + wide > width {
+            shown.truncate(cut);
+            if width > 0 {
+                shown.push('…');
+            }
+            return shown;
+        }
+        shown.push(ch);
+        used += wide;
+        if used < width {
+            cut = shown.len();
+        }
+    }
+    shown
 }
 
 /// Write `text` on `plane` from cell (`x`, `y`), one grapheme cluster at a time, until it ends
@@ -468,6 +564,52 @@ mod tests {
         };
         assert!(caps.supports(Blitter::Half));
         assert!(!caps.supports(Blitter::Sextant));
+    }
+
+    #[test]
+    fn text_that_fits_is_left_as_it_is() {
+        assert_eq!(fit("Voodoo People", 13), "Voodoo People");
+        assert_eq!(fit("Voodoo People", 80), "Voodoo People");
+        assert_eq!(fit("", 5), "");
+        assert_eq!(fit("", 0), "");
+    }
+
+    #[test]
+    fn text_that_is_too_long_ends_in_an_ellipsis() {
+        assert_eq!(fit("Voodoo People", 12), "Voodoo Peop…");
+        assert_eq!(fit("Voodoo People", 7), "Voodoo…");
+        assert_eq!(fit("Voodoo People", 1), "…");
+        assert_eq!(fit("Voodoo People", 0), "");
+        for width in 0..20 {
+            assert!(fit("Voodoo People", width).chars().count() <= width);
+        }
+    }
+
+    #[test]
+    fn a_line_break_in_a_title_does_not_break_the_line() {
+        assert_eq!(fit("two\nlines\there", 40), "two lines here");
+        assert_eq!(fit("bell\u{7}", 40), "bell ");
+        assert_eq!(fit("\u{1b}[31mred", 40), " [31mred");
+    }
+
+    #[test]
+    fn columns_are_counted_one_for_each_plain_letter() {
+        assert_eq!(columns(""), 0);
+        assert_eq!(columns("4:06"), 4);
+        assert_eq!(columns(" vol 100 "), 9);
+    }
+
+    #[test]
+    fn only_keys_that_type_something_are_characters() {
+        assert_eq!(typed('a' as u32), Key::Char('a'));
+        assert_eq!(typed('+' as u32), Key::Char('+'));
+        assert_eq!(typed(' ' as u32), Key::Char(' '));
+        assert_eq!(typed('é' as u32), Key::Char('é'));
+        // Control characters, and the keys notcurses makes up above the Unicode range.
+        assert_eq!(typed(0x15), Key::Other);
+        assert_eq!(typed(0x7f), Key::Other);
+        assert_eq!(typed(c_api::NCKEY_ENTER), Key::Other);
+        assert_eq!(typed(0xD800), Key::Other);
     }
 
     #[test]

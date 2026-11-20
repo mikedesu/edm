@@ -78,10 +78,52 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
         "v:0",
         "stream=width,height,sample_aspect_ratio,r_frame_rate,avg_frame_rate\
          :stream_disposition=attached_pic:format=duration:format_tags=title,artist",
+        false,
     )?;
     // Ogg files keep their tags on the stream rather than on the file.
-    let audio = ffprobe(path, "a:0", "stream=codec_type:stream_tags=title,artist")?;
+    let audio = ffprobe(
+        path,
+        "a:0",
+        "stream=codec_type:stream_tags=title,artist",
+        false,
+    )?;
     Ok(parse_probe(&video, &audio))
+}
+
+/// What a file holds for a player of music: whether there is sound in it, how long it is and
+/// what it is called. Any picture in it is not looked at, so `video` is always `None`. That
+/// takes one run of `ffprobe` where [`probe`] takes two, which counts when a whole playlist
+/// is read.
+pub fn probe_sound(path: &Path) -> Result<MediaInfo> {
+    let found = ffprobe(
+        path,
+        "a:0",
+        "stream=codec_type:stream_tags=title,artist:format=duration:format_tags=title,artist",
+        true,
+    )?;
+    let (stream, file) = split_sections(&found);
+    Ok(parse_probe(&file, &stream))
+}
+
+/// Split what ffprobe printed with its section marks into what it said of the streams and
+/// what it said of the file as a whole. Both have a title to give, and which of the two a
+/// line belongs to shows only by the marks around it.
+fn split_sections(found: &str) -> (String, String) {
+    let (mut streams, mut file) = (String::new(), String::new());
+    let mut of_file = false;
+    for line in found.lines() {
+        match line.trim() {
+            "[FORMAT]" => of_file = true,
+            "[/FORMAT]" => of_file = false,
+            "[STREAM]" | "[/STREAM]" => {}
+            _ => {
+                let part = if of_file { &mut file } else { &mut streams };
+                part.push_str(line);
+                part.push('\n');
+            }
+        }
+    }
+    (streams, file)
 }
 
 /// Read ffprobe's `key=value` lines: `video` about the first video stream and the file as a
@@ -149,7 +191,15 @@ fn parse_video(field: &dyn Fn(&str) -> Option<String>) -> Option<VideoInfo> {
     })
 }
 
-fn ffprobe(path: &Path, streams: &str, entries: &str) -> Result<String> {
+/// Run ffprobe on `path` and return the `key=value` lines it prints for `entries` of the
+/// streams picked by `streams`. With `sections`, the lines of each stream and of the file
+/// come between marks that tell them apart.
+fn ffprobe(path: &Path, streams: &str, entries: &str, sections: bool) -> Result<String> {
+    let format = if sections {
+        "default"
+    } else {
+        "default=noprint_wrappers=1"
+    };
     let output = Command::new("ffprobe")
         .args([
             "-v",
@@ -159,7 +209,7 @@ fn ffprobe(path: &Path, streams: &str, entries: &str) -> Result<String> {
             "-show_entries",
             entries,
         ])
-        .args(["-of", "default=noprint_wrappers=1", "-i"])
+        .args(["-of", format, "-i"])
         .arg(path)
         .stdin(Stdio::null())
         .output()
@@ -407,6 +457,37 @@ mod tests {
             "codec_type=audio\nTAG:TITLE=Success\n",
         );
         assert_eq!(info.title.as_deref(), Some("Success"));
+    }
+
+    #[test]
+    fn one_run_of_ffprobe_tells_the_stream_from_the_file() {
+        // What ffprobe prints for an Ogg file whose tags sit on the stream, with a title on
+        // the file as well.
+        let found = "[STREAM]\ncodec_type=audio\nTAG:title=On the stream\n\
+                     TAG:ARTIST=Someone\n[/STREAM]\n[FORMAT]\nduration=246.373333\n\
+                     TAG:TITLE=On the file\n[/FORMAT]\n";
+        let (stream, file) = split_sections(found);
+        assert_eq!(
+            stream,
+            "codec_type=audio\nTAG:title=On the stream\nTAG:ARTIST=Someone\n"
+        );
+        assert_eq!(file, "duration=246.373333\nTAG:TITLE=On the file\n");
+        // The file's own title wins, as it does with two runs.
+        let info = parse_probe(&file, &stream);
+        assert!(info.has_audio);
+        assert_eq!(info.video, None);
+        assert_eq!(info.duration, Some(246.373333));
+        assert_eq!(info.title.as_deref(), Some("Someone - On the file"));
+    }
+
+    #[test]
+    fn a_picture_has_no_sound_section_at_all() {
+        // What ffprobe prints for a JPEG when asked for its first audio stream.
+        let (stream, file) = split_sections("[FORMAT]\nduration=0.040000\n[/FORMAT]\n");
+        assert_eq!(stream, "");
+        let info = parse_probe(&file, &stream);
+        assert!(!info.has_audio);
+        assert_eq!(info.title, None);
     }
 
     #[test]

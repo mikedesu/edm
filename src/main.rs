@@ -1,10 +1,11 @@
-//! demors: plays video, and music with visuals, in the terminal as truecolour Unicode block
-//! glyphs.
+//! demors: plays video, and music from a playlist with visuals, in the terminal as truecolour
+//! Unicode block glyphs.
 //!
 //! Pictures are plain RGBA buffers until the last step, where notcurses turns them into
 //! glyphs. For a video an `ffmpeg` child decodes and scales the frames. For music an effect
-//! draws them from what the sound is doing. Either way a second `ffmpeg` child decodes the
-//! sound, this process plays it, and pictures are paced against its position.
+//! draws them from what the sound is doing, when a visual is asked for: what the music player
+//! shows first is its playlist. Either way a second `ffmpeg` child decodes the sound, this
+//! process plays it, and pictures are paced against its position.
 
 mod analysis;
 mod audio;
@@ -15,12 +16,15 @@ mod fft;
 mod layout;
 mod media;
 mod music;
+mod playlist;
+mod tags;
 mod term;
+mod views;
 
 use std::env;
 use std::fmt;
 use std::io::{self, IsTerminal};
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,19 +38,22 @@ use term::{Blitter, Caps, Key, Term};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const USAGE: &str = "\
-Play a video, or music with visuals, in the terminal as truecolour block glyphs.
+Play a video, or music from a playlist with visuals, in the terminal as truecolour
+block glyphs.
 
-Usage: demors [OPTIONS] <FILE>...
+Usage: demors [OPTIONS] [FILE]...
 
-A video plays alone. Music files play one after another.
+A video plays alone. Music files go into a playlist, which is what the player shows,
+and start to play at once. With no file the playlist starts out empty.
 
 Options:
   -b, --blitter <SET>   Glyph set: auto, half, quad, sex or oct [default: auto]
                         Naming a set uses it even where it was not detected
-  -e, --effect <NAME>   Visual that music starts with: bars, vortex, scope, fall,
-                        fire, smoke, bars3d, whirlpool, plasma, tunnel,
-                        ridges, burst or ring
-  -a, --auto <SECS>     Change the visual by itself every SECS seconds
+  -e, --effect <NAME>   Show this visual from the start in place of the playlist:
+                        bars, vortex, scope, fall, fire, smoke, bars3d, whirlpool,
+                        plasma, tunnel, ridges, burst or ring
+  -a, --auto <SECS>     Show a visual from the start in place of the playlist, and
+                        change it by itself every SECS seconds
       --fps <N>         Draw at most N pictures per second
       --start <SECS>    Start this far into the first file
       --volume <0-100>  Sound volume in percent [default: 100]
@@ -55,9 +62,12 @@ Options:
   -h, --help            Print this help
 
 Keys: q quit, space pause, s stats
-With music: v next visual, a let the visual change by itself,
-            left and right seek, up and down volume,
-            n next file, p previous file, i keep the bar up
+With music: space start and stop the sound, n next file, p previous file,
+            left and right seek, - and + volume, tab to the visual and back
+In the playlist: up and down or j and k move, page up, page down, home and end
+            too, enter play the file under the cursor
+In a visual: v next visual, a let the visual change by itself,
+            up and down volume, i keep the bar up, escape back to the playlist
 ";
 
 /// Cell proportions assumed when the terminal does not report pixel sizes.
@@ -89,14 +99,15 @@ const STATS_PERIOD: f64 = 0.5;
 
 #[derive(Debug, PartialEq)]
 struct Options {
-    /// The files to play. There is at least one.
+    /// The files to play. With none, the music player opens on an empty playlist.
     paths: Vec<PathBuf>,
     /// `None` picks the glyph set automatically.
     blitter: Option<Blitter>,
-    /// The visual that music starts with. `None` is the first there is.
+    /// The visual to show from the start. `None` shows the playlist, and the first visual
+    /// there is once one is asked for.
     effect: Option<String>,
-    /// Seconds after which the visual changes by itself. `None` leaves it as it is until a
-    /// key changes it.
+    /// Seconds after which the visual changes by itself, which also shows a visual from the
+    /// start. `None` leaves it as it is until a key changes it.
     auto: Option<f64>,
     fps_cap: Option<f64>,
     start: f64,
@@ -186,9 +197,6 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Options>>
         }
     }
 
-    if options.paths.is_empty() {
-        return Err("no file given".into());
-    }
     Ok(Some(options))
 }
 
@@ -510,7 +518,7 @@ fn play_video(
                         picture_up = false;
                     }
                 }
-                Key::Char(_) | Key::Left | Key::Right | Key::Up | Key::Down | Key::Other => {}
+                _ => {}
             }
         }
 
@@ -621,6 +629,12 @@ fn play(options: &Options) -> Result<String> {
         .into_iter()
         .collect();
 
+    // With nothing named there is nothing to play yet, and the music player is where
+    // something can be found to play.
+    if options.paths.is_empty() {
+        return Ok(music::run(options, Vec::new(), notes)?.to_string());
+    }
+
     // The first file that can be read decides what kind of playing this is. A list of music
     // is not held up by one bad file: the music player skips those and says so.
     let mut unreadable = Vec::new();
@@ -648,7 +662,13 @@ fn play(options: &Options) -> Result<String> {
             let report = play_video(options, path, picture, info.has_audio, notes)?;
             Ok(report.to_string())
         }
-        None => Ok(music::run(options, notes)?.to_string()),
+        None => {
+            // A playlist can outlive the folder the program was started in, so it holds
+            // the whole of each path.
+            let whole = |path: &PathBuf| path::absolute(path).unwrap_or_else(|_| path.clone());
+            let tracks = options.paths.iter().map(whole).collect();
+            Ok(music::run(options, tracks, notes)?.to_string())
+        }
     }
 }
 
@@ -730,6 +750,15 @@ mod tests {
     }
 
     #[test]
+    fn no_file_at_all_is_not_a_mistake() {
+        let options = parse(&[]).unwrap().expect("not help");
+        assert!(options.paths.is_empty());
+        let options = parse(&["--stats"]).unwrap().expect("not help");
+        assert!(options.paths.is_empty());
+        assert!(options.stats);
+    }
+
+    #[test]
     fn several_files_are_kept_in_the_order_given() {
         let options = parse(&["b.flac", "--stats", "a.mp3", "c.ogg"])
             .unwrap()
@@ -767,8 +796,8 @@ mod tests {
             assert_eq!(options.effect.as_deref(), Some(name));
         }
         let listed = USAGE
-            .split_once("starts with:")
-            .and_then(|(_, after)| after.split_once("--fps"))
+            .split_once("in place of the playlist:")
+            .and_then(|(_, after)| after.split_once("--auto"))
             .expect("the help lists the visuals")
             .0;
         for name in effect_names() {
@@ -800,8 +829,6 @@ mod tests {
     #[test]
     fn bad_command_lines_are_rejected_with_a_reason() {
         let reason = |args: &[&str]| parse(args).unwrap_err().to_string();
-        assert_eq!(reason(&[]), "no file given");
-        assert_eq!(reason(&["--stats"]), "no file given");
         assert_eq!(
             reason(&["--blitter", "braille", "a.mp4"]),
             "unknown glyph set 'braille'"

@@ -311,6 +311,9 @@ enum Output {
         stop: Arc<AtomicBool>,
         thread: Option<JoinHandle<()>>,
     },
+    /// Nothing takes the samples, and nothing is decoded either. See [`Audio::open_deaf`].
+    #[cfg(test)]
+    Deaf,
 }
 
 impl Drop for Output {
@@ -394,9 +397,26 @@ impl Audio {
         }
     }
 
+    /// An output for tests of what goes on around the sound: which file is played next, and
+    /// when. Nothing takes its samples and `play` decodes nothing, so no file has to be
+    /// there and no `ffmpeg` either.
+    #[cfg(test)]
+    pub fn open_deaf() -> Self {
+        Self {
+            shared: Arc::new(Shared::new(SILENT_RATE)),
+            decode: None,
+            _output: Output::Deaf,
+            device: "no device".into(),
+        }
+    }
+
     /// Start playing the sound of `path` from `start` seconds, in place of whatever was playing.
     pub fn play(&mut self, path: &Path, start: f64) -> Result<()> {
         self.stop();
+        #[cfg(test)]
+        if matches!(self._output, Output::Deaf) {
+            return Ok(());
+        }
         let mut pipe = PcmPipe::spawn(path, start, self.shared.rate)?;
         let samples = pipe.take_samples().expect("a new pipe has its samples");
         let generation = {
@@ -415,8 +435,9 @@ impl Audio {
         Ok(())
     }
 
-    /// Stop the current decode, if there is one, and forget what it queued.
-    fn stop(&mut self) {
+    /// Stop the current decode, if there is one, and forget what it queued. The output goes
+    /// on, playing silence, until something else is played.
+    pub fn stop(&mut self) {
         {
             let mut state = self.shared.lock();
             state.generation += 1;
