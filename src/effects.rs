@@ -3,6 +3,7 @@
 
 mod bars;
 mod fall;
+mod fire;
 mod scope;
 mod vortex;
 
@@ -36,6 +37,7 @@ pub fn all() -> Vec<Box<dyn Effect>> {
         Box::new(vortex::Vortex::default()),
         Box::new(scope::Scope::default()),
         Box::new(fall::Fall::default()),
+        Box::new(fire::Fire::default()),
     ]
 }
 
@@ -43,6 +45,59 @@ pub fn all() -> Vec<Box<dyn Effect>> {
 /// fade most of the way: to about a third.
 fn keep(dt: f32, seconds: f32) -> f32 {
     (-dt / seconds).exp()
+}
+
+/// Numbers with no pattern to them, for sparks and the like. The run of them is the same
+/// every time, so that a test sees the same picture twice.
+struct Random(u32);
+
+impl Random {
+    fn new() -> Self {
+        Self(0x2545_F491)
+    }
+
+    /// The next number, from 0 up to but not including 1.
+    fn roll(&mut self) -> f32 {
+        // Marsaglia's xorshift.
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        (self.0 >> 8) as f32 / (1 << 24) as f32
+    }
+
+    /// The next number, from `low` up to `high`.
+    fn between(&mut self, low: f32, high: f32) -> f32 {
+        low + (high - low) * self.roll()
+    }
+}
+
+/// How far [`noise`] goes each way before it repeats. A power of two.
+const NOISE_PERIOD: i32 = 1024;
+
+/// A number from 0 to 1 that changes smoothly from place to place and has no pattern to it.
+/// There is one random number for every point with whole coordinates, and in between they
+/// are blended. It repeats every [`NOISE_PERIOD`] in both directions, so a position that
+/// keeps moving can be wrapped round at that distance without a jump.
+fn noise(x: f32, y: f32) -> f32 {
+    let at = |x: i32, y: i32| {
+        let (x, y) = (x & (NOISE_PERIOD - 1), y & (NOISE_PERIOD - 1));
+        // Mix the bits of the two coordinates until nothing of their order is left.
+        let mut bits = (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA77);
+        bits ^= bits >> 15;
+        bits = bits.wrapping_mul(0x2C1B_3C6D);
+        bits ^= bits >> 12;
+        bits = bits.wrapping_mul(0x297A_2D39);
+        bits ^= bits >> 15;
+        (bits >> 8) as f32 / (1 << 24) as f32
+    };
+    let (left, top) = (x.floor(), y.floor());
+    // Eased shares, so that the blend has no kink where it passes a point of the grid.
+    let ease = |share: f32| share * share * (3.0 - 2.0 * share);
+    let (right_share, bottom_share) = (ease(x - left), ease(y - top));
+    let (left, top) = (left as i32, top as i32);
+    let upper = at(left, top) + (at(left + 1, top) - at(left, top)) * right_share;
+    let lower = at(left, top + 1) + (at(left + 1, top + 1) - at(left, top + 1)) * right_share;
+    upper + (lower - upper) * bottom_share
 }
 
 #[cfg(test)]
@@ -171,5 +226,67 @@ pub(crate) mod testing {
                 .all(|part| part.is_finite());
             assert!(finite, "{} broke in silence", effect.name());
         }
+    }
+
+    /// Not a check but a measurement, for when an effect is written or changed. Run it with
+    /// `cargo test --release how_long -- --ignored --nocapture`. The size is that of a
+    /// full-screen terminal drawn with sextants.
+    #[test]
+    #[ignore]
+    fn how_long_each_effect_takes_to_draw() {
+        let sound = busy_sound();
+        for effect in &mut all() {
+            let mut canvas = Canvas::new(380, 150);
+            let started = std::time::Instant::now();
+            for _ in 0..300 {
+                let scene = Scene {
+                    dt: 1.0 / 60.0,
+                    sound: &sound,
+                    pixel_aspect: 0.75,
+                };
+                effect.draw(&mut canvas, &scene);
+            }
+            let each = started.elapsed().as_secs_f64() * 1000.0 / 300.0;
+            println!("{:8} {each:.2} ms a picture", effect.name());
+        }
+    }
+
+    #[test]
+    fn random_numbers_cover_their_range_evenly() {
+        let mut random = Random::new();
+        let rolls: Vec<f32> = (0..10_000).map(|_| random.roll()).collect();
+        assert!(rolls.iter().all(|roll| (0.0..1.0).contains(roll)));
+        let mean = rolls.iter().sum::<f32>() / rolls.len() as f32;
+        assert!((mean - 0.5).abs() < 0.02, "the mean is {mean}");
+        for tenth in 0..10 {
+            let (low, high) = (tenth as f32 / 10.0, (tenth + 1) as f32 / 10.0);
+            let count = rolls
+                .iter()
+                .filter(|&&roll| roll >= low && roll < high)
+                .count();
+            assert!((850..1150).contains(&count), "{count} from {low} to {high}");
+        }
+        let between = random.between(3.0, 5.0);
+        assert!((3.0..5.0).contains(&between));
+    }
+
+    #[test]
+    fn noise_is_smooth_and_varied_and_repeats_at_its_period() {
+        let period = NOISE_PERIOD as f32;
+        let (mut low, mut high) = (1.0f32, 0.0f32);
+        for step in 0..4000 {
+            let (x, y) = (step as f32 * 0.37, step as f32 * 0.11);
+            let here = noise(x, y);
+            assert!((0.0..=1.0).contains(&here));
+            (low, high) = (low.min(here), high.max(here));
+            // A small step moves it a little.
+            assert!((noise(x + 0.01, y) - here).abs() < 0.03);
+            assert!((noise(x, y + 0.01) - here).abs() < 0.03);
+            assert!((noise(x + period, y) - here).abs() < 1e-3);
+            assert!((noise(x, y - period) - here).abs() < 1e-3);
+        }
+        assert!(low < 0.1 && high > 0.9, "it stays between {low} and {high}");
+        // It carries on through zero without a seam.
+        assert!((noise(-0.001, 5.5) - noise(0.001, 5.5)).abs() < 0.01);
     }
 }

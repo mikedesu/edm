@@ -43,7 +43,8 @@ A video plays alone. Music files play one after another.
 Options:
   -b, --blitter <SET>   Glyph set: auto, half, quad, sex or oct [default: auto]
                         Naming a set uses it even where it was not detected
-  -e, --effect <NAME>   Visual that music starts with: bars, vortex, scope or fall
+  -e, --effect <NAME>   Visual that music starts with: bars, vortex, scope, fall
+                        or fire
       --fps <N>         Draw at most N pictures per second
       --start <SECS>    Start this far into the first file
       --volume <0-100>  Sound volume in percent [default: 100]
@@ -728,13 +729,21 @@ mod tests {
                 .expect("not help");
             assert_eq!(options.effect.as_deref(), Some(name));
         }
+        let listed = USAGE
+            .split_once("starts with:")
+            .and_then(|(_, after)| after.split_once("--fps"))
+            .expect("the help lists the visuals")
+            .0;
+        for name in effect_names() {
+            let found = listed
+                .split(|letter: char| !letter.is_alphanumeric())
+                .any(|word| word == name);
+            assert!(found, "the help does not list {name}");
+        }
+        let unknown = parse(&["-e", "lasers", "a.mp3"]).unwrap_err().to_string();
         assert!(
-            USAGE.contains(&effect_names()[..3].join(", ")),
-            "the help lists the visuals"
-        );
-        assert_eq!(
-            parse(&["-e", "lasers", "a.mp3"]).unwrap_err().to_string(),
-            "unknown visual 'lasers'; there are bars, vortex, scope, fall"
+            unknown.starts_with("unknown visual 'lasers'; there are bars, vortex, scope, fall"),
+            "{unknown}"
         );
     }
 
