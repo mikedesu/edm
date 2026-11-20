@@ -190,6 +190,12 @@ impl Tags {
         self.coming = Some(path.to_path_buf());
     }
 
+    /// The file that was last asked for as the one that plays next.
+    #[cfg(test)]
+    pub(crate) fn asked_next(&self) -> Option<&Path> {
+        self.coming.as_deref()
+    }
+
     /// Take in what the readers have read since the last time. Returns whether there was
     /// anything.
     pub fn collect(&mut self) -> bool {

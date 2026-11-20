@@ -694,6 +694,13 @@ impl Audio {
         self.shared.lock().feed.decoded_all = true;
     }
 
+    /// As if the first of the file that is playing had gone to the device, or had not yet.
+    #[cfg(test)]
+    pub fn pretend_begun(&self, begun: bool) {
+        let mut state = self.shared.lock();
+        state.handed = state.line.base + u64::from(begun);
+    }
+
     /// As if the file had played up to `at` seconds and ended there, and the device had been
     /// handed the first of the file that was lined up. With nothing lined up, nothing
     /// happens.
@@ -1314,8 +1321,9 @@ mod tests {
         assert!(!audio.ended());
         assert!(!audio.gone_over(&mut clock));
 
-        // The clock has run on past the end meanwhile. Then more of the file arrives.
-        clock.seek(0.3);
+        // The clock has run on past the end meanwhile, by too little to count as a jump: only
+        // a fresh start puts it right. Then more of the file arrives.
+        clock.seek(0.09);
         assert!(audio.shared.push(next, &ramp(1010, 40)));
         assert_eq!(render(&audio.shared, 30, 0.0, &clock), ramp(1000, 30));
         // The clock is put back to where the sound is: at the end of the first file, which
@@ -1365,14 +1373,48 @@ mod tests {
         assert_eq!(out[40..50], ramp(1000, 5));
         assert_eq!(out[50..], [0.0; 10]);
 
-        // It is over 25 ms from now. That is not said of it before the clock has gone over
-        // to it, and a clock that stands still does so when the file is over.
+        // It is over 25 ms from now. The clock stands still meanwhile, so nothing but the end
+        // of the file can take it over.
         clock.pause();
         assert!(!audio.ended());
         assert!(!audio.gone_over(&mut clock));
-        wait_for("the end of the short file", || audio.gone_over(&mut clock));
+        wait_for("the end of the short file", || {
+            let ended_at = audio.shared.lock().ended_at;
+            ended_at.is_some_and(|at| Instant::now() >= at)
+        });
+        // Now it is over. That is not said of it before the clock has gone over to it:
+        // whoever asks would take the end for that of the file before, and start this one
+        // a second time.
+        assert!(!audio.ended());
+        assert!(audio.gone_over(&mut clock));
         assert!(audio.ended());
         assert_eq!(audio.failure(), None);
+    }
+
+    #[test]
+    fn a_file_that_comes_short_right_after_a_join_has_not_run_dry() {
+        let mut audio = playing_all_of(50);
+        // Enough of the next file to begin on, and no more yet.
+        let next = line_up(&mut audio, 1000, 45);
+        let clock = Clock::new();
+        assert_eq!(render(&audio.shared, 30, 0.0, &clock), ramp(0, 30));
+        // This buffer wants more than the last of the one file and all there is of the other.
+        let out = render(&audio.shared, 100, 0.0, &clock);
+        assert_eq!(out[..40], ramp(30, 20));
+        assert_eq!(out[40..130], ramp(1000, 45));
+        assert_eq!(out[130..], [0.0; 70]);
+        assert_eq!(
+            audio.shared.lock().starved,
+            0,
+            "a file that has only just begun has not run dry"
+        );
+
+        // Further into that file, it has.
+        assert!(audio.shared.push(next, &ramp(1045, 30)));
+        assert_eq!(render(&audio.shared, 20, 0.0, &clock), ramp(1045, 20));
+        let out = render(&audio.shared, 20, 0.0, &clock);
+        assert_eq!(out[..20], ramp(1065, 10));
+        assert_eq!(audio.shared.lock().starved, 1);
     }
 
     #[test]
@@ -1677,30 +1719,39 @@ mod tests {
         let (first, second) = (tone_file("first", 250), tone_file("second", 250));
         let mut clock = Clock::new();
         let mut audio = Audio::open_silent(clock.reporter());
+        let asked = Instant::now();
         audio.play(&first, 0.0).expect("ffmpeg starts");
         audio.play_next(&second).expect("ffmpeg starts again");
 
         wait_for("the clock to start", || clock.now().is_some());
-        let began = Instant::now();
-        wait_for("the sound to go over", || audio.gone_over(&mut clock));
-        let went_over = began.elapsed().as_secs_f64();
-        let now = clock.now().expect("started");
+        // How far the clock is put back when it is taken over: by the length of the first
+        // file. It is read just before and just after, so this holds however busy the
+        // machine is, which the time of day it happens at does not.
+        let mut back = 0.0;
+        wait_for("the sound to go over", || {
+            let before = clock.now().expect("started");
+            let gone = audio.gone_over(&mut clock);
+            back = before - clock.now().expect("started");
+            gone
+        });
+        let went_over = asked.elapsed().as_secs_f64();
         wait_for("the end of the second file", || audio.ended());
-        let took = began.elapsed().as_secs_f64();
+        let took = asked.elapsed().as_secs_f64();
         for path in [&first, &second] {
             std::fs::remove_file(path).expect("the file is still there");
         }
 
         assert_eq!(audio.failure(), None);
         assert!(
-            (0.2..0.6).contains(&went_over),
+            (0.24..0.2501).contains(&back),
+            "the clock was put back by {back} s"
+        );
+        // A device is never ahead of the sound, though it may be held up.
+        assert!(
+            went_over >= 0.25,
             "the first quarter second took {went_over} s"
         );
-        assert!(
-            (0.0..0.1).contains(&now),
-            "the clock read {now} just after going over"
-        );
-        assert!((0.45..1.0).contains(&took), "half a second took {took} s");
+        assert!(took >= 0.5, "half a second took {took} s");
         {
             let state = audio.shared.lock();
             assert_eq!(
@@ -1721,8 +1772,10 @@ mod tests {
             (0.34..0.36).contains(&level),
             "a half-scale sine has a level near 0.354, got {level}"
         );
-        // From one sample to the next such a tone moves by 0.029 at most. Silence between
-        // the files, or a piece missing, would show as a bigger step.
+        // From one sample to the next such a tone moves by 0.029 at most. A frame lost or
+        // doubled at the join would show as a bigger step. Silence between the files would
+        // not: what is kept holds the frames of the files and nothing else. That is what
+        // the tests with a device of their own are for, further down.
         let step = left
             .windows(2)
             .map(|pair| (pair[1] - pair[0]).abs())
@@ -1745,23 +1798,29 @@ mod tests {
         }
     }
 
-    /// Play `first` and then `second` through an output without a device. Returns every
-    /// frame a device would have been given, up to the last one of `second`, and the count
-    /// of frames at which `second` began.
+    /// Play `files` one into the next through an output without a device, the way a player
+    /// does: each is lined up once the sound has gone over to the one before it. Returns
+    /// every frame a device would have been given, up to the last one of the last file,
+    /// and the counts of frames at which the second file and those after it began.
     ///
     /// A device asks at the pace of the sound, and the decoders are far ahead of it. Here
     /// nothing sets a pace, so each buffer waits for the decoders instead. Whatever silence
     /// there is in what comes back was put there by the output, and not by a decoder that
     /// was asked too soon.
-    fn play_joined(first: &Path, second: &Path) -> (Vec<f32>, usize) {
+    fn play_in_a_row(files: &[&Path]) -> (Vec<f32>, Vec<usize>) {
         const BUFFER: usize = 480;
         let mut audio = output_without_a_device();
-        let clock = Clock::new();
-        audio.play(first, 0.0).expect("ffmpeg starts");
-        audio.play_next(second).expect("ffmpeg starts again");
+        let mut clock = Clock::new();
+        let mut files = files.iter();
+        audio
+            .play(files.next().expect("a file to play"), 0.0)
+            .expect("ffmpeg starts");
+        if let Some(second) = files.next() {
+            audio.play_next(second).expect("ffmpeg starts again");
+        }
 
         let enough = (BUFFER * CHANNELS).max(audio.shared.samples_in(PREFILL_SECONDS));
-        let mut heard = Vec::new();
+        let (mut heard, mut joins) = (Vec::new(), Vec::new());
         loop {
             wait_for("the decoders", || {
                 let state = audio.shared.lock();
@@ -1779,10 +1838,30 @@ mod tests {
             let mut out = vec![9.9; BUFFER * CHANNELS];
             audio.shared.render(&mut out, 0.0, &clock.reporter());
             heard.extend(out);
+
+            // The part of the owner: follow the sound over, and line up the file after.
+            if audio.shared.lock().leaving.is_some() {
+                clock.seek(1e6);
+                assert!(audio.gone_over(&mut clock));
+                // The decoder that is kept is that of the file now playing. Left in the
+                // place of the next one, it would be let go of with the next file lined up.
+                assert!(audio.decode.is_some() && audio.next_decode.is_none());
+                joins.push(audio.shared.lock().line.base as usize);
+                if let Some(next) = files.next() {
+                    audio.play_next(next).expect("ffmpeg starts again");
+                }
+            }
         }
-        let state = audio.shared.lock();
-        heard.truncate(state.handed as usize * CHANNELS);
-        (heard, state.line.base as usize)
+        heard.truncate(audio.shared.lock().handed as usize * CHANNELS);
+        (heard, joins)
+    }
+
+    /// Whether `heard` is the test tone from its first frame on, every sample of it.
+    fn assert_is_the_tone(heard: &[f32], what: &str) {
+        for (n, frame) in heard.as_chunks::<CHANNELS>().0.iter().enumerate() {
+            let tone = f32::from(tone_at(n as u32)) / 32768.0;
+            assert_eq!(*frame, [tone; CHANNELS], "{what}: frame {n}");
+        }
     }
 
     /// Two seconds of the tone, cut in two at a frame where it is in mid-swing: a frame
@@ -1794,17 +1873,35 @@ mod tests {
     fn two_files_cut_from_one_tone_join_to_the_sample() {
         let first = tone_piece("cut-1", 0..TONE_CUT);
         let second = tone_piece("cut-2", TONE_CUT..TONE_FRAMES);
-        let (heard, joined_at) = play_joined(&first, &second);
+        let (heard, joins) = play_in_a_row(&[&first, &second]);
         for path in [&first, &second] {
             std::fs::remove_file(path).expect("the file is still there");
         }
 
-        assert_eq!(joined_at, TONE_CUT as usize);
+        assert_eq!(joins, [TONE_CUT as usize]);
         assert_eq!(heard.len(), TONE_FRAMES as usize * CHANNELS);
-        for (n, frame) in heard.as_chunks::<CHANNELS>().0.iter().enumerate() {
-            let tone = f32::from(tone_at(n as u32)) / 32768.0;
-            assert_eq!(*frame, [tone; CHANNELS], "frame {n}");
+        assert_is_the_tone(&heard, "two files");
+    }
+
+    #[test]
+    fn three_files_in_a_row_each_keep_their_decoder_to_the_end() {
+        // The one in the middle is longer than the queue holds, so its decoder is still at
+        // work when the sound has gone over to it and the third file is lined up. Letting
+        // go of the wrong decoder then would cut the middle file short.
+        let cuts = [0, 12_011, 84_023, TONE_FRAMES];
+        let pieces: Vec<PathBuf> = cuts
+            .windows(2)
+            .map(|cut| tone_piece(&format!("row-{}", cut[0]), cut[0]..cut[1]))
+            .collect();
+        let files: Vec<&Path> = pieces.iter().map(PathBuf::as_path).collect();
+        let (heard, joins) = play_in_a_row(&files);
+        for path in &pieces {
+            std::fs::remove_file(path).expect("the file is still there");
         }
+
+        assert_eq!(joins, [12_011, 84_023]);
+        assert_eq!(heard.len(), TONE_FRAMES as usize * CHANNELS);
+        assert_is_the_tone(&heard, "three files");
     }
 
     /// What `ffmpeg` makes of the WAV file at `wav` with these arguments, in a file of
@@ -1862,7 +1959,8 @@ mod tests {
                 continue;
             };
             made.extend([one.clone(), two.clone()]);
-            let (heard, joined_at) = play_joined(&one, &two);
+            let (heard, joins) = play_in_a_row(&[&one, &two]);
+            let joined_at = joins.first().copied().unwrap_or(0);
             let left: Vec<f32> = heard.iter().step_by(CHANNELS).copied().collect();
 
             // The longest silence within a twentieth of a second of the join, and the
@@ -1903,10 +2001,7 @@ mod tests {
             );
             if exact {
                 assert_eq!((left.len(), joined_at), (total, cut), "{kind}");
-                for (n, frame) in heard.as_chunks::<CHANNELS>().0.iter().enumerate() {
-                    let tone = f32::from(tone_at(n as u32)) / 32768.0;
-                    assert_eq!(*frame, [tone; CHANNELS], "{kind}: frame {n}");
-                }
+                assert_is_the_tone(&heard, kind);
             }
         }
         for path in made {

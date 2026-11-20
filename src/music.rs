@@ -2258,6 +2258,11 @@ mod tests {
         player.deck.clock.seek(96.0);
         player.follow();
         assert_eq!(lined_up(&player), None, "nobody has read the tags of b");
+        assert_eq!(
+            player.tags.asked_next(),
+            Some(Path::new("/m/b.mp3")),
+            "they are asked for ahead of all others"
+        );
         // It starts when the file before it has ended, as it always did.
         player.go_on();
         assert_eq!(loaded(&player), Some("B"));
@@ -2269,6 +2274,19 @@ mod tests {
         player.go_on();
         assert_eq!(loaded(&player), Some("D"));
         assert_eq!(player.skipped, 1);
+    }
+
+    #[test]
+    fn nothing_is_lined_up_behind_a_file_that_has_not_begun_to_sound() {
+        let mut player = near_the_end(&["a", "b"]);
+        // As after a seek: the sound was started afresh, and none of it has reached the
+        // device. A seek that is held down would start a second decoder with every repeat.
+        player.deck.audio.pretend_begun(false);
+        player.follow();
+        assert_eq!(lined_up(&player), None);
+        player.deck.audio.pretend_begun(true);
+        player.follow();
+        assert_eq!(lined_up(&player), Some("B"));
     }
 
     #[test]
