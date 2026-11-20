@@ -51,6 +51,13 @@ impl Gradient {
     }
 }
 
+/// The whole number at or below `x`, for a number small enough to count pixels with.
+fn floor(x: f32) -> isize {
+    let cut = x as isize;
+    // Cutting off the fraction rounds toward zero, which is one too high below zero.
+    if (cut as f32) > x { cut - 1 } else { cut }
+}
+
 #[derive(Clone)]
 pub struct Canvas {
     width: usize,
@@ -100,8 +107,14 @@ impl Canvas {
     /// Add light at a point that may lie between pixels: the four pixels around it share the
     /// light by how near they are. Pixel centres are at whole numbers.
     pub fn splat(&mut self, x: f32, y: f32, colour: Rgb) {
-        let (left, top) = (x.floor(), y.floor());
-        let (right_share, bottom_share) = (x - left, y - top);
+        // A pixel or more outside, none of the four is in the picture. Written this way
+        // round, the check also turns away a place that is no number at all.
+        let inside = x > -1.0 && y > -1.0 && x < self.width as f32 && y < self.height as f32;
+        if !inside {
+            return;
+        }
+        let (left, top) = (floor(x), floor(y));
+        let (right_share, bottom_share) = (x - left as f32, y - top as f32);
         let (left, top) = (left as i32, top as i32);
         self.add(
             left,
@@ -137,18 +150,46 @@ impl Canvas {
     /// The colour at a point that may lie between pixels, blended from the four around it.
     /// Outside the picture there is black.
     pub fn sample(&self, x: f32, y: f32) -> Rgb {
-        let (left, top) = (x.floor(), y.floor());
-        let (right_share, bottom_share) = (x - left, y - top);
-        let at = |x: f32, y: f32| {
-            let inside = x >= 0.0 && y >= 0.0 && x < self.width as f32 && y < self.height as f32;
-            if inside {
-                self.pixels[y as usize * self.width + x as usize]
-            } else {
-                BLACK
-            }
+        // Effects call this for every pixel of every picture, so it is written for speed:
+        // whole numbers are found without a call into the C library, and the usual case of
+        // four pixels inside the picture is dealt with first.
+        //
+        // A pixel or more outside there is nothing to blend. Written this way round, the
+        // check also turns away a place that is no number at all.
+        let inside = x > -1.0 && y > -1.0 && x < self.width as f32 && y < self.height as f32;
+        if !inside {
+            return BLACK;
+        }
+        // From here on the whole numbers are from -1 to the last pixel.
+        let (left, top) = (floor(x), floor(y));
+        let (right_share, bottom_share) = (x - left as f32, y - top as f32);
+        let (width, height) = (self.width as isize, self.height as isize);
+        let four = if left >= 0 && top >= 0 && left + 1 < width && top + 1 < height {
+            let upper = (top * width + left) as usize;
+            let lower = upper + self.width;
+            [
+                self.pixels[upper],
+                self.pixels[upper + 1],
+                self.pixels[lower],
+                self.pixels[lower + 1],
+            ]
+        } else {
+            let at = |x: isize, y: isize| {
+                if x >= 0 && y >= 0 && x < width && y < height {
+                    self.pixels[(y * width + x) as usize]
+                } else {
+                    BLACK
+                }
+            };
+            [
+                at(left, top),
+                at(left + 1, top),
+                at(left, top + 1),
+                at(left + 1, top + 1),
+            ]
         };
-        let upper = mix(at(left, top), at(left + 1.0, top), right_share);
-        let lower = mix(at(left, top + 1.0), at(left + 1.0, top + 1.0), right_share);
+        let upper = mix(four[0], four[1], right_share);
+        let lower = mix(four[2], four[3], right_share);
         mix(upper, lower, bottom_share)
     }
 
@@ -210,7 +251,14 @@ mod tests {
         canvas.add(2, 0, [1.0; 3]);
         canvas.add(0, 2, [1.0; 3]);
         canvas.splat(-5.0, 7.5, [1.0; 3]);
+        canvas.splat(-1.0, 0.0, [1.0; 3]);
+        canvas.splat(0.5, 2.0, [1.0; 3]);
+        canvas.splat(f32::NAN, 0.0, [1.0; 3]);
+        canvas.splat(1e30, f32::NEG_INFINITY, [1.0; 3]);
         assert!(canvas.pixels().iter().all(|&pixel| pixel == BLACK));
+        // Just outside, the pixels at the edge still get their share.
+        canvas.splat(-0.5, 0.0, [1.0; 3]);
+        assert_eq!(canvas.pixels()[0], [0.5; 3]);
     }
 
     #[test]
@@ -246,6 +294,55 @@ mod tests {
         // Half way off the edge, half is black.
         assert!(close(canvas.sample(-0.5, 0.0), [0.5, 0.0, 0.0]));
         assert!(close(canvas.sample(-7.0, 0.0), BLACK));
+    }
+
+    #[test]
+    fn whole_numbers_are_found_below_zero_too() {
+        for (x, below) in [
+            (0.0, 0),
+            (0.99, 0),
+            (1.0, 1),
+            (7.5, 7),
+            (-0.25, -1),
+            (-1.0, -1),
+            (-1.5, -2),
+            (-7.0, -7),
+            (123456.7, 123456),
+        ] {
+            assert_eq!(floor(x), below, "{x}");
+            assert_eq!(floor(x), x.floor() as isize, "{x}");
+        }
+    }
+
+    #[test]
+    fn sampling_outside_the_picture_gives_black() {
+        let mut canvas = Canvas::new(3, 2);
+        canvas.pixels_mut().fill([1.0; 3]);
+        // A pixel or more outside, however far, and at what is no place at all.
+        for (x, y) in [
+            (-1.0, 0.5),
+            (3.0, 0.5),
+            (1.0, -1.5),
+            (1.0, 2.0),
+            (1e30, 1.0),
+            (-1e30, -1e30),
+            (f32::INFINITY, 0.0),
+            (0.0, f32::NEG_INFINITY),
+            (f32::NAN, 1.0),
+            (1.0, f32::NAN),
+        ] {
+            assert_eq!(canvas.sample(x, y), BLACK, "at {x}, {y}");
+        }
+        // Inside, and right up to the last pixel, it is the picture.
+        assert!(close(canvas.sample(1.5, 0.5), [1.0; 3]));
+        assert!(close(canvas.sample(2.0, 1.0), [1.0; 3]));
+        assert!(close(canvas.sample(0.0, 0.0), [1.0; 3]));
+        // Half a pixel past an edge, half is black. Past two edges, three quarters.
+        assert!(close(canvas.sample(2.5, 1.0), [0.5; 3]));
+        assert!(close(canvas.sample(2.0, 1.5), [0.5; 3]));
+        assert!(close(canvas.sample(-0.5, 0.0), [0.5; 3]));
+        assert!(close(canvas.sample(-0.5, -0.5), [0.25; 3]));
+        assert!(close(canvas.sample(2.5, 1.5), [0.25; 3]));
     }
 
     #[test]
