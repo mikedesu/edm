@@ -103,6 +103,7 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
             ("", "on the line of the bar: go to that place in the file"),
             ("", "on the title in the bar: stop and start the sound"),
             ("", "on a visual: the next visual"),
+            ("", "on a key named on the bottom line: what that key does"),
             (
                 "right button",
                 "go back: out of a folder, a list or a visual",
@@ -1237,6 +1238,11 @@ impl Player {
                 _ => None,
             };
         }
+        // A click on a key that the note line names is that key pressed.
+        if mouse.did == MouseDid::Down(Button::Left) && frame.note == Some(mouse.y) {
+            self.grab = None;
+            return self.key_on_note(mouse.x);
+        }
         let line = self.line_at(&frame, mouse.y);
         match mouse.did {
             MouseDid::WheelUp => self.roll(-WHEEL_LINES),
@@ -1254,6 +1260,36 @@ impl Player {
             _ => {}
         }
         None
+    }
+
+    /// What the keys do on the screen that is showing, for the note line.
+    fn keys_for(&self) -> &'static [(&'static str, &'static str)] {
+        if self.help.is_some() {
+            return HELP_KEYS;
+        }
+        match &self.over {
+            Over::Browser(_) => BROWSER_KEYS,
+            Over::Picker(_) => PICKER_KEYS,
+            _ if self.shown.is_some() => FILTERED_KEYS,
+            _ => LIST_KEYS,
+        }
+    }
+
+    /// Whether the note line names the keys just now. It does not while something is being
+    /// typed on it, nor while it tells of something that has just happened. The list of
+    /// keys has nothing else to say there.
+    fn note_names_keys(&self) -> bool {
+        self.help.is_some()
+            || (self.news.is_none() && !matches!(self.over, Over::Filter | Over::Save(_)))
+    }
+
+    /// The key that a click on column `x` of the note line comes to: the one named there.
+    fn key_on_note(&self, x: u32) -> Option<Key> {
+        if !self.note_names_keys() {
+            return None;
+        }
+        let keys = self.keys_for();
+        key_named(keys[views::key_at(keys, x)?].0)
     }
 
     /// The place in the loaded file that column `x` of the bar stands for, in seconds, in
@@ -1518,8 +1554,7 @@ fn draw_playlist(term: &mut Term, bar: PanelId, player: &mut Player) {
             hint: &name_hint,
         },
         (_, Some((news, _))) => Note::News(news),
-        (_, None) if player.shown.is_some() => Note::Keys(FILTERED_KEYS),
-        (_, None) => Note::Keys(LIST_KEYS),
+        (_, None) => Note::Keys(player.keys_for()),
     };
     views::draw_note(term, &frame, &note);
     if frame.bar {
@@ -1566,6 +1601,7 @@ fn draw_browser(term: &mut Term, bar: PanelId, player: &mut Player) {
         Some((news, _)) => Note::News(news),
         None => Note::Keys(BROWSER_KEYS),
     };
+    debug_assert!(std::ptr::eq(BROWSER_KEYS, player.keys_for()));
     views::draw_note(term, &frame, &note);
     if frame.bar {
         let details = format!("vol {}", player.deck.volume);
@@ -1612,6 +1648,7 @@ fn draw_picker(term: &mut Term, bar: PanelId, player: &mut Player) {
         Some((news, _)) => Note::News(news),
         None => Note::Keys(PICKER_KEYS),
     };
+    debug_assert!(std::ptr::eq(PICKER_KEYS, player.keys_for()));
     views::draw_note(term, &frame, &note);
     if frame.bar {
         let details = format!("vol {}", player.deck.volume);
@@ -1665,7 +1702,7 @@ fn draw_help(term: &mut Term, bar: PanelId, player: &mut Player) {
     };
     views::draw_heading(term, &frame, "keys", None, more);
     views::draw_help(term, &frame, &columns, top);
-    views::draw_note(term, &frame, &Note::Keys(HELP_KEYS));
+    views::draw_note(term, &frame, &Note::Keys(player.keys_for()));
     if frame.bar {
         let details = format!("vol {}", player.deck.volume);
         views::draw_bar(term, bar, &player.deck.bar(&details));
@@ -1707,6 +1744,22 @@ struct Picker {
     scroll: Scroll,
     /// Why they could not be listed, if they could not.
     trouble: Option<String>,
+}
+
+/// The key that a name on the note line stands for, where it stands for one key. "↑ ↓"
+/// stands for two, and "any key" for the one that does nothing else on any screen.
+fn key_named(name: &str) -> Option<Key> {
+    let mut letters = name.chars();
+    Some(match (name, letters.next(), letters.next()) {
+        ("enter", ..) => Key::Enter,
+        ("space", ..) => Key::Char(' '),
+        ("tab", ..) => Key::Tab,
+        ("esc" | "any key", ..) => Key::Escape,
+        ("→", ..) => Key::Right,
+        ("←", ..) => Key::Left,
+        (_, Some(letter), None) => Key::Char(letter),
+        _ => return None,
+    })
 }
 
 /// What fills the terminal and takes the keys.
@@ -2821,8 +2874,8 @@ mod tests {
         mouse(&mut player, MouseDid::Up(Button::Left), 3, 3);
         assert_eq!(loaded(&player), Some("A"));
 
-        // A click under the last file, on the heading or on the note plays nothing.
-        for y in [7, 11, 0, 1, 12] {
+        // A click under the last file or on the heading plays nothing.
+        for y in [7, 11, 0, 1] {
             click(&mut player, y);
             assert_eq!(loaded(&player), Some("A"), "after a click on line {y}");
         }
@@ -2890,9 +2943,9 @@ mod tests {
         let scratch = Scratch::new();
         let mut player = player_at_home(&scratch, &[]);
         player.page = 10;
-        // Not on the heading or the note, which say nothing of the kind.
+        // Not on the heading, which says nothing of the kind.
         click(&mut player, 0);
-        click(&mut player, 12);
+        click(&mut player, 1);
         assert_eq!(player.at(), At::List);
         click(&mut player, 6);
         assert_eq!(player.at(), At::Browser);
@@ -3186,6 +3239,85 @@ mod tests {
         );
         assert_eq!(hidden(&mut player, MouseDid::WheelUp, 14), None);
         assert_eq!(player.deck.volume, 60);
+    }
+
+    #[test]
+    fn every_key_named_on_a_note_line_is_a_key_or_two() {
+        for keys in [
+            LIST_KEYS,
+            FILTERED_KEYS,
+            BROWSER_KEYS,
+            PICKER_KEYS,
+            HELP_KEYS,
+        ] {
+            for (name, does) in keys {
+                assert!(
+                    key_named(name).is_some() || *name == "↑ ↓",
+                    "{name} ({does}) is no key"
+                );
+            }
+        }
+        assert_eq!(key_named("enter"), Some(Key::Enter));
+        assert_eq!(key_named("space"), Some(Key::Char(' ')));
+        assert_eq!(key_named("?"), Some(Key::Char('?')));
+        assert_eq!(key_named("→"), Some(Key::Right));
+        assert_eq!(key_named("↑ ↓"), None);
+        assert_eq!(key_named(""), None);
+    }
+
+    #[test]
+    fn a_click_on_a_key_named_on_the_bottom_line_is_that_key_pressed() {
+        let scratch = Scratch::new();
+        let mut player = player_at_home(&scratch, &["a", "b"]);
+        player.page = 10;
+        player.play(0);
+        // The note is on line 12: " enter play   space pause   a add   / filter   ? keys ".
+        let left = MouseDid::Down(Button::Left);
+        assert_eq!(mouse(&mut player, left, 2, 12), Some(Key::Enter));
+        assert_eq!(
+            mouse(&mut player, left, 9, 12),
+            Some(Key::Enter),
+            "what it does"
+        );
+        assert_eq!(mouse(&mut player, left, 14, 12), Some(Key::Char(' ')));
+        assert_eq!(mouse(&mut player, left, 28, 12), Some(Key::Char('a')));
+        assert_eq!(mouse(&mut player, left, 36, 12), Some(Key::Char('/')));
+        assert_eq!(mouse(&mut player, left, 46, 12), Some(Key::Char('?')));
+        // Letting go there, and the right button, come to nothing.
+        assert_eq!(mouse(&mut player, MouseDid::Up(Button::Left), 2, 12), None);
+        assert_eq!(
+            mouse(&mut player, MouseDid::Down(Button::Right), 2, 12),
+            None
+        );
+        // Past the last of them there is nothing to click.
+        assert_eq!(mouse(&mut player, left, 300, 12), None);
+
+        // While the line tells of something that has just happened, it names no keys.
+        player.say("something happened".into());
+        assert_eq!(mouse(&mut player, left, 2, 12), None);
+        player.news = None;
+        // Nor while something is typed on it.
+        player.over = Over::Filter;
+        assert_eq!(mouse(&mut player, left, 2, 12), None);
+        // With a filter on, it names other keys: " esc end the filter  ".
+        type_filter(&mut player, "a");
+        player.over = Over::Nothing;
+        assert_eq!(mouse(&mut player, left, 2, 12), Some(Key::Escape));
+
+        // The folders have their own: " ↑ ↓ move   → open, mark   ← back   m mark ". The
+        // columns clicked are within the same key however wide an arrow is taken to be:
+        // a test runs in no locale, and libc then gives an arrow no width.
+        player.end_filter();
+        player.open_browser();
+        assert_eq!(mouse(&mut player, left, 2, 12), None, "two keys in one");
+        assert_eq!(mouse(&mut player, left, 12, 12), Some(Key::Right));
+        assert_eq!(mouse(&mut player, left, 28, 12), Some(Key::Left));
+        // And the list of keys has one, whatever lies under it.
+        player.help = Some(0);
+        assert_eq!(mouse(&mut player, left, 2, 12), Some(Key::Escape));
+        assert_eq!(player.help, Some(0), "the click itself put it away");
+        assert!(player.help_key(Key::Escape));
+        assert_eq!(player.help, None);
     }
 
     #[test]

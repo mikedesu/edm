@@ -163,8 +163,9 @@ pub fn draw_note(term: &mut Term, frame: &Frame, note: &Note) {
     match note {
         Note::Keys(keys) => {
             for (key, does) in *keys {
-                line.put(&format!(" {key}"), DETAIL);
-                line.put(&format!(" {does}  "), DIM);
+                let (key, does) = key_as_written(key, does);
+                line.put(&key, DETAIL);
+                line.put(&does, DIM);
             }
         }
         Note::News(news) => line.put(&format!(" {news}"), TITLE),
@@ -175,6 +176,22 @@ pub fn draw_note(term: &mut Term, frame: &Frame, note: &Note) {
             line.put_tail(&format!("{typed}█"), TITLE);
         }
     }
+}
+
+/// A key and what it does, as the note line writes them one after another.
+fn key_as_written(key: &str, does: &str) -> (String, String) {
+    (format!(" {key}"), format!(" {does}  "))
+}
+
+/// Which of `keys`, set out on the note line, is at column `x` of it: the place in `keys`
+/// of the key whose name or whose doing is written there.
+pub fn key_at(keys: &[(&str, &str)], x: u32) -> Option<usize> {
+    let mut end = 0;
+    keys.iter().position(|(key, does)| {
+        let (key, does) = key_as_written(key, does);
+        end += (term::columns(&key) + term::columns(&does)) as u32;
+        x < end
+    })
 }
 
 /// The playlist as it is to be shown.
@@ -425,6 +442,22 @@ pub fn draw_bar(term: &mut Term, panel: PanelId, bar: &Bar) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_column_of_the_note_line_belongs_to_the_key_written_there() {
+        // " enter play   space pause   m mark  " with the columns counted from nought. No
+        // arrows here: how wide libc takes one to be depends on the locale, and a test
+        // runs in none.
+        let keys = [("enter", "play"), ("space", "pause"), ("m", "mark")];
+        assert_eq!(key_at(&keys, 0), Some(0));
+        assert_eq!(key_at(&keys, 12), Some(0), "the gap after a key is its own");
+        assert_eq!(key_at(&keys, 13), Some(1));
+        assert_eq!(key_at(&keys, 26), Some(1));
+        assert_eq!(key_at(&keys, 27), Some(2));
+        assert_eq!(key_at(&keys, 35), Some(2));
+        assert_eq!(key_at(&keys, 36), None);
+        assert_eq!(key_at(&[], 0), None);
+    }
 
     #[test]
     fn times_read_as_minutes_and_seconds() {
