@@ -170,6 +170,27 @@ impl Scroll {
         // No empty lines under the list while there are lines above the screen to show.
         self.top = self.top.min(len.saturating_sub(height));
     }
+
+    /// Move the part on screen `by` lines, the way a wheel does: at once, and not only when
+    /// the cursor has come to the edge. The cursor is taken along only as far as it must
+    /// go to stay on screen with some lines around it, which is where `settle` wants it.
+    pub fn roll(&mut self, by: isize, len: usize, height: usize) {
+        let last_top = len.saturating_sub(height);
+        self.top = self.top.saturating_add_signed(by).min(last_top);
+        if height == 0 || len == 0 {
+            return;
+        }
+        let margin = MARGIN.min((height - 1) / 2);
+        let last_shown = (self.top + height - 1).min(len - 1);
+        // At either end of the list there is nothing further to keep in sight.
+        let lowest = if self.top == 0 { 0 } else { self.top + margin };
+        let highest = if self.top == last_top {
+            last_shown
+        } else {
+            last_shown.saturating_sub(margin)
+        };
+        self.cursor = self.cursor.clamp(lowest, highest.max(lowest));
+    }
 }
 
 #[cfg(test)]
@@ -179,6 +200,71 @@ mod tests {
     fn list(count: usize) -> Playlist {
         let tracks = (0..count).map(|n| PathBuf::from(format!("/m/{n}.mp3")));
         Playlist::new(tracks.collect(), None)
+    }
+
+    #[test]
+    fn a_wheel_moves_what_is_on_screen_and_the_cursor_only_when_it_must() {
+        // A hundred lines, ten of them on screen, the cursor in the middle of those.
+        let mut scroll = Scroll { cursor: 5, top: 0 };
+        scroll.roll(3, 100, 10);
+        assert_eq!(scroll, Scroll { cursor: 5, top: 3 });
+        // It is taken along once it would be less than two lines from the edge.
+        scroll.roll(3, 100, 10);
+        assert_eq!(scroll, Scroll { cursor: 8, top: 6 });
+        scroll.roll(-3, 100, 10);
+        assert_eq!(scroll, Scroll { cursor: 8, top: 3 });
+        scroll.roll(-3, 100, 10);
+        assert_eq!(scroll, Scroll { cursor: 7, top: 0 });
+        // Drawing the list leaves all of that as it is.
+        let rolled = scroll;
+        scroll.settle(100, 10);
+        assert_eq!(scroll, rolled);
+
+        // It stops at the ends, where the cursor may go to the very first and last line.
+        scroll.roll(-3, 100, 10);
+        assert_eq!(scroll, Scroll { cursor: 7, top: 0 });
+        scroll.cursor = 0;
+        scroll.roll(isize::MAX, 100, 10);
+        assert_eq!(
+            scroll,
+            Scroll {
+                cursor: 92,
+                top: 90
+            }
+        );
+        scroll.cursor = 99;
+        scroll.roll(1, 100, 10);
+        assert_eq!(
+            scroll,
+            Scroll {
+                cursor: 99,
+                top: 90
+            }
+        );
+        scroll.settle(100, 10);
+        assert_eq!(
+            scroll,
+            Scroll {
+                cursor: 99,
+                top: 90
+            }
+        );
+    }
+
+    #[test]
+    fn a_wheel_does_nothing_to_a_list_that_is_all_on_screen() {
+        let mut scroll = Scroll { cursor: 2, top: 0 };
+        scroll.roll(3, 4, 10);
+        assert_eq!(scroll, Scroll { cursor: 2, top: 0 });
+        scroll.roll(-3, 0, 10);
+        assert_eq!(scroll, Scroll { cursor: 2, top: 0 });
+        // A screen with no room for the list at all.
+        scroll.roll(3, 40, 0);
+        assert_eq!(scroll, Scroll { cursor: 2, top: 3 });
+        // And one of a single line, which has no room for lines around the cursor.
+        let mut scroll = Scroll { cursor: 0, top: 0 };
+        scroll.roll(3, 40, 1);
+        assert_eq!(scroll, Scroll { cursor: 3, top: 3 });
     }
 
     #[test]

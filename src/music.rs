@@ -16,7 +16,7 @@ use crate::effects::{self, Scene};
 use crate::library::{self, Places, Saved};
 use crate::playlist::{self, Playlist, Scroll};
 use crate::tags::{self, Tag, Tags};
-use crate::term::{Blitter, Key, PanelId, Term};
+use crate::term::{Blitter, Key, Mouse, MouseDid, PanelId, Term};
 use crate::views::{self, Bar, Frame, HelpLine, Note};
 use crate::{DEFAULT_CELL_PX, IDLE_POLL, NAME, Options, Result};
 
@@ -93,6 +93,13 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
             ("i", "keep the bar with the title up"),
             ("s", "show the frame rate"),
             ("esc", "back to the playlist"),
+        ],
+    ),
+    (
+        "With the mouse",
+        &[
+            ("wheel", "move through a list"),
+            ("shift", "held, leaves the mouse to the terminal"),
         ],
     ),
 ];
@@ -183,6 +190,9 @@ const PACE_PERIOD: Duration = Duration::from_millis(500);
 /// beat to land on.
 const AUTO_EVERY: f32 = 20.0;
 const AUTO_WAIT: f32 = 2.0;
+
+/// How many lines a list moves for one step of the wheel.
+const WHEEL_LINES: isize = 3;
 
 /// How long before the end of a file the one that follows it is lined up, in seconds, so
 /// that the two play with no gap between them. A decoder needs a tenth of a second to
@@ -1083,6 +1093,41 @@ impl Player {
         self.scroll.step(by, self.rows());
     }
 
+    /// Something the mouse did. Where that comes to the same as a key being pressed, the
+    /// key is returned, and the caller is to take it for one.
+    fn mouse(&mut self, mouse: Mouse) -> Option<Key> {
+        match mouse.did {
+            MouseDid::WheelUp => self.roll(-WHEEL_LINES),
+            MouseDid::WheelDown => self.roll(WHEEL_LINES),
+            _ => {}
+        }
+        None
+    }
+
+    /// Move the list that is showing `by` lines, the way a wheel does.
+    fn roll(&mut self, by: isize) {
+        let page = self.page;
+        if let Some(top) = &mut self.help {
+            // Where it is drawn, this is brought back to the last line that shows anything.
+            *top = top.saturating_add_signed(by);
+        } else {
+            match &mut self.over {
+                Over::Browser(browser) => {
+                    let count = browser.entries().len();
+                    browser.scroll.roll(by, count, page);
+                }
+                Over::Picker(picker) => picker.scroll.roll(by, picker.lists.len(), page),
+                // The playlist shows under these, and behind a visual it is not seen.
+                Over::Nothing | Over::Filter | Over::Save(_) if !self.visual => {
+                    let rows = self.rows();
+                    self.scroll.roll(by, rows, page);
+                }
+                _ => return,
+            }
+        }
+        self.changed = true;
+    }
+
     /// Whether something on screen has gone out of date since this was last asked.
     fn take_changed(&mut self) -> bool {
         if let Some((_, until)) = self.news
@@ -1606,6 +1651,9 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
     audio.set_volume(options.volume);
 
     let mut term = Term::new()?;
+    if options.mouse && !term.hear_mouse() {
+        notes.push("the terminal could not be asked for the mouse".into());
+    }
     term.set_backdrop(views::GROUND);
     let blitter = crate::choose_blitter(&mut term, options.blitter, &mut notes);
     let bar = term.add_panel()?;
@@ -1685,6 +1733,15 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
             }
             stale = true;
             bar_until = Instant::now() + BAR_LINGER;
+            // The mouse is not a key, and the screens that take every key for their own
+            // must not get it. What it did may come to the same as a key, though.
+            let key = match key {
+                Key::Mouse(mouse) => match player.mouse(mouse) {
+                    Some(key) => key,
+                    None => continue,
+                },
+                key => key,
+            };
             // The browser has first say: the arrows that seek elsewhere go through the
             // folders there.
             let taken = player.help_key(key)
@@ -2417,6 +2474,85 @@ mod tests {
         player.follow();
         assert_eq!(loaded(&player), Some("B"));
         assert_eq!(player.deck.began_at, 0.0);
+    }
+
+    /// What the player makes of the mouse doing `did` over column `x` of line `y`.
+    fn mouse(player: &mut Player, did: MouseDid, x: u32, y: u32) -> Option<Key> {
+        player.mouse(Mouse { did, x, y })
+    }
+
+    #[test]
+    fn the_wheel_moves_the_playlist_at_once_and_the_cursor_only_when_it_must() {
+        let names: Vec<String> = (0..40).map(|n| format!("file{n}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut player = player(&names);
+        // Ten lines of the playlist are on screen.
+        player.page = 10;
+        player.take_changed();
+        assert_eq!(mouse(&mut player, MouseDid::WheelDown, 5, 5), None);
+        assert_eq!(player.scroll, Scroll { cursor: 5, top: 3 });
+        assert!(player.take_changed(), "the screen has to show it");
+        mouse(&mut player, MouseDid::WheelUp, 5, 5);
+        mouse(&mut player, MouseDid::WheelUp, 5, 5);
+        assert_eq!(player.scroll, Scroll { cursor: 5, top: 0 });
+
+        // With a filter on, it moves through what shows.
+        type_filter(&mut player, "file1");
+        assert_eq!(player.rows(), 11);
+        mouse(&mut player, MouseDid::WheelDown, 5, 5);
+        assert_eq!(player.scroll.top, 1, "eleven lines leave one to move by");
+
+        // Behind a visual the playlist stays where it is.
+        player.end_filter();
+        let before = player.scroll;
+        player.visual = true;
+        player.take_changed();
+        mouse(&mut player, MouseDid::WheelDown, 5, 5);
+        assert_eq!(player.scroll, before);
+        assert!(!player.take_changed());
+    }
+
+    #[test]
+    fn the_wheel_moves_whatever_list_lies_over_the_playlist() {
+        let scratch = Scratch::new();
+        let mut player = player_at_home(&scratch, &[]);
+        for n in 0..30 {
+            scratch.file(&format!("Music/many/{n:02}.mp3"));
+        }
+        player.page = 10;
+
+        // The browser of folders, in a folder of thirty files.
+        player.open_browser();
+        keys(&mut player, &[Key::Down, Key::Down, Key::Right]);
+        let Over::Browser(browser) = &player.over else {
+            panic!("the browser is not up");
+        };
+        assert_eq!(browser.entries().len(), 30, "in {:?}", browser.folder());
+        mouse(&mut player, MouseDid::WheelDown, 0, 0);
+        let Over::Browser(browser) = &player.over else {
+            panic!("the browser is not up");
+        };
+        assert_eq!(browser.scroll, Scroll { cursor: 5, top: 3 });
+        assert_eq!(
+            player.scroll,
+            Scroll::default(),
+            "the playlist is behind it"
+        );
+
+        // The list of keys, over that.
+        player.help = Some(0);
+        mouse(&mut player, MouseDid::WheelDown, 0, 0);
+        assert_eq!(player.help, Some(3));
+        mouse(&mut player, MouseDid::WheelUp, 0, 0);
+        mouse(&mut player, MouseDid::WheelUp, 0, 0);
+        assert_eq!(player.help, Some(0), "the wheel put the list of keys away");
+        let Over::Browser(browser) = &player.over else {
+            panic!("the browser is not up");
+        };
+        assert_eq!(
+            browser.scroll.top, 3,
+            "the wheel went through to the browser"
+        );
     }
 
     /// A player whose home folder is `scratch`, with music in it to find.

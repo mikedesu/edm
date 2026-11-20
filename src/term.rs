@@ -114,8 +114,44 @@ pub enum Key {
     Resize,
     /// Input is closed.
     Eof,
+    /// Something a mouse did. It comes only once [`Term::hear_mouse`] has asked for it.
+    Mouse(Mouse),
     Other,
 }
+
+/// A button of a mouse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Left,
+    Middle,
+    Right,
+}
+
+/// What a mouse did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseDid {
+    /// A button went down.
+    Down(Button),
+    /// The mouse came over another cell with the button held.
+    Dragged(Button),
+    /// The button was let go.
+    Up(Button),
+    /// The wheel was turned a step: away from the hand, or towards it.
+    WheelUp,
+    WheelDown,
+}
+
+/// Something a mouse did, and the cell it was over: columns and lines from the top left
+/// of the terminal, counted from nought.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mouse {
+    pub did: MouseDid,
+    pub x: u32,
+    pub y: u32,
+}
+
+/// The button that is down, and the cell it was last reported over.
+type Held = Option<(Button, u32, u32)>;
 
 /// The keys that turn a letter into a command instead of text when held down with it.
 const CHORD: u32 = ffi::NCKEY_MOD_CTRL
@@ -136,6 +172,9 @@ pub struct Term {
     plane: *mut ffi::ncplane,
     /// Planes that lie over the picture. notcurses frees them when it stops.
     panels: Vec<*mut ffi::ncplane>,
+    /// The terminal has been asked to report the mouse.
+    mouse: bool,
+    held: Held,
 }
 
 /// Leave the signals that tell of a resized terminal to notcurses. This has to be called
@@ -192,7 +231,26 @@ impl Term {
             nc,
             plane,
             panels: Vec::new(),
+            mouse: false,
+            held: None,
         })
+    }
+
+    /// Ask the terminal to report the mouse: its buttons going down and coming up, the
+    /// mouse moving with a button held, and the wheel. Returns whether it could be asked.
+    /// notcurses gives the mouse back when it stops.
+    ///
+    /// While a program has the mouse, a terminal selects text with it only with the shift
+    /// key held.
+    pub fn hear_mouse(&mut self) -> bool {
+        let events = ffi::NCMICE_BUTTON_EVENT | ffi::NCMICE_DRAG_EVENT;
+        // SAFETY: the context is live.
+        if unsafe { ffi::notcurses_mice_enable(self.nc, events) } != 0 {
+            return false;
+        }
+        self.mouse = true;
+        leave_shift_to_the_terminal();
+        true
     }
 
     /// Terminal size as (columns, rows).
@@ -449,6 +507,15 @@ impl Term {
         let id = unsafe { ffi::notcurses_get(self.nc, &deadline, &mut input) };
         match id {
             0 | u32::MAX => None, // nothing pending, or an input error
+            // A mouse that was not asked for is not listened to. Reports of it come all the
+            // same from a terminal that some other program left the mouse switched on in.
+            c_api::NCKEY_MOTION..=c_api::NCKEY_BUTTON11 if !self.mouse => Some(Key::Other),
+            // The mouse comes before the keys that are let go: a button coming up counts.
+            c_api::NCKEY_MOTION..=c_api::NCKEY_BUTTON11 => {
+                let released = input.evtype == ffi::ncintype_e_NCTYPE_RELEASE;
+                let mouse = mouse_did(id, released, input.x, input.y, &mut self.held);
+                Some(mouse.map_or(Key::Other, Key::Mouse))
+            }
             _ if input.evtype == ffi::ncintype_e_NCTYPE_RELEASE => Some(Key::Other),
             c_api::NCKEY_RESIZE => Some(Key::Resize),
             c_api::NCKEY_EOF => Some(Key::Eof),
@@ -472,6 +539,72 @@ impl Term {
             // notcurses fills it in with the key itself where the terminal gave none.
             _ => Some(typed(input.eff_text[0])),
         }
+    }
+}
+
+/// What the mouse did, made out from a report of notcurses: `id` is the key it names the
+/// report by, `released` says that a button came up, and `x` and `y` are the cell.
+///
+/// notcurses does not say when a report is of the mouse moving with a button held. Such a
+/// report looks like the button going down again. So `held` keeps the button that is down
+/// and the cell it was last reported over, and a button that goes down while it is held
+/// has been dragged. A report over the same cell again says nothing new and gives `None`:
+/// a terminal that reports the mouse by the pixel sends many of those.
+fn mouse_did(id: u32, released: bool, x: i32, y: i32, held: &mut Held) -> Option<Mouse> {
+    let (x, y) = (u32::try_from(x).ok()?, u32::try_from(y).ok()?);
+    let button = match id {
+        // The wheel is a button that only goes down.
+        c_api::NCKEY_SCROLL_UP | c_api::NCKEY_SCROLL_DOWN if released => return None,
+        c_api::NCKEY_SCROLL_UP => {
+            let did = MouseDid::WheelUp;
+            return Some(Mouse { did, x, y });
+        }
+        c_api::NCKEY_SCROLL_DOWN => {
+            let did = MouseDid::WheelDown;
+            return Some(Mouse { did, x, y });
+        }
+        c_api::NCKEY_BUTTON1 => Button::Left,
+        c_api::NCKEY_BUTTON2 => Button::Middle,
+        c_api::NCKEY_BUTTON3 => Button::Right,
+        // The mouse moving with no button down, the wheel turned sideways, and buttons
+        // beyond the third.
+        _ => return None,
+    };
+    let did = if released {
+        if matches!(held, Some((down, ..)) if *down == button) {
+            *held = None;
+        }
+        MouseDid::Up(button)
+    } else {
+        match *held {
+            Some((down, at_x, at_y)) if down == button => {
+                if (at_x, at_y) == (x, y) {
+                    return None;
+                }
+                *held = Some((button, x, y));
+                MouseDid::Dragged(button)
+            }
+            _ => {
+                *held = Some((button, x, y));
+                MouseDid::Down(button)
+            }
+        }
+    };
+    Some(Mouse { did, x, y })
+}
+
+/// Tell the terminal that the shift key with the mouse is its own again.
+///
+/// With every request for the mouse, and again when it gives the mouse back, notcurses
+/// asks the terminal to send it the shift key as well (`CSI > 1 s`, XTSHIFTESCAPE). A
+/// terminal that does as asked no longer selects text while shift is held, which is the
+/// one way left to select any while a program has the mouse. This takes the request
+/// back. A terminal that knows nothing of either request ignores both.
+fn leave_shift_to_the_terminal() {
+    use std::io::Write;
+    // The terminal itself, whatever the output of the program has been pointed at.
+    if let Ok(mut terminal) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+        let _ = terminal.write_all(b"\x1b[>0s");
     }
 }
 
@@ -576,12 +709,105 @@ impl Drop for Term {
     fn drop(&mut self) {
         // SAFETY: `nc` came from notcurses_core_init and is stopped exactly once.
         unsafe { ffi::notcurses_stop(self.nc) };
+        if self.mouse {
+            // Giving the mouse back, notcurses asked for the shift key once more.
+            leave_shift_to_the_terminal();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a run of reports comes to: each is the key notcurses names it by, whether a
+    /// button came up, and the cell.
+    fn mouse_dids(reports: &[(u32, bool, i32, i32)]) -> Vec<Option<(MouseDid, u32, u32)>> {
+        let mut held = None;
+        let read = |&(id, released, x, y): &(u32, bool, i32, i32)| {
+            mouse_did(id, released, x, y, &mut held).map(|mouse| (mouse.did, mouse.x, mouse.y))
+        };
+        reports.iter().map(read).collect()
+    }
+
+    #[test]
+    fn a_button_goes_down_and_comes_up_where_the_mouse_is() {
+        use MouseDid::{Down, Up};
+        let (left, right) = (c_api::NCKEY_BUTTON1, c_api::NCKEY_BUTTON3);
+        let dids = mouse_dids(&[
+            (left, false, 9, 4),
+            (left, true, 9, 4),
+            (right, false, 0, 0),
+            (right, true, 0, 0),
+            (c_api::NCKEY_BUTTON2, false, 3, 3),
+        ]);
+        assert_eq!(
+            dids,
+            [
+                Some((Down(Button::Left), 9, 4)),
+                Some((Up(Button::Left), 9, 4)),
+                Some((Down(Button::Right), 0, 0)),
+                Some((Up(Button::Right), 0, 0)),
+                Some((Down(Button::Middle), 3, 3)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_button_that_goes_down_while_it_is_held_has_been_dragged() {
+        use MouseDid::{Down, Dragged, Up};
+        let left = c_api::NCKEY_BUTTON1;
+        let dids = mouse_dids(&[
+            (left, false, 9, 4),
+            (left, false, 10, 4),
+            // A terminal that reports by the pixel says this many times over for one cell.
+            (left, false, 10, 4),
+            (left, false, 10, 5),
+            (left, true, 10, 5),
+            // Let go and pressed again in the same place, it is a second click.
+            (left, false, 10, 5),
+            (left, true, 10, 5),
+        ]);
+        assert_eq!(
+            dids,
+            [
+                Some((Down(Button::Left), 9, 4)),
+                Some((Dragged(Button::Left), 10, 4)),
+                None,
+                Some((Dragged(Button::Left), 10, 5)),
+                Some((Up(Button::Left), 10, 5)),
+                Some((Down(Button::Left), 10, 5)),
+                Some((Up(Button::Left), 10, 5)),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_wheel_is_told_by_its_steps_and_the_rest_is_left_out() {
+        let dids = mouse_dids(&[
+            (c_api::NCKEY_SCROLL_UP, false, 5, 2),
+            (c_api::NCKEY_SCROLL_DOWN, false, 5, 2),
+            (c_api::NCKEY_SCROLL_DOWN, true, 5, 2),
+            // The mouse moving with nothing held, the wheel sideways, a fourth button.
+            (c_api::NCKEY_MOTION, true, 6, 2),
+            (c_api::NCKEY_BUTTON6, false, 6, 2),
+            (c_api::NCKEY_BUTTON8, false, 6, 2),
+            // A report from outside the terminal.
+            (c_api::NCKEY_BUTTON1, false, -1, 2),
+        ]);
+        assert_eq!(
+            dids,
+            [
+                Some((MouseDid::WheelUp, 5, 2)),
+                Some((MouseDid::WheelDown, 5, 2)),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+    }
 
     #[test]
     fn best_blitter_is_the_densest_detected() {

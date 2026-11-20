@@ -70,6 +70,7 @@ Options:
       --start <SECS>    Start this far into the first file
       --volume <0-100>  Sound volume in percent [default: 100]
       --no-audio        Play without sound
+      --no-mouse        Leave the mouse to the terminal while music plays
       --stats           Show the frame rate while playing
   -h, --help            Print this help
 
@@ -137,6 +138,9 @@ struct Options {
     start: f64,
     volume: u8,
     audio: bool,
+    /// Whether the music player takes the mouse. While it does, the terminal selects text
+    /// with it only with the shift key held.
+    mouse: bool,
     stats: bool,
 }
 
@@ -152,6 +156,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Options>>
         start: 0.0,
         volume: 100,
         audio: true,
+        mouse: true,
         stats: false,
     };
 
@@ -213,6 +218,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Options>>
                 options.volume = volume;
             }
             "--no-audio" => options.audio = false,
+            "--no-mouse" => options.mouse = false,
             "--stats" => options.stats = true,
             option if option.starts_with('-') => {
                 return Err(format!("unknown option '{option}'").into());
@@ -779,6 +785,7 @@ mod tests {
             start: 0.0,
             volume: 100,
             audio: true,
+            mouse: true,
             stats: false,
         };
         assert_eq!(options, defaults);
@@ -798,6 +805,7 @@ mod tests {
             "--volume",
             "0",
             "--no-audio",
+            "--no-mouse",
             "--stats",
             "a.mp4",
         ];
@@ -808,6 +816,7 @@ mod tests {
         assert_eq!(options.start, 12.5);
         assert_eq!(options.volume, 0);
         assert!(!options.audio);
+        assert!(!options.mouse);
         assert!(options.stats);
         assert_eq!(options.paths, [PathBuf::from("a.mp4")]);
     }

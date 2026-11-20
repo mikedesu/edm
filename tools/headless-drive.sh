@@ -20,6 +20,15 @@
 #   tail:N        print the last N lines of the screen
 #   shot:OUT.png  paint the screen to a picture, colours and all, with termshot.py
 #   resize:COLSxROWS
+#   click:COLxLINE         click the left button of a mouse there. Columns and lines are
+#                          counted from 1, as the lines of `show` are counted
+#   rclick:COLxLINE        click the right button
+#   wheel:up@COLxLINE      turn the wheel one step with the mouse there: up or down
+#   drag:COLxLINE:COLxLINE press the left button at the first place, move to the second
+#                          cell by cell, and let go
+#   modes         print what the program has asked of the terminal, as tmux has it: the
+#                 other screen, the mouse, a cursor that shows. After the program has
+#                 ended, this tells whether it gave everything back
 #   cpu           print the processor time the program has used, and its threads
 #   status        print what the program wrote to stderr, and its exit status if it has ended
 #
@@ -33,6 +42,11 @@
 #   tools/headless-drive.sh wait:1 show key:q wait:0.3 status -- \
 #       env HOME=/tmp/t/home XDG_DATA_HOME=/tmp/t/data XDG_STATE_HOME=/tmp/t/state \
 #       target/release/edm --no-audio ~/Music/an-album
+#
+# The mouse is typed in: what a terminal would report of it goes to the program as if it
+# had come from one. That works for a program that reads the mouse the way xterm reports it
+# when asked with 1006, the "SGR" way, as notcurses does. It is typed whether or not the
+# program has asked for the mouse: `modes` tells whether it has.
 #
 # Limits: as with headless-shot.sh, this shows what the program emits and what tmux keeps of
 # it, not how a real terminal draws it. The screen printed as text has no colours: where the
@@ -88,6 +102,21 @@ trap cleanup EXIT
 
 screen() { "${private_tmux[@]}" capture-pane -p -t drive; }
 
+# Type a report of the mouse: the number of what it did, the column and the line, and `M`
+# for a button that went down or `m` for one that came up.
+mouse() {
+    "${private_tmux[@]}" send-keys -t drive -l "$(printf '\033[<%d;%d;%d%s' "$1" "$2" "$3" "$4")"
+}
+
+# The column and the line of a place written COLxLINE.
+place() {
+    case "$1" in
+        *[!0-9x]* | x* | *x | *x*x*) echo "not a place, COLxLINE: $1" >&2 && exit 2 ;;
+        *x*) echo "${1%x*} ${1#*x}" ;;
+        *) echo "not a place, COLxLINE: $1" >&2 && exit 2 ;;
+    esac
+}
+
 for step in ${steps[@]+"${steps[@]}"}; do
     case "$step" in
         key:*)
@@ -107,6 +136,38 @@ for step in ${steps[@]+"${steps[@]}"}; do
         resize:*)
             to=${step#resize:}
             "${private_tmux[@]}" resize-window -t drive -x "${to%x*}" -y "${to#*x}"
+            ;;
+        click:* | rclick:*)
+            button=0
+            [ "${step%%:*}" = rclick ] && button=2
+            read -r col line <<<"$(place "${step#*:}")"
+            mouse "$button" "$col" "$line" M
+            mouse "$button" "$col" "$line" m
+            ;;
+        wheel:up@* | wheel:down@*)
+            button=64
+            [ "${step%%@*}" = wheel:down ] && button=65
+            read -r col line <<<"$(place "${step#*@}")"
+            mouse "$button" "$col" "$line" M
+            ;;
+        drag:*:*)
+            ends=${step#drag:}
+            read -r col line <<<"$(place "${ends%%:*}")"
+            read -r to_col to_line <<<"$(place "${ends#*:}")"
+            mouse 0 "$col" "$line" M
+            # A terminal reports the mouse for every cell it comes over on the way. 32 on
+            # top of the button says that it moved.
+            across=$((to_col - col))
+            down=$((to_line - line))
+            cells=$((${across#-} > ${down#-} ? ${across#-} : ${down#-}))
+            for ((cell = 1; cell <= cells; cell++)); do
+                mouse 32 $((col + across * cell / cells)) $((line + down * cell / cells)) M
+            done
+            mouse 0 "$to_col" "$to_line" m
+            ;;
+        modes)
+            "${private_tmux[@]}" display-message -p -t drive \
+                'other screen: #{alternate_on}, mouse: #{mouse_any_flag}, cursor shows: #{cursor_flag}'
             ;;
         cpu)
             # The program is the child of the script in the pane, under whatever name.
