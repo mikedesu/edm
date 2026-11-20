@@ -425,7 +425,7 @@ mod tests {
     #[test]
     fn a_file_that_is_not_there_is_bad_without_asking_ffprobe() {
         assert_eq!(
-            read(Path::new("/nonexistent/demors/no-such-file.mp3")),
+            read(Path::new("/nonexistent/edm/no-such-file.mp3")),
             Tag::Bad("there is no such file".into())
         );
         assert_eq!(read(Path::new("/")), Tag::Bad("it is a folder".into()));

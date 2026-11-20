@@ -13,6 +13,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{self, Path, PathBuf};
 use std::str::Chars;
 
+use crate::NAME;
+
 /// How the names of files end that are taken for music when a folder is looked through:
 /// sound in the usual formats, tracker modules, and the music of old games. A file that is
 /// named outright is played whatever it is called.
@@ -393,8 +395,8 @@ impl Places {
         let data = whole(data).or_else(|| Some(home.as_ref()?.join(".local/share")));
         let state = whole(state).or_else(|| Some(home.as_ref()?.join(".local/state")));
         Self {
-            playlists: data.map(|data| data.join("demors/playlists")),
-            state: state.map(|state| state.join("demors")),
+            playlists: data.map(|data| data.join(NAME).join("playlists")),
+            state: state.map(|state| state.join(NAME)),
             home,
         }
     }
@@ -488,7 +490,7 @@ pub(crate) mod testing {
         pub fn new() -> Self {
             static MADE: AtomicUsize = AtomicUsize::new(0);
             let name = format!(
-                "demors-test-{}-{}",
+                "edm-test-{}-{}",
                 std::process::id(),
                 MADE.fetch_add(1, Ordering::Relaxed)
             );
@@ -776,18 +778,18 @@ mod tests {
         assert_eq!(usual.home.as_deref(), Some(Path::new("/home/someone")));
         assert_eq!(
             usual.playlists.as_deref(),
-            Some(Path::new("/home/someone/.local/share/demors/playlists"))
+            Some(Path::new("/home/someone/.local/share/edm/playlists"))
         );
         assert_eq!(
             usual.state.as_deref(),
-            Some(Path::new("/home/someone/.local/state/demors"))
+            Some(Path::new("/home/someone/.local/state/edm"))
         );
         let moved = places("/home/someone", Some("/srv/data"), Some("/var/state"));
         assert_eq!(
             moved.playlists.as_deref(),
-            Some(Path::new("/srv/data/demors/playlists"))
+            Some(Path::new("/srv/data/edm/playlists"))
         );
-        assert_eq!(moved.state.as_deref(), Some(Path::new("/var/state/demors")));
+        assert_eq!(moved.state.as_deref(), Some(Path::new("/var/state/edm")));
         // A path that does not start at the root is not taken.
         let odd = places("/home/someone", Some("data"), Some("state"));
         assert_eq!(odd, usual);
@@ -800,7 +802,7 @@ mod tests {
         let homeless = Places::from(None, Some("/srv/data".into()), None);
         assert_eq!(
             homeless.playlists.as_deref(),
-            Some(Path::new("/srv/data/demors/playlists"))
+            Some(Path::new("/srv/data/edm/playlists"))
         );
         assert_eq!(homeless.state, None);
     }
@@ -947,14 +949,14 @@ mod tests {
     fn saved_playlists_are_listed_in_order_and_nothing_else_is() {
         let scratch = Scratch::new();
         let places = Places {
-            playlists: Some(scratch.path().join("data/demors/playlists")),
+            playlists: Some(scratch.path().join("data/edm/playlists")),
             ..Places::default()
         };
         // Nothing has been saved yet: the folder is not even there.
         assert_eq!(places.saved().unwrap(), []);
         assert_eq!(
             places.list_file("chill"),
-            Some(scratch.path().join("data/demors/playlists/chill.m3u8"))
+            Some(scratch.path().join("data/edm/playlists/chill.m3u8"))
         );
         for name in ["mix 10", "mix 2", "Chill", "old"] {
             write_list(&places.list_file(name).unwrap(), &[]).unwrap();
@@ -1002,7 +1004,7 @@ mod tests {
     fn the_folder_the_browser_was_in_is_remembered() {
         let scratch = Scratch::new();
         let places = Places {
-            state: Some(scratch.path().join("state/demors")),
+            state: Some(scratch.path().join("state/edm")),
             home: Some(scratch.path().join("home")),
             playlists: None,
         };

@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, FromSample, OutputCallbackInfo, Sample, SampleFormat, SizedSample};
 
-use crate::Result;
 use crate::clock::Reporter;
 use crate::media::PcmPipe;
+use crate::{NAME, Result};
 
 /// Samples per frame. Sound is stereo all the way from the decoder to the device callback.
 pub const CHANNELS: usize = 2;
@@ -363,7 +363,7 @@ impl Audio {
             SampleFormat::U64 => build_stream::<u64>(&device, config, &shared, reporter),
             other => {
                 return Err(format!(
-                    "the sound device takes {other} samples, which demors cannot make"
+                    "the sound device takes {other} samples, which {NAME} cannot make"
                 )
                 .into());
             }
@@ -936,7 +936,7 @@ mod tests {
         wav.extend(b"data");
         wav.extend((samples.len() as u32).to_le_bytes());
         wav.extend(samples);
-        let path = std::env::temp_dir().join(format!("demors-{}-{name}.wav", std::process::id()));
+        let path = std::env::temp_dir().join(format!("edm-{}-{name}.wav", std::process::id()));
         std::fs::write(&path, wav).expect("the temporary directory is writable");
         path
     }
@@ -1005,7 +1005,7 @@ mod tests {
         let clock = Clock::new();
         let mut audio = Audio::open_silent(clock.reporter());
         audio
-            .play(Path::new("/nonexistent/demors-test.wav"), 0.0)
+            .play(Path::new("/nonexistent/edm-test.wav"), 0.0)
             .expect("ffmpeg starts");
         wait_for("the failure to show", || audio.failure().is_some());
         assert_eq!(audio.failure(), Some(Failure::NoSound));

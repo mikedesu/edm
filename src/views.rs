@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+use crate::NAME;
 use crate::library::Entry;
 use crate::playlist::Scroll;
 use crate::tags::Tags;
@@ -129,7 +130,7 @@ pub fn draw_heading(term: &mut Term, frame: &Frame, what: &str, place: Option<&s
     let (cols, _) = term.size();
     let mut line = Line::new(term, y, GROUND);
     line.right(&format!("  {right} "), DETAIL);
-    line.put(" demors  ", PLAYED);
+    line.put(&format!(" {NAME}  "), PLAYED);
     line.put(what, TITLE);
     if let Some(place) = place {
         line.put("  ", TITLE);

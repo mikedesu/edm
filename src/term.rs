@@ -8,7 +8,7 @@ use std::ptr;
 
 use libnotcurses_sys::c_api::{self, ffi};
 
-use crate::Result;
+use crate::{NAME, Result};
 
 unsafe extern "C" {
     /// Columns libc gives a character, or -1 if it does not know it as printable.
@@ -182,7 +182,9 @@ impl Term {
         // support is never used.
         let nc = unsafe { ffi::notcurses_core_init(&options, ptr::null_mut()) };
         if nc.is_null() {
-            return Err("notcurses could not start; demors needs an interactive terminal".into());
+            return Err(
+                format!("notcurses could not start; {NAME} needs an interactive terminal").into(),
+            );
         }
         // SAFETY: `nc` is a live context, which always has a standard plane.
         let plane = unsafe { ffi::notcurses_stdplane(nc) };

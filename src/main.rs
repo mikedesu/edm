@@ -1,5 +1,5 @@
-//! demors: plays video, and music from a playlist with visuals, in the terminal as truecolour
-//! Unicode block glyphs.
+//! edm, the evildojo media player: plays video, and music from a playlist with visuals, in
+//! the terminal as truecolour Unicode block glyphs.
 //!
 //! Pictures are plain RGBA buffers until the last step, where notcurses turns them into
 //! glyphs. For a video an `ffmpeg` child decodes and scales the frames. For music an effect
@@ -41,18 +41,22 @@ use term::{Blitter, Caps, Key, Term};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// What the program is called: in what it says of itself, and as the name of the folders it
+/// keeps things in. It was `demors` until 2026-11-19.
+const NAME: &str = "edm";
+
 const USAGE: &str = "\
 Play a video, or music from a playlist with visuals, in the terminal as truecolour
 block glyphs.
 
-Usage: demors [OPTIONS] [FILE|FOLDER|PLAYLIST]...
+Usage: edm [OPTIONS] [FILE|FOLDER|PLAYLIST]...
 
 A video plays alone. Music files go into a playlist, which is what the player shows,
 and start to play at once. A folder stands for the music in it and in the folders
 in it, and an .m3u8 or .m3u playlist for the files it names. A playlist named alone
 is opened under its own name. With nothing named the playlist starts out empty.
 A playlist is not kept unless it is saved. Saved ones are .m3u8 files in
-~/.local/share/demors/playlists.
+~/.local/share/edm/playlists.
 
 Options:
   -b, --blitter <SET>   Glyph set: auto, half, quad, sex or oct [default: auto]
@@ -364,7 +368,7 @@ impl fmt::Display for Report {
         let (sub_x, sub_y) = self.blitter.subpixels();
         writeln!(
             f,
-            "demors: {shown} frames shown, {dropped} dropped ({drawn_fps:.1} of {:.1} fps)",
+            "{NAME}: {shown} frames shown, {dropped} dropped ({drawn_fps:.1} of {:.1} fps)",
             self.fps
         )?;
         writeln!(
@@ -642,7 +646,7 @@ fn play_video(
 /// Play what `options` names, and return the report of how it went.
 fn play(options: &Options) -> Result<String> {
     if !io::stdout().is_terminal() {
-        return Err("standard output is not a terminal, and demors draws on one".into());
+        return Err(format!("standard output is not a terminal, and {NAME} draws on one").into());
     }
     let notes: Vec<String> = tmux_client()
         .and_then(|client| tmux_colour_note(&client))
@@ -739,7 +743,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(e) => {
-            eprintln!("demors: {e}\n\n{}", usage());
+            eprintln!("{NAME}: {e}\n\n{}", usage());
             return ExitCode::from(2);
         }
     };
@@ -749,7 +753,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("demors: {e}");
+            eprintln!("{NAME}: {e}");
             ExitCode::FAILURE
         }
     }
@@ -870,6 +874,13 @@ mod tests {
             unknown.starts_with("unknown visual 'lasers'; there are bars, vortex, scope, fall"),
             "{unknown}"
         );
+    }
+
+    #[test]
+    fn the_help_calls_the_program_by_its_name() {
+        // The text of the help is written out, and the name is in it twice.
+        assert!(USAGE.contains(&format!("\nUsage: {NAME} [OPTIONS]")));
+        assert!(USAGE.contains(&format!("~/.local/share/{NAME}/playlists")));
     }
 
     #[test]
@@ -1094,7 +1105,7 @@ mod tests {
             notes: vec!["something worth knowing".into()],
         };
         let expected = "\
-demors: 90 frames shown, 30 dropped (45.0 of 60.0 fps)
+edm: 90 frames shown, 30 dropped (45.0 of 60.0 fps)
   sextant glyphs: 356x150 sub-pixels in 178x50 of 190x50 cells
   draw 5.0 ms average, 12.0 ms worst; clock: audio
   sound: alsa:default, 48000 Hz, 30 ms latency

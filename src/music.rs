@@ -18,7 +18,7 @@ use crate::playlist::{self, Playlist, Scroll};
 use crate::tags::{self, Tag, Tags};
 use crate::term::{Blitter, Key, PanelId, Term};
 use crate::views::{self, Bar, Frame, HelpLine, Note};
-use crate::{DEFAULT_CELL_PX, IDLE_POLL, Options, Result};
+use crate::{DEFAULT_CELL_PX, IDLE_POLL, NAME, Options, Result};
 
 /// Pictures drawn each second, unless `--fps` asks for fewer.
 const DEFAULT_FPS: f64 = 60.0;
@@ -1398,7 +1398,7 @@ pub struct Report {
 
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "demors: played {}", count_of(self.started, "file"))?;
+        write!(f, "{NAME}: played {}", count_of(self.started, "file"))?;
         // How fast pictures were drawn says something only if a visual was shown.
         if self.frames > 0 {
             let rate = if self.playing.is_zero() {
@@ -2807,7 +2807,7 @@ mod tests {
             notes: vec!["skipped a.txt: there is no sound in it".into()],
         };
         let expected = "\
-demors: played 2 files, 600 pictures at 60.0 a second
+edm: played 2 files, 600 pictures at 60.0 a second
   sextant glyphs: 380x150 sub-pixels in 190x50 cells
   draw 4.0 ms average, 12.0 ms worst
   sound: alsa:default, 48000 Hz, 30 ms latency
@@ -2832,7 +2832,7 @@ note: skipped a.txt: there is no sound in it
         };
         assert_eq!(
             report.to_string(),
-            "demors: played 1 file\n  sound: no device, 48000 Hz\n"
+            "edm: played 1 file\n  sound: no device, 48000 Hz\n"
         );
     }
 

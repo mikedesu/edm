@@ -27,12 +27,12 @@
 # last. Whatever is still running when the steps are done is killed with the server.
 #
 # The program gets the environment this script was started in, so anything it should not
-# touch has to be pointed elsewhere on its command line. For demors, that keeps a test off
+# touch has to be pointed elsewhere on its command line. For edm, that keeps a test off
 # the speakers and out of the real home folder:
 #
 #   tools/headless-drive.sh wait:1 show key:q wait:0.3 status -- \
 #       env HOME=/tmp/t/home XDG_DATA_HOME=/tmp/t/data XDG_STATE_HOME=/tmp/t/state \
-#       target/release/demors --no-audio ~/Music/an-album
+#       target/release/edm --no-audio ~/Music/an-album
 #
 # Limits: as with headless-shot.sh, this shows what the program emits and what tmux keeps of
 # it, not how a real terminal draws it. The screen printed as text has no colours: where the
