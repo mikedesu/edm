@@ -5,6 +5,7 @@ mod bars;
 mod bars3d;
 mod fall;
 mod fire;
+mod plasma;
 mod scope;
 mod smoke;
 mod vortex;
@@ -44,6 +45,7 @@ pub fn all() -> Vec<Box<dyn Effect>> {
         Box::new(smoke::Smoke::default()),
         Box::new(bars3d::Bars3d::default()),
         Box::new(whirlpool::Whirlpool::default()),
+        Box::new(plasma::Plasma::default()),
     ]
 }
 
