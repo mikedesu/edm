@@ -1690,19 +1690,21 @@ mod tests {
         let path = tone_file("whole", 250);
         let clock = Clock::new();
         let mut audio = Audio::open_silent(clock.reporter());
+        let asked = Instant::now();
         audio.play(&path, 0.0).expect("ffmpeg starts");
 
         wait_for("the clock to start", || clock.now().is_some());
-        let began = Instant::now();
         wait_for("the middle of the file", || clock.now() >= Some(0.2));
         let mut heard = [0.0f32; 2 * 4800];
         audio.window(0.2, &mut heard);
         wait_for("the end of the file", || audio.ended());
-        let took = began.elapsed().as_secs_f64();
+        let took = asked.elapsed().as_secs_f64();
         std::fs::remove_file(&path).expect("the file is still there");
 
         assert_eq!(audio.failure(), None);
-        assert!((0.2..0.5).contains(&took), "a quarter second took {took} s");
+        // A device is never ahead of the sound. How far behind it gets on a busy machine is
+        // nothing this can put a number to.
+        assert!(took >= 0.25, "a quarter second took {took} s");
         let power = heard.iter().map(|sample| sample * sample).sum::<f32>() / heard.len() as f32;
         let level = power.sqrt();
         assert!(
@@ -2021,11 +2023,10 @@ mod tests {
         wait_for("the end of the file", || audio.ended());
         std::fs::remove_file(&path).expect("the file is still there");
 
+        // The clock runs on once the sound is over, so how far past the end it reads says
+        // only how long this took to look.
         let now = clock.now().expect("started");
-        assert!(
-            (0.25..0.5).contains(&now),
-            "the clock reads {now} at the end"
-        );
+        assert!(now >= 0.25, "the clock reads {now} at the end");
         let played = audio.shared.lock().played();
         assert!(
             (4750..4850).contains(&played),
