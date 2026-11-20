@@ -4,6 +4,10 @@
 //! and the sound device takes them out again as fast as it plays them. How many it has taken
 //! is the position of the sound: that steers the media clock, so pictures follow what is
 //! heard. The last second or so of played sound is kept, so that effects can react to it.
+//!
+//! A second file can be lined up behind the one that plays. It is decoded into a queue of
+//! its own, and when the first runs out the device goes on from that queue in the same
+//! buffer: the two are joined with nothing between them.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -17,7 +21,7 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, FromSample, OutputCallbackInfo, Sample, SampleFormat, SizedSample};
 
-use crate::clock::Reporter;
+use crate::clock::{Clock, Reporter};
 use crate::media::PcmPipe;
 use crate::{NAME, Result};
 
@@ -76,19 +80,52 @@ impl Timeline {
     }
 }
 
-struct State {
+/// What a decoder has delivered of a file and the device has not taken yet.
+struct Feed {
     /// Interleaved stereo samples waiting for the device.
     queue: VecDeque<f32>,
-    /// Counts decodes. A reader that finds a later number than its own has been replaced.
+    /// The number of the decode that fills the queue. A reader with a number that no feed
+    /// has any more has been replaced.
     generation: u64,
     /// The decoder has delivered everything in the file.
     decoded_all: bool,
+}
+
+impl Feed {
+    fn new(generation: u64) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            generation,
+            decoded_all: false,
+        }
+    }
+
+    /// Whether there is enough to begin on: `prefill` samples, or all of a file that has
+    /// fewer. A file with no sound in it is never ready.
+    fn ready(&self, prefill: usize) -> bool {
+        self.queue.len() >= prefill || (self.decoded_all && !self.queue.is_empty())
+    }
+}
+
+struct State {
+    /// The file that is playing.
+    feed: Feed,
+    /// The file lined up to play after it, with nothing between the two.
+    next: Option<Feed>,
+    /// Counts decodes, so that each has a number of its own.
+    decodes: u64,
     /// Frames handed to the device since the sound was last stopped. The sound kept for
     /// analysis is laid down by this count, and not by how far into a file a frame is: that
-    /// starts again with every file, and the sound that is kept must not.
+    /// starts again with every file, and the sound that is kept must not. Going from one
+    /// file into the next does not start this count again.
     handed: u64,
     /// Where the file that is playing stands against that count.
     line: Timeline,
+    /// Where the file before it stood, for as long as the clock goes by that one: from the
+    /// buffer that goes over to the next file until the owner of the sound has taken the
+    /// clock over too. The device plays what it is handed a little later, so the end of the
+    /// file before is still to be heard when the first of the next has been handed over.
+    leaving: Option<Timeline>,
     paused: bool,
     /// The gain asked for, and the gain the last buffer ended on. A buffer ramps from the
     /// second to the first.
@@ -96,7 +133,7 @@ struct State {
     gain_now: f32,
     /// The next position reported does not continue from the one before.
     resync: bool,
-    /// When the last frame of the file will have been heard.
+    /// When the last frame of the file will have been heard, if nothing follows it.
     ended_at: Option<Instant>,
     /// The most recent frames handed to the device, each at its position modulo the length.
     history: Box<[[f32; CHANNELS]]>,
@@ -116,12 +153,41 @@ impl State {
     fn played(&self) -> u64 {
         self.handed - self.line.base
     }
+
+    /// The feed that the decode numbered `generation` fills, if it is still wanted.
+    fn feed_of(&mut self, generation: u64) -> Option<&mut Feed> {
+        if self.feed.generation == generation {
+            Some(&mut self.feed)
+        } else {
+            self.next
+                .as_mut()
+                .filter(|next| next.generation == generation)
+        }
+    }
+
+    /// Go over to the file that was lined up. Its first frame is the one counted `base`.
+    fn join(&mut self, base: u64) {
+        let Some(next) = self.next.take() else {
+            return;
+        };
+        self.feed = next;
+        // The clock is not taken along. It tells what is heard, and for a moment yet that is
+        // the file before.
+        self.leaving.get_or_insert(self.line);
+        self.line = Timeline { origin: 0.0, base };
+    }
+
+    /// The timeline the clock goes by.
+    fn clock_line(&self) -> Timeline {
+        self.leaving.unwrap_or(self.line)
+    }
 }
 
 /// What the reader thread, the device thread and the owner of an [`Audio`] have in common.
 struct Shared {
     state: Mutex<State>,
-    /// Signalled when the queue has room again, and when its reader has been replaced.
+    /// Signalled when a queue may have room again, and when a reader has been replaced. Two
+    /// readers can be waiting, one for each file, so it is always all of them that are woken.
     room: Condvar,
     rate: u32,
 }
@@ -129,14 +195,15 @@ struct Shared {
 impl Shared {
     fn new(rate: u32) -> Self {
         let state = State {
-            queue: VecDeque::new(),
-            generation: 0,
-            decoded_all: false,
+            feed: Feed::new(0),
+            next: None,
+            decodes: 0,
             handed: 0,
             line: Timeline {
                 origin: 0.0,
                 base: 0,
             },
+            leaving: None,
             paused: false,
             gain: 1.0,
             gain_now: 1.0,
@@ -176,6 +243,7 @@ impl Shared {
     /// The sound device's thread calls this for every buffer the device wants.
     fn render(&self, out: &mut [f32], latency: f64, reporter: &Reporter) {
         let wanted = out.len() / CHANNELS;
+        let prefill = self.samples_in(PREFILL_SECONDS);
         let mut guard = self.lock();
         let state = &mut *guard;
         state.last_asked = Instant::now();
@@ -184,22 +252,37 @@ impl Shared {
         // cut off in mid-swing is heard as a click.
         let target = if state.paused { 0.0 } else { state.gain };
         let holding = state.paused && state.gain_now == 0.0;
-        let primed = state.played() > 0
-            || state.decoded_all
-            || state.queue.len() >= self.samples_in(PREFILL_SECONDS);
-        let take = if holding || !primed {
+        let primed =
+            state.played() > 0 || state.feed.decoded_all || state.feed.queue.len() >= prefill;
+        // What the file that is playing has for this buffer. If that is the last of it, the
+        // file lined up behind it fills the rest, once it has enough to begin on.
+        let here = if holding || !primed {
             0
         } else {
-            wanted.min(state.queue.len() / CHANNELS)
+            wanted.min(state.feed.queue.len() / CHANNELS)
         };
+        let there = match &state.next {
+            Some(next)
+                if !holding && here < wanted && state.feed.decoded_all && next.ready(prefill) =>
+            {
+                (wanted - here).min(next.queue.len() / CHANNELS)
+            }
+            _ => 0,
+        };
+        let take = here + there;
 
         let first = state.handed;
         let step = (target - state.gain_now) / take.max(1) as f32;
         let mut gain = state.gain_now;
         let frames = out.as_chunks_mut::<CHANNELS>().0;
         for (index, frame) in frames.iter_mut().take(take).enumerate() {
-            let left = state.queue.pop_front().unwrap_or_default();
-            let right = state.queue.pop_front().unwrap_or_default();
+            if index == here {
+                // Only a buffer that takes from the next file gets this far. The gain is
+                // left alone: nothing marks the join in what is heard.
+                state.join(first + here as u64);
+            }
+            let left = state.feed.queue.pop_front().unwrap_or_default();
+            let right = state.feed.queue.pop_front().unwrap_or_default();
             // Analysis gets the sound as it was recorded, whatever the volume is set to.
             state.history[(first as usize + index) % HISTORY_FRAMES] = [left, right];
             gain += step;
@@ -215,66 +298,79 @@ impl Shared {
             None => latency,
         });
 
-        let position = (take > 0).then(|| {
-            let media_time = state.line.time_of(first, self.rate) - latency;
-            (media_time, std::mem::take(&mut state.resync))
-        });
-        if take < wanted && !state.paused {
-            if state.decoded_all {
-                let tail = Duration::from_secs_f64(latency + self.seconds(take as u64));
-                state.ended_at.get_or_insert(Instant::now() + tail);
+        // The clock is told while the state is held, so that the owner of the sound can take
+        // the clock over to another file without a time of the file before coming in after.
+        if take > 0 {
+            let media_time = state.clock_line().time_of(first, self.rate) - latency;
+            if std::mem::take(&mut state.resync) {
+                reporter.restart(media_time);
             } else {
+                reporter.report(media_time);
+            }
+        }
+        if take < wanted && !state.paused {
+            if !state.feed.decoded_all {
                 // The queue ran dry. The clock runs on without the sound meanwhile, so the
-                // next position is a fresh start for it.
+                // next position is a fresh start for it. A file that has only just begun,
+                // at a join or anywhere else, is not counted as having run dry.
                 if !state.resync && first > state.line.base {
                     state.starved += 1;
                 }
                 state.resync = true;
+            } else if state.next.as_ref().is_some_and(|next| !next.decoded_all) {
+                // The file is over and the one lined up has too little to begin on yet.
+                // There is silence until it has, and then a fresh start for the clock.
+                state.resync = true;
+            } else {
+                // The file is over, and nothing follows it: none is lined up, or the one
+                // that is has no sound in it.
+                let tail = Duration::from_secs_f64(latency + self.seconds(take as u64));
+                state.ended_at.get_or_insert(Instant::now() + tail);
             }
         }
         drop(guard);
 
-        self.room.notify_one();
-        match position {
-            Some((media_time, true)) => reporter.restart(media_time),
-            Some((media_time, false)) => reporter.report(media_time),
-            None => {}
-        }
+        self.room.notify_all();
     }
 
-    /// Queue decoded samples, waiting while the queue is full. Returns `false` once another
-    /// decode has replaced this one, and its samples are no longer wanted.
+    /// Queue the samples of the decode numbered `generation`, waiting while its queue is
+    /// full. Returns `false` once that decode has been replaced or dropped, and its samples
+    /// are no longer wanted.
     fn push(&self, generation: u64, samples: &[f32]) -> bool {
+        let full = self.samples_in(QUEUE_SECONDS);
         let mut state = self.lock();
-        while state.generation == generation && state.queue.len() >= self.samples_in(QUEUE_SECONDS)
-        {
+        loop {
+            let Some(feed) = state.feed_of(generation) else {
+                return false;
+            };
+            if feed.queue.len() < full {
+                feed.queue.extend(samples);
+                return true;
+            }
             state = self
                 .room
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        if state.generation != generation {
-            return false;
-        }
-        state.queue.extend(samples);
-        true
     }
 
     fn finish_decoding(&self, generation: u64) {
-        let mut state = self.lock();
-        if state.generation == generation {
-            state.decoded_all = true;
+        if let Some(feed) = self.lock().feed_of(generation) {
+            feed.decoded_all = true;
         }
     }
 
     /// Copy the frames that end at `media_time` into `out`, interleaved stereo: the sound heard
     /// just before that moment. A moment the device has not been given sound for yet is taken
-    /// as the latest one it has. Frames that are not kept come out as silence.
+    /// as the latest one it has. Frames that are not kept come out as silence. The time is
+    /// one of the file the clock goes by, and what is copied may reach back into the file
+    /// that was joined to it, or on into the one that follows.
     fn window(&self, media_time: f64, out: &mut [f32]) {
         let state = self.lock();
         let frames = (out.len() / CHANNELS) as i64;
         let handed = state.handed as i64;
-        let end = state.line.count_at(media_time, self.rate).min(handed);
+        let end = state.clock_line().count_at(media_time, self.rate);
+        let end = end.min(handed);
         let kept_from = handed - HISTORY_FRAMES as i64;
         for (index, frame) in out.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
             let position = end - frames + index as i64;
@@ -326,7 +422,8 @@ struct Decode {
 impl Drop for Decode {
     fn drop(&mut self) {
         // The reader is either reading, which ends when the decoder dies, or waiting for room
-        // in the queue, which `Audio::stop` has ended by replacing its generation.
+        // in its queue. Whoever drops a decode has ended that wait first, by taking the queue
+        // away and waking the readers: `Audio::stop` and `Audio::drop_next` do.
         self.pipe.stop();
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
@@ -363,6 +460,9 @@ impl Drop for Output {
 pub struct Audio {
     shared: Arc<Shared>,
     decode: Option<Decode>,
+    /// The decode of the file lined up to play next. Once the sound has gone over to that
+    /// file, it stays here until the clock has too.
+    next_decode: Option<Decode>,
     _output: Output,
     device: String,
 }
@@ -405,6 +505,7 @@ impl Audio {
         Ok(Self {
             shared,
             decode: None,
+            next_decode: None,
             _output: Output::Device { _stream: stream },
             device: name,
         })
@@ -421,6 +522,7 @@ impl Audio {
         Self {
             shared,
             decode: None,
+            next_decode: None,
             _output: Output::Silent {
                 stop,
                 thread: Some(thread),
@@ -430,13 +532,14 @@ impl Audio {
     }
 
     /// An output for tests of what goes on around the sound: which file is played next, and
-    /// when. Nothing takes its samples and `play` decodes nothing, so no file has to be
-    /// there and no `ffmpeg` either.
+    /// when. Nothing takes its samples and nothing is decoded, so no file has to be there
+    /// and no `ffmpeg` either.
     #[cfg(test)]
     pub fn open_deaf() -> Self {
         Self {
             shared: Arc::new(Shared::new(SILENT_RATE)),
             decode: None,
+            next_decode: None,
             _output: Output::Deaf,
             device: "no device".into(),
         }
@@ -449,40 +552,147 @@ impl Audio {
         if matches!(self._output, Output::Deaf) {
             return Ok(());
         }
-        let mut pipe = PcmPipe::spawn(path, start, self.shared.rate)?;
-        let samples = pipe.take_samples().expect("a new pipe has its samples");
+        let pipe = PcmPipe::spawn(path, start, self.shared.rate)?;
         let generation = {
             let mut state = self.shared.lock();
             state.line.origin = start;
             // Sound that starts in mid-file is faded in, for the same reason a pause fades out.
             state.gain_now = if start > 0.0 { 0.0 } else { state.gain };
-            state.generation
+            state.feed.generation
         };
-        let shared = Arc::clone(&self.shared);
-        let reader = thread::spawn(move || read_samples(samples, &shared, generation));
-        self.decode = Some(Decode {
-            pipe,
-            reader: Some(reader),
-        });
+        self.decode = Some(self.read(pipe, generation));
         Ok(())
     }
 
-    /// Stop the current decode, if there is one, and forget what it queued. The output goes
-    /// on, playing silence, until something else is played.
+    /// Line `path` up to play from its start right after the file that is playing: its first
+    /// frame then follows the last frame of that one, with nothing between and no fade. It
+    /// takes the place of whatever was lined up before.
+    ///
+    /// If the file that is playing runs out before this one has sound ready, there is
+    /// silence until it has. If this one turns out to have no sound in it, the file that is
+    /// playing ends as it would have with nothing lined up.
+    ///
+    /// Once the sound has gone over to a file, nothing more can be lined up until
+    /// `gone_over` has said so.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the player does not line files up yet")
+    )]
+    pub fn play_next(&mut self, path: &Path) -> Result<()> {
+        if !self.drop_next() {
+            return Err(
+                "the file lined up has begun to play, and the clock has not followed".into(),
+            );
+        }
+        #[cfg(test)]
+        let deaf = matches!(self._output, Output::Deaf);
+        #[cfg(not(test))]
+        let deaf = false;
+        let pipe = if deaf {
+            None
+        } else {
+            Some(PcmPipe::spawn(path, 0.0, self.shared.rate)?)
+        };
+        let generation = {
+            let mut state = self.shared.lock();
+            state.decodes += 1;
+            let generation = state.decodes;
+            state.next = Some(Feed::new(generation));
+            // A file that has just run out is not over after all: this one follows it.
+            state.ended_at = None;
+            generation
+        };
+        self.next_decode = pipe.map(|pipe| self.read(pipe, generation));
+        Ok(())
+    }
+
+    /// Start a thread that moves what `pipe` decodes into the feed numbered `generation`.
+    fn read(&self, mut pipe: PcmPipe, generation: u64) -> Decode {
+        let samples = pipe.take_samples().expect("a new pipe has its samples");
+        let shared = Arc::clone(&self.shared);
+        let reader = thread::spawn(move || read_samples(samples, &shared, generation));
+        Decode {
+            pipe,
+            reader: Some(reader),
+        }
+    }
+
+    /// Let go of the file that was lined up to play next. Returns `false` when it is too
+    /// late for that: the device has been handed the first of it, so it is the file that
+    /// is playing now, though the clock has not gone over to it yet.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the player does not line files up yet")
+    )]
+    pub fn drop_next(&mut self) -> bool {
+        {
+            let mut state = self.shared.lock();
+            if state.leaving.is_some() {
+                return false;
+            }
+            state.next = None;
+        }
+        // Its reader may be waiting for room in a queue that is no longer there.
+        self.shared.room.notify_all();
+        self.next_decode = None;
+        true
+    }
+
+    /// Whether what is heard has gone over to the file that was lined up. This says so
+    /// once. Until then `clock` tells the time of the file before, whose end the device was
+    /// still playing, and with this call it is taken over to the time of the new file.
+    ///
+    /// The clock given must be the one this output reports to.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the player does not line files up yet")
+    )]
+    pub fn gone_over(&mut self, clock: &mut Clock) -> bool {
+        {
+            let mut state = self.shared.lock();
+            let Some(leaving) = state.leaving else {
+                return false;
+            };
+            let joined_at = leaving.time_of(state.line.base, self.shared.rate);
+            let heard = clock.now().is_some_and(|now| now >= joined_at);
+            // A file so short that it is over before the clock gets to it has been heard
+            // all the same.
+            let over = state.ended_at.is_some_and(|at| Instant::now() >= at);
+            if !heard && !over {
+                return false;
+            }
+            // The state is held meanwhile: no buffer can report a time of the old file
+            // after this.
+            clock.shift(state.line.origin - joined_at);
+            state.leaving = None;
+        }
+        // The decoder of the file before has nothing left to do. It is let go here, and not
+        // on the thread of the device, which must not wait for anything.
+        self.decode = self.next_decode.take();
+        true
+    }
+
+    /// Stop the current decode, if there is one, and forget what it queued, and the file
+    /// that was lined up with it. The output goes on, playing silence, until something else
+    /// is played.
     pub fn stop(&mut self) {
         {
             let mut state = self.shared.lock();
-            state.generation += 1;
-            state.queue.clear();
-            state.decoded_all = false;
+            state.decodes += 1;
+            state.feed.generation = state.decodes;
+            state.feed.queue.clear();
+            state.feed.decoded_all = false;
+            state.next = None;
             state.handed = 0;
             state.line.base = 0;
+            state.leaving = None;
             state.resync = true;
             state.ended_at = None;
             state.history.fill([0.0; CHANNELS]);
         }
         self.shared.room.notify_all();
         self.decode = None;
+        self.next_decode = None;
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -499,10 +709,12 @@ impl Audio {
         self.shared.lock().gain = gain_for(percent);
     }
 
-    /// Whether the file has been played to its end.
+    /// Whether the file has been played to its end, with nothing lined up to follow it.
+    /// While the clock has not gone over to the file that is playing, this is not said of
+    /// that file: `gone_over` comes first.
     pub fn ended(&self) -> bool {
-        let ended_at = self.shared.lock().ended_at;
-        ended_at.is_some_and(|at| Instant::now() >= at)
+        let state = self.shared.lock();
+        state.leaving.is_none() && state.ended_at.is_some_and(|at| Instant::now() >= at)
     }
 
     /// Why there is no sound, if something has gone wrong.
@@ -513,7 +725,7 @@ impl Audio {
         {
             return Some(Failure::Device(error.clone()));
         }
-        (state.decoded_all && state.played() == 0 && state.queue.is_empty())
+        (state.feed.decoded_all && state.played() == 0 && state.feed.queue.is_empty())
             .then_some(Failure::NoSound)
     }
 
@@ -794,10 +1006,10 @@ mod tests {
     #[test]
     fn a_reader_that_was_replaced_is_turned_away() {
         let shared = playing(10);
-        shared.lock().generation = 1;
+        shared.lock().feed.generation = 1;
         assert!(!shared.push(0, &[0.0; 4]));
         shared.finish_decoding(0);
-        assert!(!shared.lock().decoded_all);
+        assert!(!shared.lock().feed.decoded_all);
     }
 
     #[test]
@@ -876,15 +1088,372 @@ mod tests {
         assert_eq!(out, [0.0; 4]);
     }
 
+    /// An output around `shared` that takes nothing by itself and decodes nothing: the test
+    /// hands out the buffers, and queues the samples.
     fn audio_around(shared: Shared) -> Audio {
         Audio {
             shared: Arc::new(shared),
             decode: None,
-            _output: Output::Silent {
-                stop: Arc::default(),
-                thread: None,
-            },
+            next_decode: None,
+            _output: Output::Deaf,
             device: "a test".into(),
+        }
+    }
+
+    /// An output that is playing `frames` frames of a ramp from nought, which is all of
+    /// the file.
+    fn playing_all_of(frames: usize) -> Audio {
+        let shared = playing(frames);
+        shared.finish_decoding(0);
+        audio_around(shared)
+    }
+
+    /// Line a file up behind the one that is playing, with `frames` frames of a ramp from
+    /// `from` decoded so far. Returns the number of its decode.
+    fn line_up(audio: &mut Audio, from: usize, frames: usize) -> u64 {
+        audio.play_next(Path::new("next")).expect("lined up");
+        let state = audio.shared.lock();
+        let generation = state.next.as_ref().expect("lined up").generation;
+        drop(state);
+        assert!(audio.shared.push(generation, &ramp(from, frames)));
+        generation
+    }
+
+    #[test]
+    fn one_file_goes_into_the_next_in_the_middle_of_a_buffer() {
+        let mut audio = playing_all_of(50);
+        let next = line_up(&mut audio, 1000, 100);
+        let clock = Clock::new();
+        assert_eq!(render(&audio.shared, 30, 0.0, &clock), ramp(0, 30));
+        let out = render(&audio.shared, 30, 0.0, &clock);
+        assert_eq!(out[..40], ramp(30, 20));
+        assert_eq!(out[40..], ramp(1000, 10), "nothing lies between the two");
+
+        let state = audio.shared.lock();
+        assert_eq!(state.feed.generation, next);
+        assert!(state.next.is_none());
+        assert_eq!(
+            (state.handed, state.line.base, state.played()),
+            (60, 50, 10)
+        );
+        assert_eq!(state.starved, 0, "a join is not a dry queue");
+        assert_eq!(state.ended_at, None);
+    }
+
+    #[test]
+    fn a_file_that_ends_with_a_buffer_goes_into_the_next_with_the_buffer_after() {
+        let mut audio = playing_all_of(30);
+        line_up(&mut audio, 1000, 100);
+        let clock = Clock::new();
+        assert_eq!(render(&audio.shared, 30, 0.0, &clock), ramp(0, 30));
+        assert_eq!(audio.shared.lock().leaving, None);
+        assert_eq!(render(&audio.shared, 30, 0.0, &clock), ramp(1000, 30));
+        assert_eq!(audio.shared.lock().line.base, 30);
+    }
+
+    #[test]
+    fn a_file_that_is_still_being_decoded_is_not_left_for_the_next() {
+        let mut audio = audio_around(playing(50));
+        line_up(&mut audio, 1000, 100);
+        let clock = Clock::new();
+        assert_eq!(render(&audio.shared, 30, 0.0, &clock), ramp(0, 30));
+        let out = render(&audio.shared, 30, 0.0, &clock);
+        assert_eq!(out[..40], ramp(30, 20));
+        assert_eq!(
+            out[40..],
+            [0.0; 20],
+            "the rest of the first file is yet to come"
+        );
+        assert_eq!(audio.shared.lock().leaving, None);
+
+        assert!(audio.shared.push(0, &ramp(50, 5)));
+        audio.shared.finish_decoding(0);
+        let out = render(&audio.shared, 30, 0.0, &clock);
+        assert_eq!(out[..10], ramp(50, 5));
+        assert_eq!(out[10..], ramp(1000, 25));
+    }
+
+    #[test]
+    fn the_clock_goes_over_when_the_join_is_heard_and_not_when_it_is_handed_over() {
+        let mut audio = playing_all_of(50);
+        line_up(&mut audio, 1000, 200);
+        let mut clock = Clock::new();
+        // A frame is heard 40 ms after it is handed over. This buffer holds the join.
+        render(&audio.shared, 60, 0.04, &clock);
+        assert!(!audio.gone_over(&mut clock));
+
+        // The next buffer begins ten frames into the second file. What is heard meanwhile
+        // is frame 20 of the first, and that is the time the clock is given.
+        audio.shared.lock().resync = true;
+        render(&audio.shared, 10, 0.04, &clock);
+        let now = clock.now().expect("started");
+        assert!((0.02..0.03).contains(&now), "got {now}");
+        assert!(!audio.gone_over(&mut clock));
+
+        // The first file was 50 ms long. Just before that, and just after.
+        clock.seek(0.049);
+        assert!(!audio.gone_over(&mut clock));
+        clock.seek(0.0505);
+        assert!(audio.gone_over(&mut clock));
+        let now = clock.now().expect("started");
+        assert!(
+            (0.0004..0.01).contains(&now),
+            "the clock reads {now} of the second file"
+        );
+        assert!(!audio.gone_over(&mut clock), "it says so once");
+
+        // From here on the device tells the time of the second file.
+        audio.shared.lock().resync = true;
+        render(&audio.shared, 10, 0.04, &clock);
+        let now = clock.now().expect("started");
+        assert!((-0.02..-0.01).contains(&now), "got {now}");
+    }
+
+    #[test]
+    fn a_clock_that_stands_still_is_taken_over_too() {
+        let mut audio = playing_all_of(50);
+        line_up(&mut audio, 1000, 200);
+        let mut clock = Clock::new();
+        render(&audio.shared, 60, 0.0, &clock);
+        // Paused just after the join was heard, before anyone had asked about it.
+        clock.seek(0.052);
+        clock.pause();
+        assert!(audio.gone_over(&mut clock));
+        let now = clock.now().expect("started");
+        assert!((0.0019..0.0021).contains(&now), "got {now}");
+        clock.resume();
+        let now = clock.now().expect("started");
+        assert!((0.0019..0.01).contains(&now), "got {now}");
+    }
+
+    #[test]
+    fn a_look_back_across_a_join_gets_the_end_of_the_file_before() {
+        let mut audio = playing_all_of(50);
+        line_up(&mut audio, 1000, 100);
+        let mut clock = Clock::new();
+        render(&audio.shared, 60, 0.0, &clock);
+
+        // The clock still goes by the first file, and its time runs on into the second.
+        let mut out = [9.9; 6];
+        audio.window(0.052, &mut out);
+        assert_eq!(out, [49.0, -49.0, 1000.0, -1000.0, 1001.0, -1001.0]);
+
+        clock.seek(0.055);
+        assert!(audio.gone_over(&mut clock));
+        // The same frames, by the time of the second file.
+        audio.window(0.002, &mut out);
+        assert_eq!(out, [49.0, -49.0, 1000.0, -1000.0, 1001.0, -1001.0]);
+        // And a moment before the second file began.
+        audio.window(-0.010, &mut out);
+        assert_eq!(out, [37.0, -37.0, 38.0, -38.0, 39.0, -39.0]);
+    }
+
+    #[test]
+    fn a_next_file_that_is_not_ready_gives_silence_until_it_is() {
+        let mut audio = playing_all_of(20);
+        // Ten frames are too few to begin on.
+        let next = line_up(&mut audio, 1000, 10);
+        let mut clock = Clock::new();
+        let out = render(&audio.shared, 30, 0.0, &clock);
+        assert_eq!(out[..40], ramp(0, 20));
+        assert_eq!(out[40..], [0.0; 20]);
+        assert_eq!(render(&audio.shared, 30, 0.0, &clock), [0.0; 60]);
+        {
+            let state = audio.shared.lock();
+            assert_eq!(state.ended_at, None, "the first file is not the last");
+            assert_eq!(state.leaving, None, "nothing has gone over yet");
+            assert_eq!(
+                state.starved, 0,
+                "waiting for the next file is not a dry queue"
+            );
+        }
+        assert!(!audio.ended());
+        assert!(!audio.gone_over(&mut clock));
+
+        // The clock has run on past the end meanwhile. Then more of the file arrives.
+        clock.seek(0.3);
+        assert!(audio.shared.push(next, &ramp(1010, 40)));
+        assert_eq!(render(&audio.shared, 30, 0.0, &clock), ramp(1000, 30));
+        // The clock is put back to where the sound is: at the end of the first file, which
+        // is where the second begins.
+        let now = clock.now().expect("started");
+        assert!((0.02..0.03).contains(&now), "got {now}");
+        assert!(audio.gone_over(&mut clock));
+        let now = clock.now().expect("started");
+        assert!((-0.001..0.01).contains(&now), "got {now}");
+        assert_eq!(audio.shared.lock().starved, 0);
+    }
+
+    #[test]
+    fn a_next_file_with_no_sound_in_it_leaves_the_file_before_to_end_as_the_last() {
+        let mut audio = playing_all_of(20);
+        audio.play_next(Path::new("next")).expect("lined up");
+        let next = audio
+            .shared
+            .lock()
+            .next
+            .as_ref()
+            .expect("lined up")
+            .generation;
+        let mut clock = Clock::new();
+        render(&audio.shared, 30, 0.0, &clock);
+        assert_eq!(
+            audio.shared.lock().ended_at,
+            None,
+            "its decoder may yet deliver"
+        );
+
+        audio.shared.finish_decoding(next);
+        render(&audio.shared, 30, 0.0, &clock);
+        assert!(audio.ended());
+        assert!(!audio.gone_over(&mut clock));
+        assert_eq!(audio.failure(), None, "the file that played had sound");
+    }
+
+    #[test]
+    fn a_next_file_shorter_than_a_buffer_is_played_whole() {
+        let mut audio = playing_all_of(20);
+        let next = line_up(&mut audio, 1000, 5);
+        audio.shared.finish_decoding(next);
+        let mut clock = Clock::new();
+        let out = render(&audio.shared, 30, 0.0, &clock);
+        assert_eq!(out[..40], ramp(0, 20));
+        assert_eq!(out[40..50], ramp(1000, 5));
+        assert_eq!(out[50..], [0.0; 10]);
+
+        // It is over 25 ms from now. That is not said of it before the clock has gone over
+        // to it, and a clock that stands still does so when the file is over.
+        clock.pause();
+        assert!(!audio.ended());
+        assert!(!audio.gone_over(&mut clock));
+        wait_for("the end of the short file", || audio.gone_over(&mut clock));
+        assert!(audio.ended());
+        assert_eq!(audio.failure(), None);
+    }
+
+    #[test]
+    fn a_file_lined_up_late_still_follows_the_one_that_ran_out() {
+        let mut audio = playing_all_of(20);
+        let mut clock = Clock::new();
+        // The device is handed the last of the file 50 ms before that is heard.
+        render(&audio.shared, 30, 0.05, &clock);
+        assert!(audio.shared.lock().ended_at.is_some());
+        assert!(!audio.ended(), "its last frames are still to be heard");
+
+        line_up(&mut audio, 1000, 100);
+        assert_eq!(audio.shared.lock().ended_at, None);
+        let out = render(&audio.shared, 30, 0.05, &clock);
+        assert_eq!(out, ramp(1000, 30));
+        clock.seek(0.03);
+        assert!(audio.gone_over(&mut clock));
+        assert!(!audio.ended());
+    }
+
+    #[test]
+    fn a_pause_can_fall_on_a_join() {
+        let mut audio = playing_all_of(20);
+        line_up(&mut audio, 1000, 100);
+        let clock = Clock::new();
+        audio.set_paused(true);
+        // The buffer that fades out takes the last of one file and the first of the next.
+        let out = render(&audio.shared, 30, 0.0, &clock);
+        // Frame 1 of the first file at 28 parts in 30, and the last frame at next to nothing.
+        assert!((out[2] - 28.0 / 30.0).abs() < 1e-3, "got {}", out[2]);
+        assert!(out[58].abs() < 1e-2, "the fade ends on {}", out[58]);
+        assert_eq!(render(&audio.shared, 30, 0.0, &clock), [0.0; 60]);
+        {
+            let state = audio.shared.lock();
+            assert_eq!((state.handed, state.line.base), (30, 20));
+            assert_eq!(state.ended_at, None);
+        }
+        audio.set_paused(false);
+        assert_eq!(
+            render(&audio.shared, 2, 0.0, &clock),
+            [505.0, -505.0, 1011.0, -1011.0]
+        );
+        assert_eq!(audio.shared.lock().starved, 0);
+    }
+
+    #[test]
+    fn one_file_lined_up_takes_the_place_of_another() {
+        let mut audio = playing_all_of(20);
+        let first = line_up(&mut audio, 1000, 100);
+        line_up(&mut audio, 2000, 100);
+        assert!(
+            !audio.shared.push(first, &ramp(0, 1)),
+            "the decoder of the first has been replaced"
+        );
+        let out = render(&audio.shared, 30, 0.0, &Clock::new());
+        assert_eq!(out[40..], ramp(2000, 10));
+    }
+
+    #[test]
+    fn dropping_the_next_file_wakes_a_reader_that_waits_for_room() {
+        let mut audio = audio_around(playing(100));
+        assert!(
+            audio.drop_next(),
+            "there is nothing to drop, and no harm in it"
+        );
+        // Half a second of sound is all the queue takes.
+        let next = line_up(&mut audio, 1000, 500);
+        let shared = Arc::clone(&audio.shared);
+        let reader = thread::spawn(move || shared.push(next, &ramp(1500, 10)));
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !reader.is_finished(),
+            "nothing takes from that queue before the join"
+        );
+
+        assert!(audio.drop_next());
+        wait_for("the reader to give up", || reader.is_finished());
+        assert!(!reader.join().expect("the reader ended"));
+        assert!(audio.shared.lock().next.is_none());
+        // The file that is playing is none the worse for it.
+        assert_eq!(render(&audio.shared, 10, 0.0, &Clock::new()), ramp(0, 10));
+    }
+
+    #[test]
+    fn it_is_too_late_to_drop_a_file_once_the_device_has_the_first_of_it() {
+        let mut audio = playing_all_of(20);
+        line_up(&mut audio, 1000, 100);
+        let mut clock = Clock::new();
+        render(&audio.shared, 30, 0.0, &clock);
+        assert!(!audio.drop_next());
+        assert!(
+            audio.play_next(Path::new("another")).is_err(),
+            "nothing is lined up while the clock has not gone over"
+        );
+        assert_eq!(render(&audio.shared, 10, 0.0, &clock), ramp(1010, 10));
+
+        clock.seek(0.03);
+        assert!(audio.gone_over(&mut clock));
+        assert!(audio.drop_next());
+        line_up(&mut audio, 2000, 100);
+        assert!(audio.drop_next());
+        assert_eq!(render(&audio.shared, 10, 0.0, &clock), ramp(1020, 10));
+    }
+
+    #[test]
+    fn a_stop_lets_go_of_the_file_that_was_lined_up_too() {
+        // Before the join, and after it.
+        for joined in [false, true] {
+            let mut audio = playing_all_of(20);
+            let next = line_up(&mut audio, 1000, 100);
+            let clock = Clock::new();
+            if joined {
+                render(&audio.shared, 30, 0.0, &clock);
+                assert!(audio.shared.lock().leaving.is_some());
+            }
+            audio.stop();
+            assert!(!audio.shared.push(next, &ramp(0, 1)));
+            assert!(!audio.shared.push(0, &ramp(0, 1)));
+            {
+                let state = audio.shared.lock();
+                assert!(state.next.is_none());
+                assert_eq!((state.leaving, state.handed), (None, 0));
+            }
+            assert_eq!(render(&audio.shared, 5, 0.0, &clock), [0.0; 10]);
+            assert!(audio.drop_next());
         }
     }
 
@@ -952,9 +1521,9 @@ mod tests {
         let shared = Shared::new(RATE);
         read_samples(Trickle(&bytes), &shared, 0);
         let state = shared.lock();
-        let queued: Vec<f32> = state.queue.iter().copied().collect();
+        let queued: Vec<f32> = state.feed.queue.iter().copied().collect();
         assert_eq!(queued, [0.25, -0.25, 0.5, -0.5, 0.0, 0.0, 1.0, -1.0]);
-        assert!(state.decoded_all);
+        assert!(state.feed.decoded_all);
     }
 
     #[test]
@@ -1044,6 +1613,66 @@ mod tests {
             "a half-scale sine has a level near 0.354, got {level}"
         );
         assert_eq!(heard[0], heard[1], "both channels carry the tone");
+    }
+
+    #[test]
+    fn a_file_goes_into_the_next_at_the_pace_of_a_device() {
+        // A quarter second of this tone is a whole number of its swings, so two of these
+        // files joined are one tone that runs through.
+        let (first, second) = (tone_file("first", 250), tone_file("second", 250));
+        let mut clock = Clock::new();
+        let mut audio = Audio::open_silent(clock.reporter());
+        audio.play(&first, 0.0).expect("ffmpeg starts");
+        audio.play_next(&second).expect("ffmpeg starts again");
+
+        wait_for("the clock to start", || clock.now().is_some());
+        let began = Instant::now();
+        wait_for("the sound to go over", || audio.gone_over(&mut clock));
+        let went_over = began.elapsed().as_secs_f64();
+        let now = clock.now().expect("started");
+        wait_for("the end of the second file", || audio.ended());
+        let took = began.elapsed().as_secs_f64();
+        for path in [&first, &second] {
+            std::fs::remove_file(path).expect("the file is still there");
+        }
+
+        assert_eq!(audio.failure(), None);
+        assert!(
+            (0.2..0.6).contains(&went_over),
+            "the first quarter second took {went_over} s"
+        );
+        assert!(
+            (0.0..0.1).contains(&now),
+            "the clock read {now} just after going over"
+        );
+        assert!((0.45..1.0).contains(&took), "half a second took {took} s");
+        {
+            let state = audio.shared.lock();
+            assert_eq!(
+                state.handed, 24_000,
+                "every frame of both files and no more"
+            );
+            assert_eq!(state.line.base, 12_000);
+            assert_eq!(state.starved, 0);
+        }
+
+        // A tenth of a second of what was heard, with the join in the middle of it.
+        let mut heard = [0.0f32; 2 * 4800];
+        audio.window(0.05, &mut heard);
+        let left: Vec<f32> = heard.iter().step_by(2).copied().collect();
+        let power = left.iter().map(|sample| sample * sample).sum::<f32>() / left.len() as f32;
+        let level = power.sqrt();
+        assert!(
+            (0.34..0.36).contains(&level),
+            "a half-scale sine has a level near 0.354, got {level}"
+        );
+        // From one sample to the next such a tone moves by 0.029 at most. Silence between
+        // the files, or a piece missing, would show as a bigger step.
+        let step = left
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(step < 0.03, "the tone jumps by {step} somewhere");
     }
 
     #[test]

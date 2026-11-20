@@ -68,6 +68,19 @@ impl Clock {
         }
     }
 
+    /// Move the clock by `by` seconds, running or paused as it is, and whether it has been
+    /// started or not: what it would have called `t` it calls `t + by` from now on. This is
+    /// for going from the time of one file to that of the next while the sound plays on.
+    /// Unlike a seek, it keeps what the clock has learned from the reports so far.
+    pub fn shift(&mut self, by: f64) {
+        if let Some(frozen) = &mut self.frozen {
+            *frozen += by;
+        }
+        if let Some(offset) = lock(&self.offset).as_mut() {
+            *offset += by;
+        }
+    }
+
     pub fn pause(&mut self) {
         self.frozen = self.now();
     }
@@ -175,6 +188,30 @@ mod tests {
         clock.resume();
         let now = clock.now().expect("started");
         assert!((90.0..90.5).contains(&now), "got {now}");
+    }
+
+    #[test]
+    fn a_shift_moves_the_clock_by_so_much_whether_it_runs_or_not() {
+        let mut clock = Clock::new();
+        clock.shift(-5.0);
+        assert_eq!(
+            clock.now(),
+            None,
+            "a clock that has not started has nothing to move"
+        );
+
+        clock.start_at(180.0);
+        clock.shift(-179.5);
+        let now = clock.now().expect("started");
+        assert!((0.5..0.6).contains(&now), "got {now}");
+
+        clock.pause();
+        clock.seek(100.0);
+        clock.shift(-99.0);
+        assert_eq!(clock.now(), Some(1.0));
+        clock.resume();
+        let now = clock.now().expect("started");
+        assert!((1.0..1.1).contains(&now), "got {now}");
     }
 
     #[test]
