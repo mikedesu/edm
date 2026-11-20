@@ -3,7 +3,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::analysis::Analyzer;
 use crate::audio::{Audio, Failure};
@@ -40,6 +40,12 @@ const MAX_STEP: f32 = 0.1;
 
 /// How often the frame rate on screen is worked out anew.
 const PACE_PERIOD: Duration = Duration::from_millis(500);
+
+/// How long a visual is shown before the next when they change by themselves and no time
+/// was asked for, in seconds. And how long a change that has come due is held back for a
+/// beat to land on.
+const AUTO_EVERY: f32 = 20.0;
+const AUTO_WAIT: f32 = 2.0;
 
 const TITLE: Rgb8 = [240, 240, 245];
 const DETAIL: Rgb8 = [165, 165, 190];
@@ -218,6 +224,86 @@ fn draw_bar(term: &mut Term, bar: PanelId, deck: &Deck, effect: &str) {
     term.panel_text(bar, cols.saturating_sub(width), 1, &details, DETAIL);
 }
 
+/// Changes the visual by itself. Each one is shown for a time, and the change is then held
+/// back a little for a beat to land on. Every visual has its turn before any comes again.
+struct Auto {
+    on: bool,
+    /// Seconds each visual is shown.
+    every: f32,
+    /// Seconds the visual now showing has been shown, not counting pauses.
+    shown: f32,
+    /// The count of beats when last looked at.
+    beats: u64,
+    /// The visuals still to come this time round. The next one is last.
+    to_come: Vec<usize>,
+    /// What the order of each round is worked out from.
+    chance: u32,
+}
+
+impl Auto {
+    /// `every` is the time asked for, if any was: then it starts switched on. `seed` sets
+    /// the order the visuals come in.
+    fn new(every: Option<f64>, seed: u32) -> Self {
+        Self {
+            on: every.is_some(),
+            every: every.map_or(AUTO_EVERY, |seconds| seconds as f32),
+            shown: 0.0,
+            beats: 0,
+            to_come: Vec::new(),
+            // The numbers below never leave zero once they are there.
+            chance: seed | 1,
+        }
+    }
+
+    /// Switch it on or off. Either way the visual showing starts its time again.
+    fn toggle(&mut self) {
+        self.on = !self.on;
+        self.shown = 0.0;
+    }
+
+    /// The visual showing has just been changed, by this or by a key.
+    fn restart(&mut self) {
+        self.shown = 0.0;
+    }
+
+    /// Whether it is time for the next visual, now that the one showing has been shown for
+    /// `dt` more seconds and the count of beats stands at `beats`.
+    fn due(&mut self, dt: f32, beats: u64) -> bool {
+        let beat = beats > self.beats;
+        self.beats = beats;
+        if !self.on {
+            return false;
+        }
+        self.shown += dt;
+        self.shown >= self.every + AUTO_WAIT || (beat && self.shown >= self.every)
+    }
+
+    /// The visual to show after `current`, out of `count`.
+    fn pick(&mut self, current: usize, count: usize) -> usize {
+        if count < 2 {
+            return current;
+        }
+        loop {
+            if self.to_come.is_empty() {
+                // A new round: all of them, shuffled by swapping each in turn with one
+                // picked at random from those before it and itself.
+                self.to_come = (0..count).collect();
+                for last in (1..count).rev() {
+                    self.chance ^= self.chance << 13;
+                    self.chance ^= self.chance >> 17;
+                    self.chance ^= self.chance << 5;
+                    self.to_come.swap(last, self.chance as usize % (last + 1));
+                }
+            }
+            // The one showing has had its turn, whenever it comes up.
+            match self.to_come.pop() {
+                Some(next) if next != current => return next,
+                _ => {}
+            }
+        }
+    }
+}
+
 /// How fast pictures are being drawn.
 struct Pace {
     frames: u64,
@@ -343,6 +429,11 @@ pub fn run(options: &Options, mut notes: Vec<String>) -> Result<Report> {
         .as_deref()
         .and_then(|name| effects.iter().position(|effect| effect.name() == name))
         .unwrap_or(0);
+    // The time of day in nanoseconds is as good a seed as any: a different order each run.
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0x9E37_79B9, |since| since.subsec_nanos());
+    let mut auto = Auto::new(options.auto, seed);
 
     let mut deck = Deck {
         files: &options.paths,
@@ -395,7 +486,9 @@ pub fn run(options: &Options, mut notes: Vec<String>) -> Result<Report> {
                 Key::Char('v' | 'V') => {
                     effect = (effect + 1) % effects.len();
                     afresh = true;
+                    auto.restart();
                 }
+                Key::Char('a' | 'A') => auto.toggle(),
                 Key::Char('n' | 'N') => {
                     deck.next();
                 }
@@ -465,9 +558,14 @@ pub fn run(options: &Options, mut notes: Vec<String>) -> Result<Report> {
                 Some(now) => deck.audio.window(now + LOOKAHEAD, &mut sound_window),
                 None => sound_window.fill(0.0),
             }
+            let sound = deck.analyzer.update(&sound_window, dt);
+            if auto.due(dt, sound.beats) {
+                effect = auto.pick(effect, effects.len());
+                auto.restart();
+            }
             let scene = Scene {
                 dt,
-                sound: deck.analyzer.update(&sound_window, dt),
+                sound,
                 pixel_aspect: pixel_aspect(&term),
             };
             effects[effect].draw(&mut canvas, &scene);
@@ -479,7 +577,11 @@ pub fn run(options: &Options, mut notes: Vec<String>) -> Result<Report> {
             term.blit(&rgba, width, height, 0, 0, blitter)?;
         }
         if bar_pinned || deck.paused || Instant::now() < bar_until {
-            draw_bar(&mut term, bar, &deck, effects[effect].name());
+            let mut visual = effects[effect].name().to_string();
+            if auto.on {
+                visual += " auto";
+            }
+            draw_bar(&mut term, bar, &deck, &visual);
         } else {
             term.hide_panel(bar);
         }
@@ -518,6 +620,83 @@ pub fn run(options: &Options, mut notes: Vec<String>) -> Result<Report> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_visual_changes_by_itself_only_when_that_is_switched_on() {
+        let mut auto = Auto::new(None, 1);
+        assert!(!auto.on);
+        assert!(!auto.due(1000.0, 5));
+        // Switched on with the key, it uses the usual time.
+        auto.toggle();
+        assert!(auto.on);
+        assert_eq!(auto.every, AUTO_EVERY);
+        assert!(!auto.due(AUTO_EVERY - 1.0, 5));
+        // Asked for on the command line, it starts switched on with the time given.
+        let auto = Auto::new(Some(7.0), 1);
+        assert!(auto.on);
+        assert_eq!(auto.every, 7.0);
+    }
+
+    #[test]
+    fn a_change_of_visual_waits_a_little_for_a_beat() {
+        let mut auto = Auto::new(Some(10.0), 1);
+        // Beats before the time is up change nothing.
+        assert!(!auto.due(9.0, 1));
+        assert!(!auto.due(0.5, 2));
+        // The time is up, but there is no beat yet.
+        assert!(!auto.due(1.0, 2));
+        assert!(auto.due(0.1, 3), "it did not change on the beat");
+
+        // With no beat at all, it changes anyway a little later.
+        auto.restart();
+        assert!(!auto.due(10.0 + AUTO_WAIT - 0.1, 3));
+        assert!(auto.due(0.2, 3), "it waited for ever");
+
+        // Switching it off and on again starts the time afresh.
+        auto.toggle();
+        auto.toggle();
+        assert!(!auto.due(9.0, 9));
+    }
+
+    #[test]
+    fn every_visual_has_its_turn_before_any_comes_again() {
+        for seed in [1, 2, 0xDEAD_BEEF, 0] {
+            let mut auto = Auto::new(Some(10.0), seed);
+            let mut current = 3;
+            let mut orders = Vec::new();
+            for _ in 0..4 {
+                // A round is all thirteen, but for the one showing when it starts if that
+                // comes up first.
+                let mut round = Vec::new();
+                loop {
+                    let next = auto.pick(current, 13);
+                    assert_ne!(next, current, "the same visual twice running");
+                    assert!(next < 13);
+                    round.push(next);
+                    current = next;
+                    if auto.to_come.is_empty() {
+                        break;
+                    }
+                }
+                let mut seen = round.clone();
+                seen.sort_unstable();
+                seen.dedup();
+                assert_eq!(seen.len(), round.len(), "a visual twice in {round:?}");
+                assert!(round.len() >= 12, "a short round: {round:?}");
+                orders.push(round);
+            }
+            assert_ne!(
+                orders[0], orders[1],
+                "the same order twice with seed {seed}"
+            );
+        }
+        // With one visual there is nothing to change to, and with two it alternates.
+        let mut auto = Auto::new(Some(10.0), 7);
+        assert_eq!(auto.pick(0, 1), 0);
+        assert_eq!(auto.pick(0, 2), 1);
+        assert_eq!(auto.pick(1, 2), 0);
+        assert_eq!(auto.pick(0, 2), 1);
+    }
 
     #[test]
     fn times_read_as_minutes_and_seconds() {

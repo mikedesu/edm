@@ -46,6 +46,7 @@ Options:
   -e, --effect <NAME>   Visual that music starts with: bars, vortex, scope, fall,
                         fire, smoke, bars3d, whirlpool, plasma, tunnel,
                         ridges, burst or ring
+  -a, --auto <SECS>     Change the visual by itself every SECS seconds
       --fps <N>         Draw at most N pictures per second
       --start <SECS>    Start this far into the first file
       --volume <0-100>  Sound volume in percent [default: 100]
@@ -54,7 +55,8 @@ Options:
   -h, --help            Print this help
 
 Keys: q quit, space pause, s stats
-With music: v next visual, left and right seek, up and down volume,
+With music: v next visual, a let the visual change by itself,
+            left and right seek, up and down volume,
             n next file, p previous file, i keep the bar up
 ";
 
@@ -93,6 +95,9 @@ struct Options {
     blitter: Option<Blitter>,
     /// The visual that music starts with. `None` is the first there is.
     effect: Option<String>,
+    /// Seconds after which the visual changes by itself. `None` leaves it as it is until a
+    /// key changes it.
+    auto: Option<f64>,
     fps_cap: Option<f64>,
     start: f64,
     volume: u8,
@@ -107,6 +112,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Options>>
         paths: Vec::new(),
         blitter: None,
         effect: None,
+        auto: None,
         fps_cap: None,
         start: 0.0,
         volume: 100,
@@ -136,6 +142,15 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Options>>
                     return Err(format!("unknown visual '{name}'; there are {names}").into());
                 }
                 options.effect = Some(name);
+            }
+            "-a" | "--auto" => {
+                let seconds: f64 = value()?
+                    .parse()
+                    .map_err(|_| "--auto needs a number of seconds")?;
+                if !(seconds.is_finite() && seconds >= 1.0) {
+                    return Err("--auto needs a second or more".into());
+                }
+                options.auto = Some(seconds);
             }
             "--fps" => {
                 let fps: f64 = value()?.parse().map_err(|_| "--fps needs a number")?;
@@ -676,6 +691,7 @@ mod tests {
             paths: vec![PathBuf::from("intro.mkv")],
             blitter: None,
             effect: None,
+            auto: None,
             fps_cap: None,
             start: 0.0,
             volume: 100,
@@ -720,6 +736,26 @@ mod tests {
             .expect("not help");
         let names: Vec<_> = options.paths.iter().map(|path| path.to_str()).collect();
         assert_eq!(names, [Some("b.flac"), Some("a.mp3"), Some("c.ogg")]);
+    }
+
+    #[test]
+    fn the_visual_can_be_set_to_change_by_itself() {
+        let options = parse(&["--auto", "30", "a.mp3"])
+            .unwrap()
+            .expect("not help");
+        assert_eq!(options.auto, Some(30.0));
+        let options = parse(&["-a", "7.5", "a.mp3"]).unwrap().expect("not help");
+        assert_eq!(options.auto, Some(7.5));
+        for (bad, message) in [
+            ("soon", "--auto needs a number of seconds"),
+            ("0.5", "--auto needs a second or more"),
+            ("-3", "--auto needs a second or more"),
+            ("inf", "--auto needs a second or more"),
+        ] {
+            let error = parse(&["--auto", bad, "a.mp3"]).unwrap_err().to_string();
+            assert_eq!(error, message, "for {bad}");
+        }
+        assert!(USAGE.contains("--auto"));
     }
 
     #[test]
