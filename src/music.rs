@@ -3509,9 +3509,11 @@ mod tests {
         assert_eq!(player.scroll.cursor, 5);
         pull(&mut player, false);
         assert_eq!(player.scroll.cursor, 5);
-        // The mouse moving about at the edge, and past it over the bar, changes nothing.
+        // The mouse moving about at the edge, and past it over the bar, changes nothing:
+        // the pull that is under way keeps its time, and is not due again for that.
         mouse(&mut player, dragged, 20, 11);
         mouse(&mut player, dragged, 20, 14);
+        player.pull_along();
         assert_eq!(player.scroll.cursor, 5);
         for _ in 0..10 {
             pull(&mut player, true);
