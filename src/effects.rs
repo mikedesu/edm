@@ -9,6 +9,7 @@ mod plasma;
 mod scope;
 mod smoke;
 mod tunnel;
+mod view;
 mod vortex;
 mod whirlpool;
 
