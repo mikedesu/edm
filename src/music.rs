@@ -4684,8 +4684,8 @@ note: skipped a.txt: there is no sound in it
     }
 }
 
-/// Review harness (scratch copy only): the player with an engine that the test feeds and
-/// drains, keys pressed at random, and what shows held against what sounds at every step.
+/// Review harness: the player with an engine that the test feeds and drains, keys pressed
+/// at random, and what shows held against what sounds at every step.
 #[cfg(test)]
 mod review_fuzz {
     use super::*;
@@ -5005,7 +5005,11 @@ mod review_fuzz {
                 Some(Failure::NoSound) => {
                     let peek = self.player.deck.audio.review_peek();
                     let (path, _) = self.asked(peek.current).expect("something was asked for");
-                    assert_eq!(self.holds(peek.current), Some(0), "{what}: {path:?} has sound");
+                    assert_eq!(
+                        self.holds(peek.current),
+                        Some(0),
+                        "{what}: {path:?} has sound"
+                    );
                     let loaded = self.player.deck.loaded.as_ref().map(|loaded| &loaded.path);
                     assert_eq!(Some(&path), loaded, "{what}: the wrong file is blamed");
                     self.say(|| format!("no sound in {path:?}"));
@@ -5027,13 +5031,21 @@ mod review_fuzz {
         fn check(&self, what: &str) {
             let player = &self.player;
             let peek = player.deck.audio.review_peek();
-            let loaded = player.deck.loaded.as_ref().map(|loaded| loaded.path.clone());
+            let loaded = player
+                .deck
+                .loaded
+                .as_ref()
+                .map(|loaded| loaded.path.clone());
             let marked = player.list.playing().and_then(|at| player.list.get(at));
             let state = format!(
                 "{what}: loaded {loaded:?}, marked {marked:?}, {peek:?}, list {:?}",
                 player.list.tracks()
             );
-            assert_eq!(loaded.as_deref(), marked, "{state}: the mark is not on what is loaded");
+            assert_eq!(
+                loaded.as_deref(),
+                marked,
+                "{state}: the mark is not on what is loaded"
+            );
             let lined = match &player.deck.lined_up {
                 LinedUp::File(next) => Some(next.path.clone()),
                 _ => None,
@@ -5049,7 +5061,10 @@ mod review_fuzz {
             if peek.leaving {
                 assert_eq!(sounding, lined, "{state}: gone over to another file");
             } else {
-                assert_eq!(sounding, loaded, "{state}: one file shows and another sounds");
+                assert_eq!(
+                    sounding, loaded,
+                    "{state}: one file shows and another sounds"
+                );
                 if let Some(next) = peek.next {
                     assert_eq!(self.asked(next).map(|(path, _)| path), lined, "{state}");
                 }
@@ -5147,7 +5162,10 @@ mod review_fuzz {
             };
             let came: Vec<String> = REVIEW_MARKS.with(|marks| {
                 let marks = marks.borrow();
-                marks.iter().map(|path| tags::stem(path).into_owned()).collect()
+                marks
+                    .iter()
+                    .map(|path| tags::stem(path).into_owned())
+                    .collect()
             });
             assert!(
                 self.player.deck.loaded.is_none(),
@@ -5164,10 +5182,16 @@ mod review_fuzz {
                     tags::stem(&path).into_owned()
                 })
                 .collect();
-            assert_eq!(sounded, to_sound, "{what}: not what was to sound, each file once");
+            assert_eq!(
+                sounded, to_sound,
+                "{what}: not what was to sound, each file once"
+            );
             let peek = self.player.deck.audio.review_peek();
             assert!(!peek.leaving && peek.next.is_none(), "{what}: {peek:?}");
-            assert!(matches!(self.player.deck.lined_up, LinedUp::Nothing), "{what}");
+            assert!(
+                matches!(self.player.deck.lined_up, LinedUp::Nothing),
+                "{what}"
+            );
         }
     }
 
@@ -5194,7 +5218,11 @@ mod review_fuzz {
         (rig.between, rig.keys_between, rig.went)
     }
 
+    /// 200 runs, which take a quarter of a minute. `REVIEW_SEEDS` sets how many there are
+    /// and `REVIEW_FIRST` which is the first. With `REVIEW_LOUD=1` the first run is the only
+    /// one, and each step of it is printed.
     #[test]
+    #[ignore]
     fn review_what_shows_is_what_sounds_whatever_is_pressed() {
         let env = |name: &str, or: u64| {
             let set = std::env::var(name).ok();

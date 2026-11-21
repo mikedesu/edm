@@ -576,7 +576,9 @@ impl Audio {
                 state.handed = 1;
             }
             let generation = state.feed.generation;
-            state.review_log.push((generation, path.to_path_buf(), start));
+            state
+                .review_log
+                .push((generation, path.to_path_buf(), start));
             return Ok(());
         }
         let pipe = PcmPipe::spawn(path, start, self.shared.rate)?;
@@ -830,9 +832,11 @@ impl Audio {
     }
 }
 
-/// Review harness: what the engine holds, for a test outside this file to look at.
+/// Review harness: what the engine holds, for a test outside this file to look at. Not
+/// every field is read by one, but all of them are printed when a run fails.
 #[cfg(test)]
 #[derive(Debug)]
+#[expect(dead_code, reason = "printed when a run fails")]
 pub struct ReviewPeek {
     pub current: u64,
     pub next: Option<u64>,
@@ -881,7 +885,11 @@ impl Audio {
     /// The file each decode was asked for, and from where in it.
     pub fn review_asked(&self, generation: u64) -> Option<(std::path::PathBuf, f64)> {
         let state = self.shared.lock();
-        let found = state.review_log.iter().rev().find(|(of, ..)| *of == generation);
+        let found = state
+            .review_log
+            .iter()
+            .rev()
+            .find(|(of, ..)| *of == generation);
         found.map(|(_, path, start)| (path.clone(), *start))
     }
 
@@ -2178,8 +2186,13 @@ mod tests {
     }
 }
 
-/// Review harness (scratch copy only): the engine against a model of it, driven by one
-/// thread with made-up files, every step picked at random.
+/// Review harness: the engine against a model of it, driven by one thread with made-up
+/// files, every step picked at random.
+///
+/// The harness is the test code of the review of the work that closed the gap between
+/// files. Its tests are the ones whose names begin with `review_`, here and beside the
+/// player. Three of them take long and are left out of a plain `cargo test`. All four run
+/// with `cargo test review_ -- --include-ignored`, in half a minute.
 #[cfg(test)]
 mod review_model {
     use super::*;
@@ -2433,7 +2446,10 @@ mod review_model {
                         let by = m.leaving.unwrap_or(m.line);
                         let told = by.time_of(before, RATE) - latency;
                         let now = fresh.now().expect("told");
-                        assert!((told - 1e-9..told + 0.02).contains(&now), "{what}: {now} for {told}");
+                        assert!(
+                            (told - 1e-9..told + 0.02).contains(&now),
+                            "{what}: {now} for {told}"
+                        );
                     } else {
                         assert_eq!(fresh.now(), None, "{what}");
                     }
@@ -2508,7 +2524,10 @@ mod review_model {
                         if went {
                             m.leaving = None;
                             let now = clock.now().expect("started");
-                            assert!((by - 1e-9..by + 0.02).contains(&now), "{what}: {now} for {by}");
+                            assert!(
+                                (by - 1e-9..by + 0.02).contains(&now),
+                                "{what}: {now} for {by}"
+                            );
                             assert!(!audio.gone_over(&mut clock), "{what}: said twice");
                         }
                         clock.resume();
@@ -2539,7 +2558,9 @@ mod review_model {
         (m.joins, m.late_joins, m.ends)
     }
 
+    /// 300 runs of 4000 steps each, which take four seconds.
     #[test]
+    #[ignore]
     fn review_the_engine_does_what_a_model_of_it_does() {
         let mut totals = (0, 0, 0);
         for seed in 1..=300 {
@@ -2554,9 +2575,9 @@ mod review_model {
     }
 }
 
-/// Review harness (scratch copy only): the engine with real decoders and real threads. One
-/// thread stands in for the device, and the test's own thread does what the owner of the
-/// sound does, picked at random. No sound device is opened.
+/// Review harness: the engine with real decoders and real threads. One thread stands in
+/// for the device, and the test's own thread does what the owner of the sound does,
+/// picked at random. No sound device is opened.
 #[cfg(test)]
 mod review_threads {
     use super::*;
@@ -2612,7 +2633,10 @@ mod review_threads {
     fn told(frame: [f32; 2]) -> (usize, usize) {
         let left = (frame[0] * 32768.0).round() as i64 + 15_000;
         let right = (frame[1] * 32768.0).round() as i64;
-        ((right % 64) as usize, ((right / 64) * 30_000 + left) as usize)
+        (
+            (right % 64) as usize,
+            ((right / 64) * 30_000 + left) as usize,
+        )
     }
 
     fn decoders_left() -> usize {
@@ -2713,10 +2737,9 @@ mod review_threads {
                                 wrong.lock().unwrap().get_or_insert(fault);
                             }
                             if id == 0 || id >= LENGTHS.len() || n >= LENGTHS[id] {
-                                wrong
-                                    .lock()
-                                    .unwrap()
-                                    .get_or_insert(format!("seed {seed}: no such frame: {frame:?}"));
+                                wrong.lock().unwrap().get_or_insert(format!(
+                                    "seed {seed}: no such frame: {frame:?}"
+                                ));
                             }
                             expect = Some((id, n + 1));
                             seen.0 += 1;
@@ -2850,7 +2873,10 @@ mod review_threads {
         )
     }
 
+    /// Three runs of some nine seconds each. `REVIEW_SEEDS` sets how many there are and
+    /// `REVIEW_FIRST` which is the first.
     #[test]
+    #[ignore]
     fn review_the_engine_holds_up_with_real_decoders_and_threads() {
         let dir = std::env::temp_dir().join(format!("edm-review-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("made");
@@ -2874,12 +2900,14 @@ mod review_seek {
     use super::*;
     use crate::clock::Clock;
 
-    /// Review (scratch copy only): what a start beyond the end of a file comes to.
+    /// Review harness: what a start beyond the end of a file comes to in the engine.
     #[test]
     fn review_a_start_past_the_end_of_a_file_is_taken_for_a_file_with_no_sound() {
         // A quarter second of sound, as a 16-bit stereo WAV file.
         let frames = SILENT_RATE / 4;
-        let samples: Vec<u8> = (0..frames).flat_map(|n| [(n % 200) as u8, 1, 0, 2]).collect();
+        let samples: Vec<u8> = (0..frames)
+            .flat_map(|n| [(n % 200) as u8, 1, 0, 2])
+            .collect();
         let mut wav = Vec::new();
         wav.extend(b"RIFF");
         wav.extend((36 + samples.len() as u32).to_le_bytes());
