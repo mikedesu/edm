@@ -19,6 +19,9 @@
 #   -i  seconds between two pictures [default: 0.5]
 #   -o  picture to write [default: shot.png]
 #
+# A cell of the terminal is 6x12 pixels in the picture. TERMSHOT_SCALE=2 in the environment
+# makes it 12x24, and so on. Text is drawn in a console font: see termshot.py.
+#
 # Pass --volume 0 to anything that plays sound: a test should not come out of the speakers.
 #
 # Limits: this shows what the program emits and what tmux keeps of it, not how a real terminal

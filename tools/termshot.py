@@ -5,14 +5,25 @@ Reads the output of `tmux capture-pane -p -e` and paints what a terminal would s
 block glyphs (halves, quadrants, sextants) in their foreground and background colours. This
 is a way to check what a program draws without looking at a real terminal.
 
-A cell holding any other character is painted as a short bar in its foreground colour, so
-text shows up as dashes. Wide characters are not handled, and octants are not decoded.
+Any other character is text, and is drawn with the glyphs of a console font: Terminus, as
+Debian keeps it in /usr/share/consolefonts, which has a size of the very shape of a cell
+here. TERMSHOT_FONT names another font to use, a PSF 2 file, gzipped or not. Where no font
+is found, or the font does not know a character, the cell is painted as a short bar in its
+foreground colour, so that text shows up as dashes. Bold and the like are not told apart,
+wide characters are not handled, and octants are not decoded.
+
+Three shapes are drawn as shapes and not from the font, which has a look-alike in their
+place: the heavy line, which it draws light, the triangle that points right, which it draws
+as an arrow, and the disc, which it draws small.
 
 usage: termshot.py CAPTURE OUT.png [SCALE]
 
-Each cell becomes 6x12 pixels times SCALE, the usual 1:2 cell shape.
+Each cell becomes 6x12 pixels times SCALE, the usual 1:2 cell shape. Without SCALE it is 1,
+or what TERMSHOT_SCALE says: the tools that call this pass none.
 """
 
+import gzip
+import os
 import re
 import struct
 import sys
@@ -68,6 +79,110 @@ def glyph_table():
 
 
 TEXT_BAR = tuple((5 <= sub_row <= 6, 5 <= sub_row <= 6) for sub_row in range(SUB_ROWS))
+
+FONT_FOLDER = "/usr/share/consolefonts"
+# The console fonts text is drawn with, by how many pixels wide their glyphs are. Both have
+# glyphs twice as high as wide, as a cell is here. The wider one fits a scale that is even.
+FONT_FILES = {12: "Uni2-Terminus24x12.psf.gz", 6: "Uni2-Terminus12x6.psf.gz"}
+
+
+class Font:
+    """A console font in PSF 2 form: one small bitmap for each character it knows."""
+
+    def __init__(self, path):
+        opener = gzip.open if path.endswith(".gz") else open
+        with opener(path, "rb") as source:
+            data = source.read()
+        if data[:4] != b"\x72\xb5\x4a\x86":
+            raise ValueError("it is not a PSF 2 font")
+        header, flags, count, size, self.height, self.width = struct.unpack("<6I", data[8:32])
+        if not flags & 1:
+            raise ValueError("it does not say which characters its glyphs stand for")
+        self.path = path
+        self.stride = (self.width + 7) // 8
+        self.glyphs = {}
+        # After the bitmaps comes, for each glyph in turn, what it stands for: characters in
+        # UTF-8, ended by 0xFF. Whatever follows a 0xFE before that is several characters
+        # drawn as one, which nothing here has a use for.
+        at = header + count * size
+        for index in range(count):
+            end = data.index(b"\xff", at)
+            bitmap = data[header + index * size:header + (index + 1) * size]
+            for char in data[at:end].split(b"\xfe")[0].decode("utf-8", errors="ignore"):
+                self.glyphs.setdefault(char, bitmap)
+            at = end + 1
+
+    def rows(self, char, fg, bg, times):
+        """The rows of pixels of a cell showing `char`, each dot of the font `times` pixels
+        a side. `None` if the font does not know the character."""
+        bitmap = self.glyphs.get(char)
+        if bitmap is None:
+            return None
+        lit, dark = bytes(fg) * times, bytes(bg) * times
+        rows = []
+        for top in range(0, self.height * self.stride, self.stride):
+            dots = bitmap[top:top + self.stride]
+            row = b"".join(lit if dots[x // 8] & 0x80 >> x % 8 else dark for x in range(self.width))
+            rows.extend([row] * times)
+        return rows
+
+
+def heavy_line(_x, y, _width, height):
+    """U+2501: a line from side to side, three times as thick as the light one."""
+    thick = max(2, height // 8)
+    top = (height - thick) // 2
+    return top <= y < top + thick
+
+
+def triangle(x, y, width, height):
+    """U+25B6: a filled triangle that points right."""
+    left, right, half = 0.15 * width, 0.85 * width, 0.42 * width
+    across, down = x + 0.5, y + 0.5
+    reach = half * (right - across) / (right - left)
+    return left <= across <= right and abs(down - height / 2) <= reach
+
+
+def disc(x, y, width, height):
+    """U+25CF: a filled circle."""
+    return (x + 0.5 - width / 2) ** 2 + (y + 0.5 - height / 2) ** 2 <= (0.42 * width) ** 2
+
+
+# Characters painted as shapes, each by a function that says of a pixel in a cell of a given
+# size whether it is lit.
+SHAPES = {"━": heavy_line, "▶": triangle, "●": disc}
+
+
+def shape_rows(shape, fg, bg, width, height):
+    """The rows of pixels of a cell that shows a shape."""
+    lit, dark = bytes(fg), bytes(bg)
+    return [
+        b"".join(lit if shape(x, y, width, height) else dark for x in range(width))
+        for y in range(height)
+    ]
+
+
+def find_font(scale):
+    """The font to draw text with in cells of this scale, or `None` if there is none here."""
+    cell_width, cell_height = 2 * SUB_COL_PX * scale, SUB_ROWS * scale
+    named = os.environ.get("TERMSHOT_FONT")
+    if named:
+        try:
+            font = Font(named)
+        except (OSError, ValueError, struct.error) as error:
+            sys.exit(f"TERMSHOT_FONT: {named}: {error}")
+        if cell_width % font.width or cell_width // font.width * font.height != cell_height:
+            sys.exit(
+                f"TERMSHOT_FONT: {named}: glyphs of {font.width}x{font.height} do not fill "
+                f"a cell of {cell_width}x{cell_height}"
+            )
+        return font
+    for width in sorted(FONT_FILES, reverse=True):
+        if cell_width % width == 0:
+            try:
+                return Font(os.path.join(FONT_FOLDER, FONT_FILES[width]))
+            except (OSError, ValueError, struct.error):
+                pass
+    return None
 
 
 def xterm_colour(index):
@@ -133,7 +248,8 @@ class Pen:
 
 
 def read_cells(text):
-    """Rows of (pattern, fg, bg) cells, plus counts of what was found."""
+    """Rows of (pattern, character, fg, bg) cells, plus counts of what was found. The
+    character is `None` in a cell that holds a block glyph, which its pattern says all of."""
     glyphs = glyph_table()
     pen = Pen()
     found = Counter()
@@ -150,27 +266,48 @@ def read_cells(text):
                 continue
             kind, shape = glyphs.get(token.group(2), ("text", TEXT_BAR))
             found[kind] += 1
-            row.append((shape, *pen.colours()))
+            row.append((shape, token.group(2) if kind == "text" else None, *pen.colours()))
         rows.append(row)
     return rows, found, pen.kinds
 
 
-def paint(rows, scale):
-    """RGB bytes, width and height of the picture for `rows`."""
+def paint(rows, scale, font):
+    """RGB bytes, width and height of the picture for `rows`, and a count of the characters
+    of text that `font` has no glyph for. With no font, all text is left to its bars."""
     cols = max((len(row) for row in rows), default=0)
     width, height = cols * 2 * SUB_COL_PX * scale, len(rows) * SUB_ROWS * scale
     run = SUB_COL_PX * scale
     blank = bytes(DEFAULT_BG) * (2 * run)
+    times = 2 * run // font.width if font else 0
+    drawn, unknown = {}, Counter()
     lines = []
     for row in rows:
-        for sub_row in range(SUB_ROWS):
+        cells = []
+        for shape, char, fg, bg in row:
+            letter = None
+            if char in SHAPES:
+                if (char, fg, bg) not in drawn:
+                    size = (2 * run, SUB_ROWS * scale)
+                    drawn[char, fg, bg] = shape_rows(SHAPES[char], fg, bg, *size)
+                letter = drawn[char, fg, bg]
+            elif char is not None and font:
+                if (char, fg, bg) not in drawn:
+                    drawn[char, fg, bg] = font.rows(char, fg, bg, times)
+                letter = drawn[char, fg, bg]
+                if letter is None:
+                    unknown[char] += 1
+            cells.append((shape, letter, fg, bg))
+        for y in range(SUB_ROWS * scale):
             parts = []
-            for shape, fg, bg in row:
-                left, right = shape[sub_row]
-                parts.append(bytes(fg if left else bg) * run + bytes(fg if right else bg) * run)
+            for shape, letter, fg, bg in cells:
+                if letter is not None:
+                    parts.append(letter[y])
+                else:
+                    left, right = shape[y // scale]
+                    parts.append(bytes(fg if left else bg) * run + bytes(fg if right else bg) * run)
             parts.append(blank * (cols - len(row)))
-            lines.extend([b"".join(parts)] * scale)
-    return b"".join(lines), width, height
+            lines.append(b"".join(parts))
+    return b"".join(lines), width, height, unknown
 
 
 def write_png(path, rgb, width, height):
@@ -191,12 +328,16 @@ def main(argv):
     if len(argv) not in (3, 4):
         sys.exit((__doc__ or "").strip())
     capture, out = argv[1], argv[2]
-    scale = int(argv[3]) if len(argv) == 4 else 1
+    scale = argv[3] if len(argv) == 4 else os.environ.get("TERMSHOT_SCALE", "1")
+    if not scale.isdecimal() or int(scale) < 1:
+        sys.exit(f"the scale is a whole number, 1 or more, and not '{scale}'")
+    scale = int(scale)
     with open(capture, encoding="utf-8", errors="replace") as source:
         rows, found, colour_kinds = read_cells(source.read())
     if not any(rows):
         sys.exit(f"{capture}: the capture is empty")
-    rgb, width, height = paint(rows, scale)
+    font = find_font(scale)
+    rgb, width, height, unknown = paint(rows, scale, font)
     write_png(out, rgb, width, height)
     cols = max(len(row) for row in rows)
     glyphs = ", ".join(f"{kind} {count}" for kind, count in found.most_common())
@@ -204,6 +345,13 @@ def main(argv):
     print(f"{cols}x{len(rows)} cells -> {out} ({width}x{height})")
     print(f"glyphs: {glyphs}")
     print(f"colour codes: {colours}")
+    if font is None:
+        print("text: shown as dashes, for want of a console font")
+    elif found["text"]:
+        print(f"text: drawn with {font.path}")
+    if unknown:
+        dashes = ", ".join(f"{char!r} {count}" for char, count in unknown.most_common())
+        print(f"text the font has no glyph for, shown as dashes: {dashes}")
 
 
 if __name__ == "__main__":

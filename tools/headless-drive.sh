@@ -54,7 +54,8 @@
 #
 # Limits: as with headless-shot.sh, this shows what the program emits and what tmux keeps of
 # it, not how a real terminal draws it. The screen printed as text has no colours: where the
-# cursor is, or which line is marked, shows only in a picture.
+# cursor is, or which line is marked, shows only in a picture. A cell is 6x12 pixels in a
+# picture, and TERMSHOT_SCALE=2 in the environment makes it 12x24.
 
 set -euo pipefail
 
