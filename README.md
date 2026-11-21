@@ -75,12 +75,29 @@ that is needed.
 ## Building
 
 ```sh
-cargo build --release
+make
 target/release/edm --version
 ```
 
-`cargo install --path .` puts `edm` where cargo keeps programs, which is `~/.cargo/bin`
-unless it was told otherwise.
+`make` is `cargo build --release --locked` and no more, and `make help` lists what else
+the `Makefile` has. To install the program for yourself:
+
+```sh
+make install
+```
+
+That builds it and has cargo put `edm` where cargo keeps programs, which is `~/.cargo/bin`
+unless cargo was told otherwise. To install it for everyone on the machine, build it as
+yourself and copy it as root:
+
+```sh
+make
+sudo make install PREFIX=/usr/local
+```
+
+With a `PREFIX`, `make install` copies the program that `make` built to `PREFIX/bin` and
+builds nothing, so that nothing is built as root. `make uninstall`, with the same `PREFIX`
+if one was given, takes the program away again.
 
 ## Using it
 
@@ -236,7 +253,8 @@ cargo test
 ```
 
 runs some 340 tests in about six seconds. They need `ffmpeg`. They open no sound device
-and make no sound.
+and make no sound. `make check` runs them after rustfmt and clippy, and is what a change
+has to pass.
 
 ```sh
 cargo test review_ -- --include-ignored
