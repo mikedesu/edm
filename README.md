@@ -1,0 +1,280 @@
+# edm
+
+edm is the evildojo media player. It plays music from a playlist, with visuals that move
+to the sound, and it plays video, all of it in a terminal. Pictures are drawn as truecolour
+Unicode block glyphs through [notcurses](https://github.com/dankamongmen/notcurses). Sound
+is decoded by [FFmpeg](https://ffmpeg.org) and played by the program itself.
+
+![The visual bars3d, with the bar that says what is playing](docs/bars3d.png)
+
+It is written in Rust and is at version 0.1.0. It has been built and used on one machine:
+see [where it has been tried](#where-it-has-been-tried).
+
+## What it does
+
+- **A playlist** is what the player opens on. Files named on the command line go into it
+  and start to play. A folder stands for the music in it and in the folders in it, and an
+  `.m3u8` or `.m3u` file for the files it names. More music is added from a browser of
+  folders. Files are moved, removed and filtered, and a playlist is saved and opened
+  again.
+- **Thirteen visuals** fill the terminal, drawn from the sound as it plays: its waveform,
+  96 bands of its spectrum, and its beats. They change at a key, or by themselves.
+- **No gap between files.** One file runs into the next with no silence put between them
+  by the player. For WAV and FLAC the join is exact to the sample.
+- **The mouse** does what the keys do: a click plays a file, the wheel moves through a
+  list or sets the volume, a click on the bar goes to that place in the file, and a file
+  is dragged to another place in the playlist.
+- **Video** plays with its sound, in step with it.
+
+![The playlist](docs/playlist.png)
+
+All thirteen visuals, each under the name it is asked for by:
+
+![The thirteen visuals](docs/visuals.png)
+
+A video:
+
+![A video playing](docs/video.png)
+
+These pictures show what the program sends to the terminal. They were made with the tools
+in [`tools/`](#how-it-is-tested), which paint it with the text in the Terminus console
+font. They are not photographs of a terminal, where the font is whatever yours is.
+
+## What it needs
+
+To run:
+
+- Linux, with sound through ALSA.
+- A terminal that shows 24-bit colour, in a font that has block glyphs. Half blocks and
+  quadrants are in most fonts. Sextants, which give six dots to a cell, are in fewer. edm
+  draws with the densest kind that notcurses finds the terminal to have.
+- `ffmpeg` and `ffprobe` where the shell finds them.
+- notcurses 3.0.11 or newer.
+
+To build, as well:
+
+- Rust 1.88 or newer.
+- The headers of notcurses, and `pkg-config` to find them.
+- libclang, which the bindings to notcurses are made with as part of the build.
+- The headers of ALSA.
+
+On Debian 12 that is:
+
+```sh
+sudo apt install build-essential pkg-config libclang-dev libasound2-dev ffmpeg
+```
+
+and notcurses built from its source, since Debian 12 has no package of it. Its
+[INSTALL.md](https://github.com/dankamongmen/notcurses/blob/master/INSTALL.md) says how.
+edm hands notcurses pixels it has made itself, and uses none of what notcurses has for
+reading picture and video files, so a build with `-DUSE_MULTIMEDIA=none` should do. That
+has not been tried: the notcurses edm was built with had everything on. Where a
+distribution has a package of notcurses 3.0.11 or newer, its development package is all
+that is needed.
+
+## Building
+
+```sh
+cargo build --release
+target/release/edm --version
+```
+
+`cargo install --path .` puts `edm` where cargo keeps programs, which is `~/.cargo/bin`
+unless it was told otherwise.
+
+## Using it
+
+```sh
+edm ~/Music/an-album        # a folder: all the music in it and in the folders in it
+edm one.flac two.mp3        # some files
+edm                         # an empty playlist: `a` adds music from the folders on disk
+edm evening.m3u8            # a playlist, opened under its own name
+edm -e plasma an-album      # open on a visual in place of the playlist
+edm --auto 30 an-album      # a visual, and another one every 30 seconds
+edm film.mkv                # a video
+```
+
+`edm --help` lists every option, every key and everything the mouse does. In the player,
+`?` lists the keys. The ones used most:
+
+| Key | What it does |
+| --- | --- |
+| `space` | start and stop the sound |
+| `n` `p` | next file, previous file |
+| `←` `→` | back and forward five seconds |
+| `-` `+` | volume down and up |
+| `enter` | play the file under the cursor |
+| `a` | add music from the folders on disk |
+| `d` | remove the file under the cursor |
+| `J` `K` | move it down, up |
+| `/` | show only the files with what is typed in title or path |
+| `w` `o` | save the playlist under a name, open a saved one |
+| `tab` | show a visual, and the playlist again |
+| `v` | the next visual |
+| `q` | quit |
+
+A playlist is not kept unless it is saved. Saved ones are `.m3u8` files in
+`~/.local/share/edm/playlists`, or under `$XDG_DATA_HOME` where that is set.
+
+While a video plays there are three keys: `q` quits, `space` stops and starts it, and `s`
+shows the frame rate.
+
+### The mouse
+
+A click plays a file, opens a saved playlist, goes into a folder, or marks a file there.
+The right button goes back. The wheel moves through a list, and over the bar and over a
+visual it is the volume. A click on the upper line of the bar goes to that place in the
+file, and one on the title stops and starts the sound. A click on a visual goes on to the
+next one. A file of the playlist that is held and dragged is moved. A click on a key that
+is named on the bottom line does what that key does.
+
+While edm has the mouse, the terminal does not select text with it. In terminator, as in
+most terminals, holding shift gives the mouse back to the terminal for as long as it is
+held. `--no-mouse` leaves it there for good.
+
+## Where it has been tried
+
+On one machine: Debian 12 on x86-64, in terminator, both inside tmux 3.3a and outside it,
+with notcurses 3.0.17, FFmpeg 5.1.9, PulseAudio behind ALSA, and Rust 1.99. With Rust 1.88
+it was built and its tests were run, and no more than that. Nothing else has been tried:
+no other system and no other terminal.
+
+Inside tmux:
+
+- tmux passes 24-bit colour on only if it believes the terminal outside takes it.
+  Otherwise it turns every colour into one of 256, and dark tones come out grey. edm
+  sees that and, when it ends, prints the line to put into `~/.tmux.conf`. For a terminal
+  that calls itself `xterm-256color` it is:
+
+  ```
+  set -as terminal-features ',xterm-256color:RGB'
+  ```
+
+- A terminal can tell a program when its window comes to the front, and edm asks it to,
+  so that the click that brings it there does nothing more. tmux passes that on only
+  with:
+
+  ```
+  set -g focus-events on
+  ```
+
+  Without that line, the click that brings the terminal to the front also plays whatever
+  file is under it.
+- tmux leaves out characters that the C library of the system does not know. On Debian 12
+  those are the octants, so edm draws with sextants there.
+
+`--blitter` picks the glyphs to draw with: `half`, `quad`, `sex` or `oct`, for two, four,
+six or eight dots to a cell.
+
+## What it cannot do
+
+- Shuffle, or repeat. It plays the playlist in order and stays open at the end of it.
+- Take back a removal, or anything else.
+- Seek in a video, or put one in a playlist. A video plays alone, and `--start` says where
+  it begins.
+- Keep settings. There is no file of them: what is to be other than usual is said on the
+  command line each time.
+
+About the join of one file and the next:
+
+- `n`, `p` and `enter` are not such a join. They cut the sound off where it stands and
+  start the other file a moment later.
+- The player joins what the decoder hands it, and for some kinds of file that is more
+  than the sound. AAC in an `.m4a` comes out of FFmpeg filled up to whole frames of 1024
+  samples, which leaves up to 21 ms of fading or silence at the end of each file. Ogg
+  Vorbis made by FFmpeg starts 3 ms late. MP3 from LAME, and Opus, come out at the right
+  length, a little rough in the few milliseconds either side of the join.
+- A file shorter than a tenth of a second or so is still followed by a gap.
+
+All of that was measured, by recording what the player sends to a sound server. None of
+it is a judgement by ear.
+
+## How it is put together
+
+A picture is a buffer of plain pixels until the last step, where `src/term.rs` turns it
+into glyphs. That is the only file that knows about notcurses, and video and visuals both
+go through it. The sound is decoded by `ffmpeg`, as a child process that writes raw
+samples to a pipe, and played through [cpal](https://github.com/RustAudio/cpal). The place
+the sound device has got to is the clock that everything else is timed by.
+
+| File | What is in it |
+| --- | --- |
+| `src/main.rs` | the command line, and the video player |
+| `src/music.rs` | the music player: playlist, sound, visuals, keys and mouse |
+| `src/audio.rs` | sound decoded and played, and one file joined to the next |
+| `src/clock.rs` | the media clock |
+| `src/media.rs` | `ffprobe` and `ffmpeg` as child processes |
+| `src/analysis.rs`, `src/fft.rs` | what the sound is doing: waveform, spectrum, levels, beats |
+| `src/effects.rs`, `src/effects/` | the visuals, a file each |
+| `src/canvas.rs` | the picture a visual draws on, and its colours |
+| `src/layout.rs` | where a picture goes on the grid of cells |
+| `src/term.rs` | the terminal: cells, glyphs, keys, mouse |
+| `src/playlist.rs` | the files to play and their order |
+| `src/library.rs` | music as it lies on disk: folders, playlists, where things are kept |
+| `src/browser.rs` | the way through the folders to pick music from |
+| `src/tags.rs` | titles and lengths, read in the background |
+| `src/views.rs` | what the player shows as text |
+
+`cargo doc --no-deps --document-private-items` makes pages of what each of them says of
+itself.
+
+### Writing a visual
+
+A visual implements `Effect` in `src/effects.rs`: a name, and `draw`, which is handed a
+`Canvas` of pixels and a `Scene` that tells what the sound is doing and how much time has
+passed. It knows nothing of terminals or sound devices. A new one is a file in
+`src/effects/`, a line in `effects::all()`, and its name in the help in `src/main.rs`. A
+test fails if the help does not name it.
+
+`cargo test --release how_long -- --ignored --nocapture` prints how long each visual takes
+to draw a picture.
+
+## How it is tested
+
+```sh
+cargo test
+```
+
+runs some 340 tests in about six seconds. They need `ffmpeg`. They open no sound device
+and make no sound.
+
+```sh
+cargo test review_ -- --include-ignored
+```
+
+adds three that are too slow for every run, and takes half a minute: the sound engine
+against a model of it under random steps, the engine with real decoders and threads, and
+the player with keys pressed at random.
+
+The scripts in `tools/` run the program where nobody watches or listens: in a tmux server
+of their own, and with a sound server of their own. Each says at its top how it is used.
+
+```sh
+# A picture of what the program draws, five seconds in.
+tools/headless-shot.sh -w 5 -o shot.png -- \
+    target/release/edm --no-audio -e plasma song.flac
+
+# Press keys, click, and read the screen.
+tools/headless-drive.sh wait:2 key:j show click:10x4 wait:1 tail:3 key:q wait:1 status -- \
+    target/release/edm --no-audio an-album
+
+# Record what is played, and look in the recording for places where the sound stops.
+tools/headless-listen.sh -o heard.raw -- \
+    tools/headless-drive.sh wait:12 key:q wait:1 status -- \
+    target/release/edm --volume 5 a.flac b.flac
+tools/heard.py zeros heard.raw
+```
+
+They need tmux, `script` and Python 3. The one that listens needs PulseAudio. Text in a
+picture is drawn in the Terminus console font, which Debian has in `console-setup-linux`,
+and comes out as dashes where that is missing.
+
+## Licence
+
+edm is under the Apache License, Version 2.0. See [`LICENSE`](LICENSE).
+
+## Thanks
+
+To [notcurses](https://github.com/dankamongmen/notcurses), which is what makes a terminal
+worth drawing on. To [FFmpeg](https://ffmpeg.org), which reads the files. To
+[cpal](https://github.com/RustAudio/cpal), which plays the sound.

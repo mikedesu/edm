@@ -2,8 +2,10 @@
 name = "edm"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 description = "The evildojo media player: video, and music from a playlist with visuals, in the terminal as truecolour Unicode block glyphs through notcurses"
 license = "Apache-2.0"
+readme = "README.md"
 keywords = ["terminal", "tui", "music-player", "visualizer", "notcurses"]
 categories = ["command-line-utilities", "multimedia::audio", "multimedia::video"]
 
