@@ -73,6 +73,7 @@ Options:
       --no-mouse        Leave the mouse to the terminal while music plays
       --stats           Show the frame rate while playing
   -h, --help            Print this help
+  -V, --version         Print the version
 
 Keys while a video plays: q quit, space pause, s show the frame rate
 Keys while music plays: ? lists them all, and they are these.
@@ -92,6 +93,16 @@ fn usage() -> String {
         }
     }
     usage
+}
+
+/// What the program is called, which version of it this is, and which notcurses it runs
+/// with: the first things to say when something goes wrong.
+fn version() -> String {
+    let notcurses = term::notcurses_version();
+    format!(
+        "{NAME} {} (notcurses {notcurses})",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 /// Cell proportions assumed when the terminal does not report pixel sizes.
@@ -144,8 +155,20 @@ struct Options {
     stats: bool,
 }
 
-/// Parse the command line. `Ok(None)` means help was requested.
-fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Options>> {
+/// What a command line asks for.
+#[derive(Debug, PartialEq)]
+enum Asked {
+    /// To play, in this way.
+    Play(Options),
+    /// The help.
+    Help,
+    /// What the program is called, and which version of it this is.
+    Version,
+}
+
+/// Parse the command line. The help and the version are given as soon as they are asked
+/// for: what comes after them on the line is not looked at.
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Asked> {
     let mut args = args.into_iter();
     let mut options = Options {
         paths: Vec::new(),
@@ -163,7 +186,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Options>>
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
         match arg.as_str() {
-            "-h" | "--help" => return Ok(None),
+            "-h" | "--help" => return Ok(Asked::Help),
+            "-V" | "--version" => return Ok(Asked::Version),
             "-b" | "--blitter" => {
                 options.blitter = match value()?.as_str() {
                     "auto" => None,
@@ -227,7 +251,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Options>>
         }
     }
 
-    Ok(Some(options))
+    Ok(Asked::Play(options))
 }
 
 /// Glyph set to draw with: the one asked for, else the densest that should work.
@@ -743,9 +767,13 @@ fn play(options: &Options) -> Result<String> {
 fn main() -> ExitCode {
     term::leave_resizes_to_notcurses();
     let options = match parse_args(env::args().skip(1)) {
-        Ok(Some(options)) => options,
-        Ok(None) => {
+        Ok(Asked::Play(options)) => options,
+        Ok(Asked::Help) => {
             print!("{}", usage());
+            return ExitCode::SUCCESS;
+        }
+        Ok(Asked::Version) => {
+            println!("{}", version());
             return ExitCode::SUCCESS;
         }
         Err(e) => {
@@ -769,8 +797,17 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    fn parse(args: &[&str]) -> Result<Option<Options>> {
+    fn asked(args: &[&str]) -> Result<Asked> {
         parse_args(args.iter().map(|arg| arg.to_string()))
+    }
+
+    /// The options a command line gives, or `None` where it asks for the help or the
+    /// version instead of for something to be played.
+    fn parse(args: &[&str]) -> Result<Option<Options>> {
+        Ok(match asked(args)? {
+            Asked::Play(options) => Some(options),
+            Asked::Help | Asked::Version => None,
+        })
     }
 
     #[test]
@@ -923,7 +960,39 @@ mod tests {
 
     #[test]
     fn help_wins_over_everything_else() {
-        assert_eq!(parse(&["a.mp4", "--help"]).unwrap(), None);
+        assert_eq!(asked(&["a.mp4", "--help"]).unwrap(), Asked::Help);
+        assert_eq!(asked(&["-h"]).unwrap(), Asked::Help);
+    }
+
+    #[test]
+    fn the_version_is_asked_for_like_the_help() {
+        assert_eq!(asked(&["--version"]).unwrap(), Asked::Version);
+        assert_eq!(asked(&["a.mp4", "-V"]).unwrap(), Asked::Version);
+        // Whichever of the two comes first is the one that is given.
+        assert_eq!(asked(&["--version", "--help"]).unwrap(), Asked::Version);
+        assert_eq!(asked(&["--help", "--version"]).unwrap(), Asked::Help);
+        // What comes before it still has to make sense.
+        assert!(asked(&["--loud", "--version"]).is_err());
+        assert!(USAGE.contains("\n  -V, --version "));
+    }
+
+    #[test]
+    fn the_version_names_the_program_its_number_and_notcurses() {
+        let version = version();
+        let number = env!("CARGO_PKG_VERSION");
+        assert!(
+            version.starts_with(&format!("{NAME} {number} (notcurses ")),
+            "{version}"
+        );
+        // notcurses says it as three numbers with dots between, and nothing of ours is
+        // put in its place where it says nothing.
+        let theirs = version.rsplit("notcurses ").next().expect("the last part");
+        let theirs = theirs.trim_end_matches(')');
+        assert_eq!(theirs.split('.').count(), 3, "{version}");
+        assert!(
+            theirs.split('.').all(|part| part.parse::<u32>().is_ok()),
+            "{version}"
+        );
     }
 
     #[test]

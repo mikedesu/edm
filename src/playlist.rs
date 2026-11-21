@@ -117,7 +117,7 @@ impl Playlist {
     }
 }
 
-/// The words of a filter as it was typed, ready for [`matches`]: in small letters.
+/// The words of a filter as it was typed, ready for [`matches()`]: in small letters.
 pub fn filter_words(typed: &str) -> Vec<String> {
     typed.split_whitespace().map(str::to_lowercase).collect()
 }

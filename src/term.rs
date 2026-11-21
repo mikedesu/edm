@@ -203,6 +203,14 @@ pub fn leave_resizes_to_notcurses() {
     }
 }
 
+/// Which notcurses the program runs with, as the library says it of itself.
+pub fn notcurses_version() -> String {
+    // SAFETY: the function takes nothing, and gives back a string that ends in a zero byte
+    // and is kept by notcurses for as long as the library is loaded.
+    let version = unsafe { std::ffi::CStr::from_ptr(ffi::notcurses_version()) };
+    version.to_string_lossy().into_owned()
+}
+
 /// A notcurses channel: a colour with how much of what lies under it shows through.
 fn channel(colour: Rgb8, alpha: u32) -> u64 {
     let [red, green, blue] = colour.map(u64::from);
