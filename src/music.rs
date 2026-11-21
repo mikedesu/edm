@@ -62,7 +62,8 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
     (
         "In the playlist",
         &[
-            ("↑ ↓  j k", "move, as page up, page down, home and end do"),
+            ("↑ ↓  j k", "move, and go round at the top and the bottom"),
+            ("", "page up and down stop there; home and end go there"),
             ("enter", "play the file under the cursor"),
             ("a", "add music from the folders on disk"),
             ("d", "remove the file under the cursor"),
@@ -76,7 +77,7 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
     (
         "Adding music",
         &[
-            ("↑ ↓", "move"),
+            ("↑ ↓", "move, as in the playlist"),
             ("→", "go into a folder, or mark a file"),
             ("←", "go back out of the folder"),
             ("m", "mark a file, or a folder with all that is in it"),
@@ -608,8 +609,8 @@ impl Player {
             return false;
         };
         match key {
-            Key::Up | Key::Char('k') => browser.step(-1),
-            Key::Down | Key::Char('j') => browser.step(1),
+            Key::Up | Key::Char('k') => browser.step_round(false),
+            Key::Down | Key::Char('j') => browser.step_round(true),
             Key::PageUp => browser.step(-page),
             Key::PageDown => browser.step(page),
             Key::Home | Key::Char('g') => browser.step(isize::MIN),
@@ -749,8 +750,8 @@ impl Player {
             // The filter stays, and the keys are the playlist's again.
             Key::Enter => self.over = Over::Nothing,
             Key::Escape => self.end_filter(),
-            Key::Up => self.move_cursor(-1),
-            Key::Down => self.move_cursor(1),
+            Key::Up => self.step_cursor(false),
+            Key::Down => self.step_cursor(true),
             Key::PageUp => self.move_cursor(-page),
             Key::PageDown => self.move_cursor(page),
             _ => {}
@@ -875,8 +876,8 @@ impl Player {
         };
         let count = picker.lists.len();
         match key {
-            Key::Up | Key::Char('k') => picker.scroll.step(-1, count),
-            Key::Down | Key::Char('j') => picker.scroll.step(1, count),
+            Key::Up | Key::Char('k') => picker.scroll.step_round(false, count),
+            Key::Down | Key::Char('j') => picker.scroll.step_round(true, count),
             Key::PageUp => picker.scroll.step(-page, count),
             Key::PageDown => picker.scroll.step(page, count),
             Key::Home | Key::Char('g') => picker.scroll.step(isize::MIN, count),
@@ -1193,8 +1194,15 @@ impl Player {
         self.changed = true;
     }
 
+    /// Move the cursor `by` lines, as far as the ends of what shows of the playlist.
     fn move_cursor(&mut self, by: isize) {
         self.scroll.step(by, self.rows());
+    }
+
+    /// Move the cursor a line down or up. From the last line that shows of the playlist
+    /// down is the first, and from the first up is the last.
+    fn step_cursor(&mut self, down: bool) {
+        self.scroll.step_round(down, self.rows());
     }
 
     /// Something the mouse did, in a terminal of `size` columns and lines. Where that comes
@@ -2286,8 +2294,8 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
                 (Key::Char('i' | 'I'), At::Visual) => bar_pinned = !bar_pinned,
                 (Key::Char('s' | 'S'), At::Visual) => show_pace = !show_pace,
 
-                (Key::Up | Key::Char('k'), At::List) => player.move_cursor(-1),
-                (Key::Down | Key::Char('j'), At::List) => player.move_cursor(1),
+                (Key::Up | Key::Char('k'), At::List) => player.step_cursor(false),
+                (Key::Down | Key::Char('j'), At::List) => player.step_cursor(true),
                 (Key::PageUp, At::List) => player.move_cursor(-(player.page as isize)),
                 (Key::PageDown, At::List) => player.move_cursor(player.page as isize),
                 (Key::Home | Key::Char('g'), At::List) => player.move_cursor(isize::MIN),
@@ -4055,6 +4063,152 @@ mod tests {
     }
 
     #[test]
+    fn the_cursor_goes_round_at_the_top_and_the_bottom_of_the_playlist() {
+        let mut player = player(&["a", "b", "c", "d"]);
+        player.page = 10;
+        player.play(1);
+        player.move_cursor(-1);
+        player.step_cursor(false);
+        assert_eq!(
+            player.under_cursor(),
+            Some(3),
+            "up from the top is the bottom"
+        );
+        player.step_cursor(true);
+        assert_eq!(
+            player.under_cursor(),
+            Some(0),
+            "down from the bottom is the top"
+        );
+        // Anywhere else it is a step of one line.
+        player.step_cursor(true);
+        assert_eq!(player.under_cursor(), Some(1));
+        player.step_cursor(false);
+        assert_eq!(player.under_cursor(), Some(0));
+        // A longer step stops at the ends, as page up and page down take it.
+        player.move_cursor(-10);
+        assert_eq!(player.under_cursor(), Some(0));
+        player.move_cursor(10);
+        player.move_cursor(10);
+        assert_eq!(player.under_cursor(), Some(3));
+        // It is the cursor alone that went round: what plays is what played.
+        assert_eq!(player.list.playing(), Some(1));
+        assert_eq!(loaded(&player), Some("B"));
+
+        // A single file is top and bottom at once, and an empty playlist has neither.
+        let mut player = self::player(&["a"]);
+        player.step_cursor(true);
+        player.step_cursor(false);
+        assert_eq!(player.under_cursor(), Some(0));
+        let mut player = self::player(&[]);
+        player.step_cursor(false);
+        player.step_cursor(true);
+        assert_eq!(player.scroll.cursor, 0);
+        assert_eq!(player.under_cursor(), None);
+    }
+
+    #[test]
+    fn with_a_filter_on_the_cursor_goes_round_within_what_shows() {
+        let mut player = player(&["a1", "b", "a2", "c", "a3", "d"]);
+        player.page = 10;
+        type_filter(&mut player, "a");
+        // While the filter is being typed the arrows are the cursor's, and go round too.
+        assert!(player.filter_key(Key::Up));
+        assert_eq!(player.under_cursor(), Some(4), "a3 is the last that shows");
+        assert!(player.filter_key(Key::Down));
+        assert_eq!(player.under_cursor(), Some(0));
+        // Page up and page down stop at the ends.
+        player.filter_key(Key::PageUp);
+        assert_eq!(player.under_cursor(), Some(0));
+        player.filter_key(Key::PageDown);
+        player.filter_key(Key::PageDown);
+        assert_eq!(player.under_cursor(), Some(4));
+        // With the filter kept, the cursor of the playlist does the same.
+        player.filter_key(Key::Enter);
+        player.step_cursor(true);
+        assert_eq!(player.under_cursor(), Some(0));
+        player.step_cursor(false);
+        assert_eq!(player.under_cursor(), Some(4));
+        // With the filter gone it goes round the whole list again: `d` comes after `a3`.
+        player.end_filter();
+        assert_eq!(player.under_cursor(), Some(4));
+        player.step_cursor(true);
+        assert_eq!(player.under_cursor(), Some(5));
+        player.step_cursor(true);
+        assert_eq!(player.under_cursor(), Some(0));
+        // A filter that nothing passes leaves nothing to go round.
+        type_filter(&mut player, "zzz");
+        player.filter_key(Key::Up);
+        player.filter_key(Key::Down);
+        assert_eq!(player.under_cursor(), None);
+    }
+
+    #[test]
+    fn the_cursor_goes_round_in_the_folders_and_in_the_saved_playlists() {
+        let scratch = Scratch::new();
+        let mut player = player_at_home(&scratch, &["x"]);
+        player.page = 10;
+        let cursor = |player: &Player| match &player.over {
+            Over::Browser(browser) => browser.scroll.cursor,
+            Over::Picker(picker) => picker.scroll.cursor,
+            _ => panic!("no list is up over the playlist"),
+        };
+
+        // The folder with the music has two folders and a file in it.
+        player.open_browser();
+        assert_eq!(cursor(&player), 0);
+        keys(&mut player, &[Key::Up]);
+        assert_eq!(cursor(&player), 2);
+        keys(&mut player, &[Key::Down]);
+        assert_eq!(cursor(&player), 0);
+        keys(&mut player, &[Key::Char('k')]);
+        assert_eq!(cursor(&player), 2);
+        keys(&mut player, &[Key::Char('j')]);
+        assert_eq!(cursor(&player), 0);
+        // Page up and page down stop at the ends, and so does the step that a mark takes.
+        keys(&mut player, &[Key::PageUp]);
+        assert_eq!(cursor(&player), 0);
+        keys(&mut player, &[Key::PageDown, Key::PageDown]);
+        assert_eq!(cursor(&player), 2);
+        keys(&mut player, &[Key::Char('m')]);
+        assert_eq!(cursor(&player), 2);
+        keys(&mut player, &[Key::Escape]);
+
+        let folder = scratch.path().join("data/playlists");
+        for name in ["one", "three", "two"] {
+            let file = folder.join(format!("{name}.m3u8"));
+            library::write_list(&file, &[PathBuf::from("/m/a.mp3")]).unwrap();
+        }
+        player.open_picker();
+        let Over::Picker(picker) = &player.over else {
+            panic!("the saved playlists are not up");
+        };
+        let listed: Vec<&str> = picker
+            .lists
+            .iter()
+            .map(|saved| saved.name.as_str())
+            .collect();
+        assert_eq!(listed, ["one", "three", "two"]);
+        assert!(player.picker_key(Key::Up));
+        assert_eq!(cursor(&player), 2);
+        assert!(player.picker_key(Key::Down));
+        assert_eq!(cursor(&player), 0);
+        assert!(player.picker_key(Key::Char('k')));
+        assert!(player.picker_key(Key::Char('j')));
+        assert_eq!(cursor(&player), 0);
+        player.picker_key(Key::PageUp);
+        assert_eq!(cursor(&player), 0);
+        player.picker_key(Key::PageDown);
+        player.picker_key(Key::PageDown);
+        assert_eq!(cursor(&player), 2);
+        // Enter opens the one the cursor came round to.
+        player.picker_key(Key::Home);
+        player.picker_key(Key::Up);
+        assert!(player.picker_key(Key::Enter));
+        assert_eq!(player.list.saved().unwrap().name, "two");
+    }
+
+    #[test]
     fn typing_a_filter_narrows_the_playlist_with_every_letter() {
         let mut player = player(&["voodoo people", "cowgirl", "open up", "people get ready"]);
         player.move_cursor(2);
@@ -4502,10 +4656,11 @@ mod tests {
             assert!(matches!(column[0], HelpLine::Title(_)));
             assert_ne!(column.last(), Some(&HelpLine::Blank));
         }
-        // No line is longer than half of the narrowest terminal with two columns.
+        // No line is longer than half of the narrowest terminal with two columns, less the
+        // one column that is kept free between the two.
         for (_, keys) in KEYS {
             for (key, does) in *keys {
-                let long = 3 + 12 + does.chars().count();
+                let long = 3 + 12 + does.chars().count() + 1;
                 assert!(key.chars().count() <= 12, "{key}");
                 assert!(long as u32 * 2 <= TWO_COLUMNS_FROM, "{key}: {does}");
             }
@@ -4929,8 +5084,13 @@ mod review_fuzz {
                     self.player.enter();
                 }
                 51..=58 => {
-                    let by = self.rng.below(7) as isize - 3;
-                    self.player.move_cursor(by);
+                    // One line is an arrow, which goes round at the ends of the list.
+                    // More are as page up and page down take them, and those stop there.
+                    match self.rng.below(7) as isize - 3 {
+                        -1 => self.player.step_cursor(false),
+                        1 => self.player.step_cursor(true),
+                        by => self.player.move_cursor(by),
+                    }
                 }
                 59..=66 => {
                     self.near_playing();

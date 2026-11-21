@@ -69,9 +69,15 @@ impl Browser {
         &self.marked
     }
 
-    /// Move the cursor `by` lines.
+    /// Move the cursor `by` lines, as far as the ends of the folder.
     pub fn step(&mut self, by: isize) {
         self.scroll.step(by, self.entries.len());
+    }
+
+    /// Move the cursor a line down or up. From the last line of the folder down is the
+    /// first, and from the first up is the last.
+    pub fn step_round(&mut self, down: bool) {
+        self.scroll.step_round(down, self.entries.len());
     }
 
     fn under_cursor(&self) -> Option<&Entry> {
@@ -263,6 +269,29 @@ mod tests {
             browser.marked(),
             [album.join("1 one.mp3"), album.join("2 two.mp3")]
         );
+    }
+
+    #[test]
+    fn the_cursor_goes_round_at_the_ends_of_a_folder_and_a_mark_does_not_take_it_round() {
+        let scratch = music();
+        let album = scratch.path().join("lib/album");
+        let mut browser = Browser::open(&album);
+        browser.step_round(false);
+        assert_eq!(under_cursor(&browser), Some("10 ten.mp3"));
+        browser.step_round(true);
+        assert_eq!(under_cursor(&browser), Some("1 one.mp3"));
+        // Marking goes on to the next line and stops at the last: held down, the key marks
+        // to the end of the folder and does not come round to take the marks off again.
+        for _ in 0..3 {
+            browser.mark();
+        }
+        assert_eq!(browser.marked().len(), 3);
+        assert_eq!(under_cursor(&browser), Some("10 ten.mp3"));
+        // A folder with nothing in it has nowhere to go round to.
+        let mut empty = Browser::open(&scratch.folder("empty"));
+        empty.step_round(true);
+        empty.step_round(false);
+        assert_eq!(under_cursor(&empty), None);
     }
 
     #[test]

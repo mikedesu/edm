@@ -156,6 +156,21 @@ impl Scroll {
             .min(len.saturating_sub(1));
     }
 
+    /// Move the cursor one line down or up, going round at the ends of a list of `len`
+    /// lines: down from its last line is its first, and up from its first is its last.
+    pub fn step_round(&mut self, down: bool, len: usize) {
+        let last = len.saturating_sub(1);
+        // A cursor past the end of the list, which `settle` has yet to bring back, counts
+        // as on its last line.
+        let at = self.cursor.min(last);
+        self.cursor = match (down, at) {
+            (true, at) if at == last => 0,
+            (true, at) => at + 1,
+            (false, 0) => last,
+            (false, at) => at - 1,
+        };
+    }
+
     /// Bring the cursor back inside a list of `len` lines, and move the part on screen,
     /// `height` lines of it, as little as it takes to show the cursor with some lines
     /// around it.
@@ -446,6 +461,78 @@ mod tests {
         assert_eq!(scroll.cursor, 0);
         // An empty list has nowhere to go.
         scroll.step(1, 0);
+        assert_eq!(scroll.cursor, 0);
+    }
+
+    #[test]
+    fn a_step_round_goes_from_one_end_of_the_list_to_the_other() {
+        // Up from the first line is the last, and down from the last is the first.
+        let mut scroll = Scroll::default();
+        scroll.step_round(false, 10);
+        assert_eq!(scroll.cursor, 9);
+        scroll.step_round(true, 10);
+        assert_eq!(scroll.cursor, 0);
+        // Anywhere else it is a step of one line.
+        scroll.step_round(true, 10);
+        scroll.step_round(true, 10);
+        assert_eq!(scroll.cursor, 2);
+        scroll.step_round(false, 10);
+        assert_eq!(scroll.cursor, 1);
+        // The part on screen comes along when the list is next drawn.
+        let mut scroll = Scroll::default();
+        scroll.step_round(false, 100);
+        scroll.settle(100, 10);
+        assert_eq!(
+            scroll,
+            Scroll {
+                cursor: 99,
+                top: 90
+            }
+        );
+        scroll.step_round(true, 100);
+        scroll.settle(100, 10);
+        assert_eq!(scroll, Scroll { cursor: 0, top: 0 });
+    }
+
+    #[test]
+    fn steps_round_come_back_to_where_they_began_by_way_of_every_line() {
+        for len in 1..8 {
+            for start in 0..len {
+                let mut scroll = Scroll {
+                    cursor: start,
+                    top: 0,
+                };
+                let mut seen = vec![false; len];
+                for _ in 0..len {
+                    let from = scroll.cursor;
+                    scroll.step_round(true, len);
+                    seen[scroll.cursor] = true;
+                    // A step up takes back a step down.
+                    let mut back = scroll;
+                    back.step_round(false, len);
+                    assert_eq!(back.cursor, from, "len {len} from {from}");
+                }
+                assert_eq!(scroll.cursor, start, "len {len}");
+                assert!(seen.iter().all(|&seen| seen), "len {len} from {start}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_step_round_has_nowhere_to_go_in_a_list_of_one_line_or_none() {
+        for len in [0, 1] {
+            let mut scroll = Scroll::default();
+            scroll.step_round(true, len);
+            assert_eq!(scroll.cursor, 0, "down in {len}");
+            scroll.step_round(false, len);
+            assert_eq!(scroll.cursor, 0, "up in {len}");
+        }
+        // A cursor that a list left behind when it got shorter is on its last line.
+        let mut scroll = Scroll { cursor: 30, top: 0 };
+        scroll.step_round(false, 4);
+        assert_eq!(scroll.cursor, 2);
+        scroll.cursor = 30;
+        scroll.step_round(true, 4);
         assert_eq!(scroll.cursor, 0);
     }
 
