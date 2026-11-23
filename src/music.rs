@@ -12,6 +12,7 @@ use crate::audio::{Audio, Failure};
 use crate::browser::Browser;
 use crate::canvas::Canvas;
 use crate::clock::Clock;
+use crate::cover::{Backdrop, Covers, Laid, Room};
 use crate::effects::{self, Scene};
 use crate::library::{self, Places, Saved};
 use crate::playlist::{self, Playlist, Scroll};
@@ -1652,8 +1653,15 @@ impl Player {
     }
 }
 
-/// Draw the playlist and everything around it.
-fn draw_playlist(term: &mut Term, bar: PanelId, player: &mut Player) {
+/// Draw the playlist and everything around it, over `cover` if one is to lie behind it: the
+/// cover of the album of the file that plays, drawn with the glyphs of `blitter`.
+fn draw_playlist(
+    term: &mut Term,
+    bar: PanelId,
+    player: &mut Player,
+    cover: Option<&Backdrop>,
+    blitter: Blitter,
+) {
     let (_, rows) = term.size();
     let frame = Frame::of(rows);
     player.page = frame.list.1 as usize;
@@ -1668,6 +1676,13 @@ fn draw_playlist(term: &mut Term, bar: PanelId, player: &mut Player) {
     player.tags.want_first(on_screen.map(PathBuf::as_path));
 
     term.erase();
+    // The cover goes down first, and the list is written over it. One that cannot be drawn
+    // is left out whole: the light it would give the ground behind the titles goes with it.
+    let cover = cover.filter(|cover| {
+        let (pixels, at) = cover.pixels();
+        term.blit_kept(pixels, at.width, at.height, at.x, at.y, blitter)
+            .is_ok()
+    });
     let what = match player.list.saved() {
         Some(saved) if player.list.changed() => format!("playlist: {} (changed)", saved.name),
         Some(saved) => format!("playlist: {}", saved.name),
@@ -1688,6 +1703,7 @@ fn draw_playlist(term: &mut Term, bar: PanelId, player: &mut Player) {
         } else {
             EMPTY_LIST
         },
+        cover,
     };
     views::draw_list(term, &frame, &list);
     let passing = format!("{} of {}", player.rows(), player.list.len());
@@ -2192,6 +2208,20 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
         player.say(start.said.join("; "));
     }
 
+    // The cover of the album lies behind the playlist while a file of it plays, unless the
+    // command line said not.
+    let mut covers = options.cover.then(Covers::new);
+    let mut laid = Laid::default();
+    let room_for_cover = |term: &Term| {
+        let (cols, rows) = term.size();
+        Room {
+            cols,
+            list: Frame::of(rows).list,
+            cell_px: term.cell_pixels().unwrap_or(DEFAULT_CELL_PX),
+            subpixels: blitter.subpixels(),
+        }
+    };
+
     let (sub_x, sub_y) = blitter.subpixels();
     let fresh_canvas = |term: &Term| {
         let (cols, rows) = term.size();
@@ -2334,6 +2364,18 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
             stale = true;
             bar_until = Instant::now() + BAR_LINGER;
         }
+        // The cover of the file that plays is wanted, and that of the file lined up behind
+        // it, so that the picture goes over when the sound does.
+        if let Some(covers) = &mut covers {
+            let deck = &player.deck;
+            let playing = deck.loaded.as_ref().map(|loaded| loaded.path.as_path());
+            let next = match &deck.lined_up {
+                LinedUp::File(next) => Some(next.path.as_path()),
+                _ => None,
+            };
+            covers.collect();
+            covers.want(playing, next, frame_start);
+        }
 
         let step = frame_start.duration_since(last_frame);
         last_frame = frame_start;
@@ -2341,15 +2383,24 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
         let at = player.at();
         match at {
             At::List | At::Browser | At::Filter | At::Save | At::Picker | At::Help => {
-                // The time in the bar moves on while a file plays. Nothing else changes by
-                // itself.
+                // The time in the bar moves on while a file plays. Behind the playlist the
+                // cover changes when it has been read, and when the one before it has
+                // stayed up long enough. Nothing else changes by itself.
                 let moving = player.deck.loaded.is_some() && !paused;
-                if stale || (moving && list_drawn.elapsed() >= LIST_PERIOD) {
+                let on_playlist = matches!(at, At::List | At::Filter | At::Save);
+                let cover = covers
+                    .as_ref()
+                    .and_then(|covers| covers.showing(frame_start));
+                let another_cover = on_playlist && !laid.holds(cover);
+                if stale || another_cover || (moving && list_drawn.elapsed() >= LIST_PERIOD) {
                     match at {
                         At::Browser => draw_browser(&mut term, bar, &mut player),
                         At::Picker => draw_picker(&mut term, bar, &mut player),
                         At::Help => draw_help(&mut term, bar, &mut player),
-                        _ => draw_playlist(&mut term, bar, &mut player),
+                        _ => {
+                            let cover = laid.lay(cover, room_for_cover(&term), views::GROUND);
+                            draw_playlist(&mut term, bar, &mut player, cover, blitter);
+                        }
                     }
                     term.render()?;
                     stale = false;

@@ -171,11 +171,23 @@ pub type Rgb8 = [u8; 3];
 #[derive(Clone, Copy)]
 pub struct PanelId(usize);
 
+/// An image that was turned into glyphs, and is kept as them.
+struct Kept {
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    blitter: Blitter,
+}
+
 pub struct Term {
     nc: *mut ffi::notcurses,
     plane: *mut ffi::ncplane,
     /// Planes that lie over the picture. notcurses frees them when it stops.
     panels: Vec<*mut ffi::ncplane>,
+    /// A plane that never shows, for the glyphs of an image that is drawn again and again,
+    /// and the image whose glyphs are on it. notcurses frees the plane when it stops.
+    keeping: Option<*mut ffi::ncplane>,
+    kept: Option<Kept>,
     /// The terminal has been asked to report the mouse.
     mouse: bool,
     held: Held,
@@ -211,6 +223,9 @@ pub fn notcurses_version() -> String {
     version.to_string_lossy().into_owned()
 }
 
+/// The line that a plane is put at so as not to show: far above any terminal.
+const OUT_OF_SIGHT: i32 = -4096;
+
 /// A notcurses channel: a colour with how much of what lies under it shows through.
 fn channel(colour: Rgb8, alpha: u32) -> u64 {
     let [red, green, blue] = colour.map(u64::from);
@@ -245,6 +260,8 @@ impl Term {
             nc,
             plane,
             panels: Vec::new(),
+            keeping: None,
+            kept: None,
             mouse: false,
             held: None,
             read_ahead: VecDeque::new(),
@@ -349,51 +366,94 @@ impl Term {
         y: u32,
         blitter: Blitter,
     ) -> Result<()> {
-        assert_eq!(
-            rgba.len(),
-            width as usize * height as usize * 4,
-            "buffer does not match its dimensions"
-        );
-        // SAFETY: the buffer holds `height` rows of `width` RGBA pixels, as asserted above;
-        // notcurses copies it.
-        let visual = unsafe {
-            ffi::ncvisual_from_rgba(
-                rgba.as_ptr().cast::<c_void>(),
-                height as i32,
-                (width * 4) as i32,
-                width as i32,
-            )
+        blit_onto(self.nc, self.plane, rgba, width, height, x, y, blitter)
+    }
+
+    /// Draw an RGBA image as [`Term::blit`] does. The glyphs it is turned into are kept,
+    /// and are put down again for as long as the same image is drawn, wherever it goes.
+    ///
+    /// Turning pixels into glyphs is most of what a picture costs here: some nine
+    /// milliseconds for one that takes a quarter of a full screen. A picture that lies
+    /// behind a list is drawn every time the list is, ten times a second, and stays as it
+    /// is from one time to the next.
+    pub fn blit_kept(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        x: u32,
+        y: u32,
+        blitter: Blitter,
+    ) -> Result<()> {
+        let (sub_x, sub_y) = blitter.subpixels();
+        let (cols, rows) = (width.div_ceil(sub_x).max(1), height.div_ceil(sub_y).max(1));
+        let keeping = match self.keeping {
+            Some(keeping) => keeping,
+            None => {
+                let keeping = self.new_plane()?;
+                self.keeping = Some(keeping);
+                keeping
+            }
         };
-        if visual.is_null() {
-            return Err("notcurses rejected the frame".into());
+        let same = |kept: &Kept| {
+            (kept.width, kept.height, kept.blitter) == (width, height, blitter) && kept.rgba == rgba
+        };
+        if !self.kept.as_ref().is_some_and(same) {
+            // Whatever comes of this, the glyphs that were kept are gone.
+            self.kept = None;
+            // SAFETY: the plane is live. Nothing of the old content is kept, so the keep
+            // arguments are all zero.
+            unsafe {
+                ffi::ncplane_resize(keeping, 0, 0, 0, 0, 0, 0, rows, cols);
+                ffi::ncplane_erase(keeping);
+            }
+            blit_onto(self.nc, keeping, rgba, width, height, 0, 0, blitter)?;
+            self.kept = Some(Kept {
+                rgba: rgba.to_vec(),
+                width,
+                height,
+                blitter,
+            });
         }
-        let options = ffi::ncvisual_options {
-            n: self.plane,
-            scaling: ffi::ncscale_e_NCSCALE_NONE,
-            y: y as i32,
-            x: x as i32,
-            begy: 0,
-            begx: 0,
-            leny: 0,
-            lenx: 0,
-            blitter: blitter.ffi(),
-            // Fail instead of silently falling back to a coarser glyph set: the frame was
-            // sized for this one.
-            flags: u64::from(ffi::NCVISUAL_OPTION_NODEGRADE),
-            transcolor: 0,
-            pxoffy: 0,
-            pxoffx: 0,
+        // The glyphs go down onto the plane that shows as if the two were all there is:
+        // what was kept, over what has been drawn so far. notcurses is told where both by
+        // where the plane lies and by the numbers it is handed, and whichever of the two
+        // it goes by, they say the same. Then the plane goes back to where it never shows.
+        // SAFETY: both planes are live, and are not the same plane.
+        let down = unsafe {
+            ffi::ncplane_move_yx(keeping, y as i32, x as i32);
+            let down =
+                ffi::ncplane_mergedown(keeping, self.plane, 0, 0, rows, cols, y as i32, x as i32);
+            ffi::ncplane_move_yx(keeping, OUT_OF_SIGHT, 0);
+            down
         };
-        // SAFETY: context, visual and options are all live for the duration of the calls.
-        let drawn = unsafe {
-            let drawn = ffi::ncvisual_blit(self.nc, visual, &options);
-            ffi::ncvisual_destroy(visual);
-            drawn
-        };
-        if drawn.is_null() {
-            return Err(format!("notcurses cannot draw {} glyphs here", blitter.name()).into());
+        if down == 0 {
+            Ok(())
+        } else {
+            Err("notcurses could not put the picture where it goes".into())
         }
-        Ok(())
+    }
+
+    /// Make a plane of one cell that does not show.
+    fn new_plane(&mut self) -> Result<*mut ffi::ncplane> {
+        let options = ffi::ncplane_options {
+            y: OUT_OF_SIGHT,
+            x: 0,
+            rows: 1,
+            cols: 1,
+            userptr: ptr::null_mut(),
+            name: ptr::null(),
+            resizecb: None,
+            flags: 0,
+            margin_b: 0,
+            margin_r: 0,
+        };
+        // SAFETY: the parent plane is live and `options` outlives the call.
+        let plane = unsafe { ffi::ncplane_create(self.plane, &options) };
+        if plane.is_null() {
+            return Err("notcurses could not make a plane".into());
+        }
+        Ok(plane)
     }
 
     /// Write text at cell (`x`, `y`), white on black, clipped to the terminal.
@@ -411,7 +471,31 @@ impl Term {
             ffi::ncplane_set_fg_rgb8(self.plane, red, green, blue);
             ffi::ncplane_set_bg_rgb8(self.plane, ground_red, ground_green, ground_blue);
         }
-        put_clusters(self.plane, x, y, text)
+        put_clusters(self.plane, x, y, text, &mut |_| {})
+    }
+
+    /// Write text at cell (`x`, `y`) in `colour`, clipped to the terminal, on a ground that
+    /// need not be the same from one cell to the next: `ground` gives its colour for a
+    /// column. That is how text is written over a picture, which can give a cell with a
+    /// letter in it no more than the colour behind the letter. Returns the columns the text
+    /// took.
+    pub fn text_over(
+        &mut self,
+        x: u32,
+        y: u32,
+        text: &str,
+        colour: Rgb8,
+        ground: &dyn Fn(u32) -> Rgb8,
+    ) -> u32 {
+        let [red, green, blue] = colour.map(u32::from);
+        let plane = self.plane;
+        // SAFETY: the plane is live.
+        unsafe { ffi::ncplane_set_fg_rgb8(plane, red, green, blue) };
+        put_clusters(plane, x, y, text, &mut |column| {
+            let [red, green, blue] = ground(column).map(u32::from);
+            // SAFETY: the plane is live.
+            unsafe { ffi::ncplane_set_bg_rgb8(plane, red, green, blue) };
+        })
     }
 
     /// Have every cell that nothing is drawn on show `colour`, in place of whatever the
@@ -425,32 +509,14 @@ impl Term {
     /// Make a panel: a see-through pane over the picture, for text. What is under it shows
     /// through at half brightness. It is not on screen until it is placed.
     pub fn add_panel(&mut self) -> Result<PanelId> {
-        let options = ffi::ncplane_options {
-            y: 0,
-            x: 0,
-            rows: 1,
-            cols: 1,
-            userptr: ptr::null_mut(),
-            name: ptr::null(),
-            resizecb: None,
-            flags: 0,
-            margin_b: 0,
-            margin_r: 0,
-        };
-        // SAFETY: the parent plane is live and `options` outlives the call.
-        let plane = unsafe { ffi::ncplane_create(self.plane, &options) };
-        if plane.is_null() {
-            return Err("notcurses could not make a panel".into());
-        }
+        let plane = self.new_plane()?;
         // A cell nothing was written to has no glyph of its own, so the glyph under it shows,
         // with both of its colours blended half and half with black.
         let black = channel([0, 0, 0], ffi::NCALPHA_BLEND);
         // SAFETY: the plane is live and the empty string is NUL-terminated.
         unsafe { ffi::ncplane_set_base(plane, c"".as_ptr(), 0, black << 32 | black) };
         self.panels.push(plane);
-        let id = PanelId(self.panels.len() - 1);
-        self.hide_panel(id);
-        Ok(id)
+        Ok(PanelId(self.panels.len() - 1))
     }
 
     /// Put a panel at cell (`x`, `y`) with the given size in cells, and clear it.
@@ -468,7 +534,7 @@ impl Term {
     /// Take a panel off the screen.
     pub fn hide_panel(&mut self, id: PanelId) {
         // SAFETY: the plane is live. A plane may lie wholly outside the terminal.
-        unsafe { ffi::ncplane_move_yx(self.panels[id.0], -4096, 0) };
+        unsafe { ffi::ncplane_move_yx(self.panels[id.0], OUT_OF_SIGHT, 0) };
     }
 
     /// Write text on a panel at cell (`x`, `y`) of it, clipped to the panel. Returns the
@@ -482,7 +548,7 @@ impl Term {
             ffi::ncplane_set_bg_rgb8(plane, 0, 0, 0);
             ffi::ncplane_set_bg_alpha(plane, ffi::NCALPHA_BLEND as i32);
         }
-        put_clusters(plane, x, y, text)
+        put_clusters(plane, x, y, text, &mut |_| {})
     }
 
     /// Clear everything drawn so far.
@@ -573,6 +639,66 @@ impl Term {
             _ => Some(typed(input.eff_text[0])),
         }
     }
+}
+
+/// Draw an RGBA image on `plane` with its top-left corner at cell (`x`, `y`) of it, one
+/// image pixel per sub-pixel.
+#[allow(clippy::too_many_arguments)]
+fn blit_onto(
+    nc: *mut ffi::notcurses,
+    plane: *mut ffi::ncplane,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    x: u32,
+    y: u32,
+    blitter: Blitter,
+) -> Result<()> {
+    assert_eq!(
+        rgba.len(),
+        width as usize * height as usize * 4,
+        "buffer does not match its dimensions"
+    );
+    // SAFETY: the buffer holds `height` rows of `width` RGBA pixels, as asserted above;
+    // notcurses copies it.
+    let visual = unsafe {
+        ffi::ncvisual_from_rgba(
+            rgba.as_ptr().cast::<c_void>(),
+            height as i32,
+            (width * 4) as i32,
+            width as i32,
+        )
+    };
+    if visual.is_null() {
+        return Err("notcurses rejected the frame".into());
+    }
+    let options = ffi::ncvisual_options {
+        n: plane,
+        scaling: ffi::ncscale_e_NCSCALE_NONE,
+        y: y as i32,
+        x: x as i32,
+        begy: 0,
+        begx: 0,
+        leny: 0,
+        lenx: 0,
+        blitter: blitter.ffi(),
+        // Fail instead of silently falling back to a coarser glyph set: the frame was
+        // sized for this one.
+        flags: u64::from(ffi::NCVISUAL_OPTION_NODEGRADE),
+        transcolor: 0,
+        pxoffy: 0,
+        pxoffx: 0,
+    };
+    // SAFETY: context, visual and options are all live for the duration of the calls.
+    let drawn = unsafe {
+        let drawn = ffi::ncvisual_blit(nc, visual, &options);
+        ffi::ncvisual_destroy(visual);
+        drawn
+    };
+    if drawn.is_null() {
+        return Err(format!("notcurses cannot draw {} glyphs here", blitter.name()).into());
+    }
+    Ok(())
 }
 
 /// What the mouse did, made out from a report of notcurses: `id` is the key it names the
@@ -758,8 +884,15 @@ pub fn fit_tail(text: &str, width: usize) -> String {
 
 /// Write `text` on `plane` from cell (`x`, `y`), one grapheme cluster at a time, until it ends
 /// or the plane does. Returns the columns written. notcurses decides what a cluster is and how
-/// wide it is, so wide and combined characters come out right.
-fn put_clusters(plane: *mut ffi::ncplane, x: u32, y: u32, text: &str) -> u32 {
+/// wide it is, so wide and combined characters come out right. `before` is called ahead of
+/// each cluster with the column it goes at, for whoever has colours to set that depend on it.
+fn put_clusters(
+    plane: *mut ffi::ncplane,
+    x: u32,
+    y: u32,
+    text: &str,
+    before: &mut dyn FnMut(u32),
+) -> u32 {
     // A NUL would end the text early, so it is dropped: C strings cannot hold one.
     let text: Vec<u8> = text.bytes().filter(|&byte| byte != 0).chain([0]).collect();
     let mut rest = text.as_ptr();
@@ -768,6 +901,7 @@ fn put_clusters(plane: *mut ffi::ncplane, x: u32, y: u32, text: &str) -> u32 {
     // reports how many bytes it took, and takes none at the NUL.
     unsafe {
         while *rest != 0 {
+            before(column);
             let mut taken = 0;
             let columns =
                 ffi::ncplane_putegc_yx(plane, y as i32, column as i32, rest.cast(), &mut taken);

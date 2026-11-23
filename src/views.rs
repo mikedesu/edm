@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 
 use crate::NAME;
+use crate::cover::Backdrop;
 use crate::library::Entry;
 use crate::playlist::Scroll;
 use crate::tags::Tags;
@@ -69,6 +70,33 @@ impl Frame {
     }
 }
 
+/// The colour of a ground with the light of a cover added to it. A ground that has a
+/// colour of its own, as the line of the cursor has, lets half of that light through: it
+/// is lit already, and what is written on it has to be read all the same.
+fn lit(ground: Rgb8, light: Rgb8) -> Rgb8 {
+    let through = if ground == GROUND { 1 } else { 2 };
+    [0, 1, 2].map(|part| ground[part].saturating_add(light[part] / through))
+}
+
+/// Write text at cell (`x`, `y`) in `colour` on `ground`, and over `cover` where one lies
+/// there: its light is added to the ground, cell by cell. Returns the columns the text took.
+fn write(
+    term: &mut Term,
+    cover: Option<&Backdrop>,
+    (x, y): (u32, u32),
+    text: &str,
+    colour: Rgb8,
+    ground: Rgb8,
+) -> u32 {
+    match cover {
+        Some(cover) => {
+            let ground = |column| lit(ground, cover.light(column, y));
+            term.text_over(x, y, text, colour, &ground)
+        }
+        None => term.text(x, y, text, colour, ground),
+    }
+}
+
 /// One line of the screen as it is written. Text goes on from the left, as far as where the
 /// text at the right edge begins.
 struct Line<'a> {
@@ -78,22 +106,44 @@ struct Line<'a> {
     x: u32,
     end: u32,
     ground: Rgb8,
+    /// The cover that lies behind the line, if one does.
+    cover: Option<&'a Backdrop>,
 }
 
 impl<'a> Line<'a> {
     /// Start a line, with `ground` behind all of it.
     fn new(term: &'a mut Term, y: u32, ground: Rgb8) -> Self {
+        Self::over(term, y, ground, None)
+    }
+
+    /// Start a line that is written over `cover` where the cover lies, with `ground`
+    /// behind all of it. The cover shows through the ground.
+    fn over(term: &'a mut Term, y: u32, ground: Rgb8, cover: Option<&'a Backdrop>) -> Self {
         let (cols, _) = term.size();
-        if ground != GROUND {
-            term.text(0, y, &" ".repeat(cols as usize), ground, ground);
-        }
-        Self {
+        let mut line = Self {
             term,
             y,
             x: 0,
             end: cols,
             ground,
+            cover,
+        };
+        if ground != GROUND {
+            line.write(0, &" ".repeat(cols as usize), ground);
         }
+        line
+    }
+
+    /// Write text from column `x` on the ground of the line. Returns the columns it took.
+    fn write(&mut self, x: u32, text: &str, colour: Rgb8) -> u32 {
+        write(
+            self.term,
+            self.cover,
+            (x, self.y),
+            text,
+            colour,
+            self.ground,
+        )
     }
 
     /// Put text at the right edge, or left of what is there already. It is kept whole while
@@ -102,21 +152,21 @@ impl<'a> Line<'a> {
         let width = term::columns(text) as u32;
         let at = self.end.saturating_sub(width).max(self.x);
         let shown = term::fit(text, (self.end - at) as usize);
-        self.term.text(at, self.y, &shown, colour, self.ground);
+        self.write(at, &shown, colour);
         self.end = at;
     }
 
     /// Put text after what is there already, cut short if there is not the room for it.
     fn put(&mut self, text: &str, colour: Rgb8) {
         let shown = term::fit(text, (self.end - self.x) as usize);
-        let taken = self.term.text(self.x, self.y, &shown, colour, self.ground);
+        let taken = self.write(self.x, &shown, colour);
         self.x = (self.x + taken).min(self.end);
     }
 
     /// Put text after what is there already, losing its start if there is not the room.
     fn put_tail(&mut self, text: &str, colour: Rgb8) {
         let shown = term::fit_tail(text, (self.end - self.x) as usize);
-        let taken = self.term.text(self.x, self.y, &shown, colour, self.ground);
+        let taken = self.write(self.x, &shown, colour);
         self.x = (self.x + taken).min(self.end);
     }
 }
@@ -206,6 +256,9 @@ pub struct List<'a> {
     pub scroll: Scroll,
     /// What to say in place of the list when there is nothing in it to show.
     pub empty: &'a [&'a str],
+    /// The cover that lies behind the list, if one does. It has been drawn already, and
+    /// the list is written over it.
+    pub cover: Option<&'a Backdrop>,
 }
 
 /// Draw the part of the playlist that is on screen: a line for each file, with its place in
@@ -215,7 +268,7 @@ pub fn draw_list(term: &mut Term, frame: &Frame, list: &List) {
     let (cols, _) = term.size();
     let lines = list.shown.map_or(list.tracks.len(), <[usize]>::len);
     if lines == 0 {
-        draw_centred(term, frame, list.empty);
+        draw_centred(term, frame, list.empty, list.cover);
         return;
     }
     let digits = list.tracks.len().to_string().len();
@@ -239,7 +292,7 @@ pub fn draw_list(term: &mut Term, frame: &Frame, list: &List) {
             _ => (DETAIL, DIM),
         };
         let ground = if on_cursor { CURSOR } else { GROUND };
-        let mut line = Line::new(term, first + row, ground);
+        let mut line = Line::over(term, first + row, ground, list.cover);
         // Why a file cannot be played stands where its length would. It may be long, and
         // the name of the file matters more.
         let right = match (bad, list.tags.duration(path)) {
@@ -273,7 +326,7 @@ pub struct Folder<'a> {
 pub fn draw_folder(term: &mut Term, frame: &Frame, folder: &Folder) {
     let (first, height) = frame.list;
     if folder.entries.is_empty() {
-        draw_centred(term, frame, folder.empty);
+        draw_centred(term, frame, folder.empty, None);
         return;
     }
     for row in 0..height {
@@ -310,7 +363,7 @@ pub fn draw_lines(
 ) {
     let (first, height) = frame.list;
     if lines.is_empty() {
-        draw_centred(term, frame, empty);
+        draw_centred(term, frame, empty, None);
         return;
     }
     for row in 0..height {
@@ -372,8 +425,8 @@ pub fn draw_help(term: &mut Term, frame: &Frame, columns: &[Vec<HelpLine>], top:
     }
 }
 
-/// Write `lines` in the middle of where the list goes.
-fn draw_centred(term: &mut Term, frame: &Frame, lines: &[&str]) {
+/// Write `lines` in the middle of where the list goes, over `cover` if one lies there.
+fn draw_centred(term: &mut Term, frame: &Frame, lines: &[&str], cover: Option<&Backdrop>) {
     let (first, height) = frame.list;
     let (cols, _) = term.size();
     let lines = &lines[..lines.len().min(height as usize)];
@@ -382,7 +435,8 @@ fn draw_centred(term: &mut Term, frame: &Frame, lines: &[&str]) {
         let shown = term::fit(text, cols as usize);
         let x = (cols as usize - term::columns(&shown).min(cols as usize)) / 2;
         let colour = if row == 0 { DETAIL } else { DIM };
-        term.text(x as u32, top + row as u32, &shown, colour, GROUND);
+        let at = (x as u32, top + row as u32);
+        write(term, cover, at, &shown, colour, GROUND);
     }
 }
 
@@ -457,6 +511,20 @@ mod tests {
         assert_eq!(key_at(&keys, 35), Some(2));
         assert_eq!(key_at(&keys, 36), None);
         assert_eq!(key_at(&[], 0), None);
+    }
+
+    #[test]
+    fn a_cover_gives_the_ground_its_light_and_the_line_of_the_cursor_half_of_it() {
+        // Behind a title, the ground is as bright as the cover makes it.
+        assert_eq!(lit(GROUND, [40, 30, 20]), [40, 30, 20]);
+        assert_eq!(lit(GROUND, [0; 3]), GROUND);
+        // The line of the cursor has a colour of its own, and takes half the light on
+        // top of it, so that what is written on it can still be read.
+        let [red, green, blue] = CURSOR;
+        assert_eq!(lit(CURSOR, [40, 30, 20]), [red + 20, green + 15, blue + 10]);
+        assert_eq!(lit(CURSOR, [0; 3]), CURSOR);
+        // More light than there is room for is cut off.
+        assert_eq!(lit([200, 0, 250], [255, 0, 20]), [255, 0, 255]);
     }
 
     #[test]

@@ -12,6 +12,7 @@ mod audio;
 mod browser;
 mod canvas;
 mod clock;
+mod cover;
 mod effects;
 mod fft;
 mod layout;
@@ -71,6 +72,7 @@ Options:
       --volume <0-100>  Sound volume in percent [default: 100]
       --no-audio        Play without sound
       --no-mouse        Leave the mouse to the terminal while music plays
+      --no-cover        Show no cover of the album behind the playlist
       --stats           Show the frame rate while playing
   -h, --help            Print this help
   -V, --version         Print the version
@@ -152,6 +154,8 @@ struct Options {
     /// Whether the music player takes the mouse. While it does, the terminal selects text
     /// with it only with the shift key held.
     mouse: bool,
+    /// Whether the cover of the album lies behind the playlist while a file of it plays.
+    cover: bool,
     stats: bool,
 }
 
@@ -180,6 +184,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Asked> {
         volume: 100,
         audio: true,
         mouse: true,
+        cover: true,
         stats: false,
     };
 
@@ -243,6 +248,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Asked> {
             }
             "--no-audio" => options.audio = false,
             "--no-mouse" => options.mouse = false,
+            "--no-cover" => options.cover = false,
             "--stats" => options.stats = true,
             option if option.starts_with('-') => {
                 return Err(format!("unknown option '{option}'").into());
@@ -823,6 +829,7 @@ mod tests {
             volume: 100,
             audio: true,
             mouse: true,
+            cover: true,
             stats: false,
         };
         assert_eq!(options, defaults);
@@ -843,6 +850,7 @@ mod tests {
             "0",
             "--no-audio",
             "--no-mouse",
+            "--no-cover",
             "--stats",
             "a.mp4",
         ];
@@ -854,6 +862,7 @@ mod tests {
         assert_eq!(options.volume, 0);
         assert!(!options.audio);
         assert!(!options.mouse);
+        assert!(!options.cover);
         assert!(options.stats);
         assert_eq!(options.paths, [PathBuf::from("a.mp4")]);
     }

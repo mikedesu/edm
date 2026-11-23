@@ -17,6 +17,8 @@ see [where it has been tried](#where-it-has-been-tried).
   `.m3u8` or `.m3u` file for the files it names. More music is added from a browser of
   folders. Files are moved, removed and filtered, and a playlist is saved and opened
   again.
+- **The cover of the album** lies behind the playlist while a file of it plays: the
+  picture inside the file, or one beside it. It is dimmed, and the list is read over it.
 - **Thirteen visuals** fill the terminal, drawn from the sound as it plays: its waveform,
   96 bands of its spectrum, and its beats. They change at a key, or by themselves.
 - **No gap between files.** One file runs into the next with no silence put between them
@@ -26,7 +28,7 @@ see [where it has been tried](#where-it-has-been-tried).
   is dragged to another place in the playlist.
 - **Video** plays with its sound, in step with it.
 
-![The playlist](docs/playlist.png)
+![The playlist, with the cover of an album behind it](docs/playlist.png)
 
 All thirteen visuals, each under the name it is asked for by:
 
@@ -108,6 +110,7 @@ edm                         # an empty playlist: `a` adds music from the folders
 edm evening.m3u8            # a playlist, opened under its own name
 edm -e plasma an-album      # open on a visual in place of the playlist
 edm --auto 30 an-album      # a visual, and another one every 30 seconds
+edm --no-cover an-album     # the playlist with no cover behind it
 edm film.mkv                # a video
 ```
 
@@ -135,6 +138,19 @@ A playlist is not kept unless it is saved. Saved ones are `.m3u8` files in
 
 While a video plays there are three keys: `q` quits, `space` stops and starts it, and `s`
 shows the frame rate.
+
+### The cover
+
+While a file plays, the cover of its album lies behind the playlist, in the corner at the
+bottom right. It is the picture inside the file, if the file holds one. Else it is a
+picture in the same folder: one that is named as the file is, or one named `cover`,
+`folder`, `front`, `album` or `albumart`, whatever the capitals, as a JPEG, a PNG, a WebP,
+a GIF or a BMP. A file with neither has no cover, and nothing is fetched from the net.
+
+A cover is dimmed, a bright one further than a dark one, and comes up out of the dark at
+its left edge, where the titles run into it. Behind a title it is half as bright again. A
+cell of a terminal holds one glyph in two colours, so where a letter stands the picture
+can give no more than the colour behind it. `--no-cover` leaves the cover out.
 
 ### The mouse
 
@@ -209,8 +225,8 @@ it is a judgement by ear.
 ## How it is put together
 
 A picture is a buffer of plain pixels until the last step, where `src/term.rs` turns it
-into glyphs. That is the only file that knows about notcurses, and video and visuals both
-go through it. The sound is decoded by `ffmpeg`, as a child process that writes raw
+into glyphs. That is the only file that knows about notcurses, and video, visuals and
+covers all go through it. The sound is decoded by `ffmpeg`, as a child process that writes raw
 samples to a pipe, and played through [cpal](https://github.com/RustAudio/cpal). The place
 the sound device has got to is the clock that everything else is timed by.
 
@@ -230,6 +246,7 @@ the sound device has got to is the clock that everything else is timed by.
 | `src/library.rs` | music as it lies on disk: folders, playlists, where things are kept |
 | `src/browser.rs` | the way through the folders to pick music from |
 | `src/tags.rs` | titles and lengths, read in the background |
+| `src/cover.rs` | the cover of an album: where it is found, and how it lies behind the playlist |
 | `src/views.rs` | what the player shows as text |
 
 `cargo doc --no-deps --document-private-items` makes pages of what each of them says of
@@ -252,7 +269,7 @@ to draw a picture.
 cargo test
 ```
 
-runs some 340 tests in about six seconds. They need `ffmpeg`. They open no sound device
+runs some 380 tests in about seven seconds. They need `ffmpeg`. They open no sound device
 and make no sound. `make check` runs them after rustfmt and clippy, and is what a change
 has to pass.
 

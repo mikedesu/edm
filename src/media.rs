@@ -223,6 +223,135 @@ fn ffprobe(path: &Path, streams: &str, entries: &str, sections: bool) -> Result<
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// A picture as plain pixels: row after row from the top, three bytes to a pixel, for red,
+/// green and blue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+}
+
+/// The longest side a picture is taken to have, in pixels, whatever is asked for. Past this,
+/// what came down the pipe is not believed.
+const PICTURE_SIDE: u32 = 8192;
+
+/// The stream of the file at `path` that holds the picture which goes with it, such as the
+/// cover of an album, by the number `ffmpeg` knows the stream by. `None` if the file holds no
+/// such picture. A film is not one.
+pub fn probe_cover(path: &Path) -> Result<Option<u32>> {
+    let found = ffprobe(
+        path,
+        "v",
+        "stream=index:stream_disposition=attached_pic:stream_tags=comment",
+        true,
+    )?;
+    Ok(parse_cover(&found))
+}
+
+/// Pick the stream that holds the cover out of what ffprobe printed of the pictures in a
+/// file, each between its marks. A file can hold several: the front of the cover, the back
+/// of it, the band. The one that says it is the front is taken, else the first.
+fn parse_cover(found: &str) -> Option<u32> {
+    let mut first = None;
+    let (mut index, mut attached, mut front) = (None, false, false);
+    for line in found.lines() {
+        match line.trim() {
+            "[STREAM]" => (index, attached, front) = (None, false, false),
+            "[/STREAM]" => {
+                if let (Some(index), true) = (index, attached) {
+                    if front {
+                        return Some(index);
+                    }
+                    first.get_or_insert(index);
+                }
+            }
+            line => {
+                let Some((key, value)) = line.split_once('=') else {
+                    continue;
+                };
+                // Tag names come in whatever case the file's format uses.
+                if key == "index" {
+                    index = value.trim().parse().ok();
+                } else if key == "DISPOSITION:attached_pic" {
+                    attached = value.trim() == "1";
+                } else if key.eq_ignore_ascii_case("TAG:comment") {
+                    front = value.to_lowercase().contains("front");
+                }
+            }
+        }
+    }
+    first
+}
+
+/// Read a picture out of the file at `path`, made smaller if it has to be so that neither
+/// side is longer than `side` pixels. `stream` names the stream of the file that holds it,
+/// as [`probe_cover`] gives it. With `None` the file is a picture itself.
+pub fn read_picture(path: &Path, stream: Option<u32>, side: u32) -> Result<Picture> {
+    let map = stream.map_or("0:v:0".to_string(), |stream| format!("0:{stream}"));
+    // A picture is never made bigger here, and keeps its shape. Each pixel of the smaller
+    // one is the average of those it stands for, which is what keeps a cover of three
+    // thousand pixels a side from coming out speckled.
+    let filter = format!(
+        "scale=w='min({side},iw)':h='min({side},ih)'\
+         :force_original_aspect_ratio=decrease:flags=area"
+    );
+    let mut command = ffmpeg_reading(path, 0.0);
+    command.args(["-map", &map, "-frames:v", "1", "-an", "-sn", "-vf", &filter]);
+    // The plainest form ffmpeg can write a picture in says how big it is, and then gives
+    // the pixels as they are.
+    command.args(["-f", "image2pipe", "-c:v", "ppm", "-"]);
+    let (mut child, pixels) = spawn_piped(command)?;
+    let limit = 64 + u64::from(side) * u64::from(side) * 3;
+    let mut found = Vec::new();
+    let read = pixels.take(limit).read_to_end(&mut found);
+    let _ = child.kill();
+    let _ = child.wait();
+    read?;
+    parse_ppm(&found).ok_or_else(|| "ffmpeg found no picture to read".into())
+}
+
+/// Read a picture in the form `ffmpeg` was asked to write it in: the letters `P6`, then the
+/// width, the height and the most that a part of a pixel can be, as numbers in text, then
+/// one byte of white space and the pixels.
+fn parse_ppm(found: &[u8]) -> Option<Picture> {
+    /// The number at the start of `text`, after the white space before it, and the rest.
+    fn number(text: &[u8]) -> Option<(u32, &[u8])> {
+        let start = text.iter().position(|byte| !byte.is_ascii_whitespace())?;
+        let digits = text[start..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        // White space has to come first, and a number this long is no size of a picture.
+        if start == 0 || digits == 0 || digits > 6 {
+            return None;
+        }
+        let end = start + digits;
+        let number = std::str::from_utf8(&text[start..end]).ok()?.parse().ok()?;
+        Some((number, &text[end..]))
+    }
+
+    let rest = found.strip_prefix(b"P6")?;
+    let (width, rest) = number(rest)?;
+    let (height, rest) = number(rest)?;
+    let (most, rest) = number(rest)?;
+    let (space, pixels) = rest.split_first()?;
+    let sides = 1..=PICTURE_SIDE;
+    if !space.is_ascii_whitespace()
+        || most != 255
+        || !sides.contains(&width)
+        || !sides.contains(&height)
+    {
+        return None;
+    }
+    let bytes = width as usize * height as usize * 3;
+    Some(Picture {
+        width,
+        height,
+        rgb: pixels.get(..bytes)?.to_vec(),
+    })
+}
+
 /// An `ffmpeg` process that decodes, scales and delivers RGBA frames at a constant rate.
 pub struct VideoPipe {
     child: Child,
@@ -347,6 +476,101 @@ fn die_with_parent(command: &mut Command) {
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
             Ok(())
         });
+    }
+}
+
+/// Files made for tests: pictures, and music with a picture in it. They need `ffmpeg`.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::Picture;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    /// Run `ffmpeg` with these arguments. The test ends here if it does not do as told.
+    fn ffmpeg(arguments: &[&std::ffi::OsStr]) {
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-y"])
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("ffmpeg is there to run");
+        assert!(
+            status.success(),
+            "ffmpeg could not make a file for the test"
+        );
+    }
+
+    /// Write `picture` to a file in the plainest form there is, which `ffmpeg` reads.
+    fn ppm(path: &Path, picture: &Picture) {
+        fs::create_dir_all(path.parent().expect("a file is in a folder")).expect("a folder");
+        let mut bytes = format!("P6\n{} {}\n255\n", picture.width, picture.height).into_bytes();
+        bytes.extend(&picture.rgb);
+        fs::write(path, bytes).expect("a file");
+    }
+
+    /// Write `picture` to the file at `path`, in the form the name of the file asks for.
+    /// It has to be one that loses nothing, such as PNG, to be read back as it was.
+    pub fn picture_file(path: &Path, picture: &Picture) {
+        let plain = path.with_extension("ppm");
+        ppm(&plain, picture);
+        ffmpeg(&["-i".as_ref(), plain.as_ref(), path.as_ref()]);
+        fs::remove_file(plain).expect("the file is still there");
+    }
+
+    /// Make a FLAC file at `path` that holds a tenth of a second of silence, and `cover`
+    /// as the picture that goes with it, if there is one. Returns the path.
+    pub fn flac(path: &Path, cover: Option<&Picture>) -> PathBuf {
+        // A WAV file with nothing in it but its header and the silence.
+        let wav = path.with_extension("wav");
+        let samples = 800u32;
+        let mut bytes = Vec::new();
+        bytes.extend(b"RIFF");
+        bytes.extend((36 + samples * 2).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        // 16 bytes of format: plain samples, one channel, 8000 a second, 16 bits each.
+        bytes.extend(16u32.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(8000u32.to_le_bytes());
+        bytes.extend(16000u32.to_le_bytes());
+        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(16u16.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend((samples * 2).to_le_bytes());
+        bytes.resize(bytes.len() + samples as usize * 2, 0);
+        fs::create_dir_all(path.parent().expect("a file is in a folder")).expect("a folder");
+        fs::write(&wav, bytes).expect("a file");
+
+        match cover {
+            Some(cover) => {
+                let plain = path.with_extension("ppm");
+                ppm(&plain, cover);
+                let arguments: [&std::ffi::OsStr; 15] = [
+                    "-i".as_ref(),
+                    wav.as_ref(),
+                    "-i".as_ref(),
+                    plain.as_ref(),
+                    "-map".as_ref(),
+                    "0:a".as_ref(),
+                    "-map".as_ref(),
+                    "1:v".as_ref(),
+                    "-c:a".as_ref(),
+                    "flac".as_ref(),
+                    "-c:v".as_ref(),
+                    "png".as_ref(),
+                    "-disposition:v".as_ref(),
+                    "attached_pic".as_ref(),
+                    path.as_ref(),
+                ];
+                ffmpeg(&arguments);
+                fs::remove_file(plain).expect("the file is still there");
+            }
+            None => ffmpeg(&["-i".as_ref(), wav.as_ref(), path.as_ref()]),
+        }
+        fs::remove_file(wav).expect("the file is still there");
+        path.to_path_buf()
     }
 }
 
@@ -502,5 +726,185 @@ mod tests {
                 title: None
             }
         );
+    }
+
+    #[test]
+    fn the_cover_is_the_picture_that_says_it_is_the_front() {
+        // What ffprobe prints of an MP3 with three pictures in it.
+        let three = "[STREAM]\nindex=1\nDISPOSITION:attached_pic=1\nTAG:comment=Other\n\
+                     [/STREAM]\n[STREAM]\nindex=2\nDISPOSITION:attached_pic=1\n\
+                     TAG:comment=Cover (front)\n[/STREAM]\n[STREAM]\nindex=3\n\
+                     DISPOSITION:attached_pic=1\nTAG:comment=Cover (back)\n[/STREAM]\n";
+        assert_eq!(parse_cover(three), Some(2));
+        // Tag names come in whatever case the format of the file uses.
+        let shouted = three.replace("TAG:comment=Cover (front)", "TAG:COMMENT=COVER (FRONT)");
+        assert_eq!(parse_cover(&shouted), Some(2));
+        // With none that says it is the front, it is the first.
+        let unsaid = three.replace("Cover (front)", "Band");
+        assert_eq!(parse_cover(&unsaid), Some(1));
+        // What an M4A from a film site holds: one picture, and nothing said of it.
+        let one = "[STREAM]\nindex=1\nDISPOSITION:attached_pic=1\n[/STREAM]\n";
+        assert_eq!(parse_cover(one), Some(1));
+    }
+
+    #[test]
+    fn a_film_is_no_cover() {
+        let film = "[STREAM]\nindex=0\nDISPOSITION:attached_pic=0\n[/STREAM]\n";
+        assert_eq!(parse_cover(film), None);
+        // A film with a cover of its own after it, as a Matroska file can have.
+        let with_cover =
+            format!("{film}[STREAM]\nindex=2\nDISPOSITION:attached_pic=1\n[/STREAM]\n");
+        assert_eq!(parse_cover(&with_cover), Some(2));
+        // A file with no picture in it at all, and one of which ffprobe said nothing clear.
+        assert_eq!(parse_cover(""), None);
+        assert_eq!(
+            parse_cover("[STREAM]\nDISPOSITION:attached_pic=1\n[/STREAM]\n"),
+            None
+        );
+        assert_eq!(
+            parse_cover("[STREAM]\nindex=many\nDISPOSITION:attached_pic=1\n[/STREAM]\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_picture_is_read_in_the_plainest_form_there_is() {
+        let found = b"P6\n2 1\n255\n\x01\x02\x03\xff\xfe\xfd";
+        let picture = Picture {
+            width: 2,
+            height: 1,
+            rgb: vec![1, 2, 3, 255, 254, 253],
+        };
+        assert_eq!(parse_ppm(found), Some(picture.clone()));
+        // A pixel may begin with a byte that is white space: only one byte of it ends
+        // the numbers.
+        let spaced = b"P6 2\t1\r\n255\n\n\n\n\xff\xfe\xfd";
+        assert_eq!(
+            parse_ppm(spaced).map(|picture| picture.rgb),
+            Some(vec![b'\n', b'\n', b'\n', 255, 254, 253])
+        );
+        // What comes after the picture is left.
+        let mut more = found.to_vec();
+        more.extend(b"P6\n1 1\n255\n\0\0\0");
+        assert_eq!(parse_ppm(&more), Some(picture));
+    }
+
+    #[test]
+    fn what_is_no_picture_or_not_all_of_one_is_not_read() {
+        for found in [
+            &b""[..],
+            b"P6",
+            b"P6\n2 1\n255\n\x01\x02\x03\xff\xfe",
+            b"P5\n2 1\n255\n\x01\x02\x03\xff\xfe\xfd",
+            b"P62 1\n255\n\x01\x02\x03\xff\xfe\xfd",
+            b"P6\n2 1\n65535\n\x01\x02\x03\xff\xfe\xfd",
+            b"P6\n0 1\n255\n",
+            b"P6\n2 0\n255\n",
+            b"P6\n-2 1\n255\n\x01\x02\x03\xff\xfe\xfd",
+            b"P6\n2 1\n255",
+            b"P6\n9999999 1\n255\n\x01\x02\x03",
+            b"P6\n8193 1\n255\n\x01\x02\x03",
+            b"\x89PNG\r\n",
+        ] {
+            assert_eq!(
+                parse_ppm(found),
+                None,
+                "{:?}",
+                String::from_utf8_lossy(found)
+            );
+        }
+    }
+
+    /// A picture of these sizes with every pixel another colour.
+    fn patchwork(width: u32, height: u32) -> Picture {
+        let pixels = (0..width * height).flat_map(|at| {
+            let (x, y) = (at % width, at / width);
+            [
+                (x * 37 % 256) as u8,
+                (y * 59 % 256) as u8,
+                ((x + y) * 23 % 256) as u8,
+            ]
+        });
+        Picture {
+            width,
+            height,
+            rgb: pixels.collect(),
+        }
+    }
+
+    #[test]
+    fn a_picture_comes_out_of_a_file_as_it_went_in() {
+        use crate::library::testing::Scratch;
+        let scratch = Scratch::new();
+        let picture = patchwork(12, 8);
+        // In a file of its own.
+        let png = scratch.path().join("cover.png");
+        testing::picture_file(&png, &picture);
+        assert_eq!(
+            probe_cover(&png).unwrap(),
+            None,
+            "a picture is not music with a cover"
+        );
+        assert_eq!(read_picture(&png, None, 640).unwrap(), picture);
+        // Inside a file of music.
+        let song = testing::flac(&scratch.path().join("song.flac"), Some(&picture));
+        let stream = probe_cover(&song).unwrap().expect("a cover");
+        assert_eq!(read_picture(&song, Some(stream), 640).unwrap(), picture);
+
+        // Music with no picture in it has none to give.
+        let bare = testing::flac(&scratch.path().join("bare.flac"), None);
+        assert_eq!(probe_cover(&bare).unwrap(), None);
+        assert!(read_picture(&bare, None, 640).is_err());
+        assert!(read_picture(&bare, Some(1), 640).is_err());
+        // Nor has a file that is not there, or one that is no file of any kind known.
+        let gone = scratch.path().join("gone.flac");
+        assert!(probe_cover(&gone).is_err());
+        assert!(read_picture(&gone, None, 640).is_err());
+        let text = scratch.file("words.png");
+        assert!(read_picture(&text, None, 640).is_err());
+    }
+
+    #[test]
+    fn a_picture_that_is_too_big_is_made_smaller_and_keeps_its_shape() {
+        use crate::library::testing::Scratch;
+        let scratch = Scratch::new();
+        // Each half of it one colour, so that the smaller one can be told to be right.
+        let mut picture = Picture {
+            width: 60,
+            height: 40,
+            rgb: [200u8, 40, 90].repeat(60 * 40),
+        };
+        for pixel in picture.rgb.as_chunks_mut::<3>().0.chunks_mut(60) {
+            pixel[30..].fill([10, 220, 130]);
+        }
+        let png = scratch.path().join("big.png");
+        testing::picture_file(&png, &picture);
+
+        let smaller = read_picture(&png, None, 30).unwrap();
+        assert_eq!((smaller.width, smaller.height), (30, 20));
+        let pixels = smaller.rgb.as_chunks::<3>().0;
+        assert_eq!(pixels.len(), 30 * 20);
+        let near = |pixel: [u8; 3], colour: [u8; 3]| {
+            pixel
+                .iter()
+                .zip(colour)
+                .all(|(part, wanted)| part.abs_diff(wanted) <= 2)
+        };
+        for row in pixels.chunks(30) {
+            assert!(
+                row[..15].iter().all(|pixel| near(*pixel, [200, 40, 90])),
+                "{row:?}"
+            );
+            assert!(
+                row[15..].iter().all(|pixel| near(*pixel, [10, 220, 130])),
+                "{row:?}"
+            );
+        }
+        // The shorter side decides nothing: it is the longer one that is held to the size.
+        let smaller = read_picture(&png, None, 45).unwrap();
+        assert_eq!((smaller.width, smaller.height), (45, 30));
+        // One that is small enough is left as it is, and not made bigger.
+        assert_eq!(read_picture(&png, None, 60).unwrap(), picture);
+        assert_eq!(read_picture(&png, None, 640).unwrap(), picture);
     }
 }
