@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""The stand-in for yt-dlp of the net rig. It answers as yt-dlp does, in a line of JSON,
+about videos that are files on the rig's own web server. netrig.sh puts it where the shell
+finds it before the real one.
+
+A video is known by what stands after `v=` in its address, and a playlist by what stands
+after `list=`:
+
+  tonepart001 tonepart002 tonepart003
+               the three parts of one tone of nine seconds, cut at odd samples: played one
+               after another with nothing between, they are the tone again
+  song0000001 song0000002 song0000003 song0000004
+               eight seconds in Opus, in MP3 and in AAC, and thirty seconds in FLAC
+  slowanswer1  the answer takes four seconds longer
+  slowstream1  the stream takes three seconds to give its first byte
+  cutshort001  thirty seconds, with the connection dropped a third of the way in
+  expiredonce  the first time it is asked about, its stream has run out
+  livestream1  sent as it happens: it has no length
+  notastream1  what is named as its stream is a file of this machine
+  anything else: there is no such video
+
+  PLtone       the three parts of the tone
+  PLmixed      every video above, and one that is private
+  PLmanyN      N videos, a hundred at a time, each one of the songs
+  PLgone       there is no such playlist
+
+NETRIG_DELAY is how long an answer takes, in seconds [0.4]. Everything asked is noted in
+the rig's asked.log.
+"""
+import json
+import os
+import re
+import sys
+import time
+
+rig = os.environ["NETRIG"]
+port = open(os.path.join(rig, "port")).read().strip()
+arguments = sys.argv[1:]
+address = arguments[-1]
+listing = "--flat-playlist" in arguments
+with open(os.path.join(rig, "asked.log"), "a") as log:
+    log.write(f"{time.time():.3f} {'list' if listing else 'track'} {address}\n")
+time.sleep(float(os.environ.get("NETRIG_DELAY", "0.4")))
+
+VIDEOS = {
+    "tonepart001": ("Tone, part 1", 3, "files/p1.flac"),
+    "tonepart002": ("Tone, part 2", 3, "files/p2.flac"),
+    "tonepart003": ("Tone, part 3", 3, "files/p3.flac"),
+    "song0000001": ("A song in Opus", 8, "files/a.opus"),
+    "song0000002": ("A song in MP3", 8, "files/b.mp3"),
+    "song0000003": ("A song in AAC", 8, "files/c.m4a"),
+    "song0000004": ("A long song", 30, "files/long.flac"),
+    "slowanswer1": ("Slow to answer", 3, "files/p1.flac"),
+    "slowstream1": ("Slow to begin", 3, "slow/p2.flac"),
+    "cutshort001": ("Cut off a third of the way in", 30, "cut/long.flac"),
+    "expiredonce": ("Ran out once", 3, "files/p3.flac"),
+    "livestream1": ("Sent as it happens", None, "files/long.flac"),
+    "notastream1": ("Names a file", 3, None),
+}
+SONGS = ["song0000001", "song0000002", "song0000003", "song0000004"]
+
+
+def fail(message):
+    sys.stderr.write(f"WARNING: something that does not matter\nERROR: [youtube] {message}\n")
+    sys.exit(1)
+
+
+def said(entry):
+    print(json.dumps({key: value for key, value in entry.items() if value is not None}), flush=True)
+
+
+if listing:
+    found = re.search(r"list=([A-Za-z0-9_-]+)", address)
+    name = found.group(1) if found else ""
+    many = re.fullmatch(r"PLmany(\d+)", name)
+    if name == "PLtone":
+        ids = ["tonepart001", "tonepart002", "tonepart003"]
+    elif name == "PLmixed":
+        ids = list(VIDEOS)
+    elif many:
+        ids = [SONGS[n % len(SONGS)] for n in range(int(many.group(1)))]
+    else:
+        fail(f"{name}: The playlist does not exist.")
+    for n, video in enumerate(ids):
+        title, duration, _ = VIDEOS[video]
+        if many:
+            # Each its own video to the player, and one of the songs to the rig.
+            video = f"many{n:07d}"
+        said({"id": video, "title": title, "duration": duration, "ie_key": "Youtube",
+              "playlist_title": "A list of the rig"})
+        if name == "PLmixed" and n == 0:
+            said({"id": "privatevid1", "title": "[Private video]", "ie_key": "Youtube"})
+        if many and n % 100 == 99:
+            time.sleep(0.3)
+    sys.exit(0)
+
+found = re.search(r"v=([A-Za-z0-9_-]{11})", address)
+video = found.group(1) if found else ""
+if re.fullmatch(r"many\d{7}", video):
+    video = SONGS[int(video[4:]) % len(SONGS)]
+if video not in VIDEOS:
+    fail(f"{video}: This video is unavailable")
+if video == "slowanswer1":
+    time.sleep(4)
+title, duration, path = VIDEOS[video]
+if video == "expiredonce":
+    seen = os.path.join(rig, "expiredonce")
+    if not os.path.exists(seen):
+        open(seen, "w").close()
+        path = "gone/p3.flac"
+runs_out = int(time.time()) + 6 * 3600
+live = video == "livestream1"
+said({
+    "id": video, "fulltitle": title, "title": title, "duration": duration,
+    "is_live": live, "live_status": "is_live" if live else "not_live", "channel": "the rig",
+    "url": "/etc/hostname" if path is None else f"http://127.0.0.1:{port}/{path}?expire={runs_out}&id=o-rig",
+    "http_headers": {"User-Agent": "Mozilla/5.0 (the rig)", "Accept": "*/*"},
+})

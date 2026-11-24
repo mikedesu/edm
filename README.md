@@ -396,6 +396,11 @@ tools/headless-listen.sh -o heard.raw -- \
     tools/headless-drive.sh wait:12 key:q wait:1 status -- \
     target/release/edm --volume 5 a.flac b.flac
 tools/heard.py zeros heard.raw
+
+# Play from a YouTube that is not there: a web server on this machine, and a stand-in for
+# yt-dlp that answers about its files. Faults can be had on demand.
+tools/netrig.sh tools/headless-drive.sh wait:3 show key:q wait:0.5 status -- \
+    target/release/edm --no-audio --no-cover 'https://www.youtube.com/playlist?list=PLmixed'
 ```
 
 They need tmux, `script` and Python 3. The one that listens needs PulseAudio. Text in a
