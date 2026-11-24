@@ -1805,7 +1805,7 @@ impl Player {
         // A click on a key that the note line names is that key pressed.
         if mouse.did == MouseDid::Down(Button::Left) && frame.note == Some(mouse.y) {
             self.grab = None;
-            return self.key_on_note(mouse.x);
+            return self.key_on_note(mouse.x, cols);
         }
         let line = self.line_at(&frame, mouse.y);
         match mouse.did {
@@ -1843,12 +1843,12 @@ impl Player {
     }
 
     /// The key that a click on column `x` of the note line comes to: the one named there.
-    fn key_on_note(&self, x: u32) -> Option<Key> {
+    fn key_on_note(&self, x: u32, cols: u32) -> Option<Key> {
         if !self.note_names_keys() {
             return None;
         }
         let keys = self.keys_for();
-        key_named(keys[views::key_at(keys, x)?].0)
+        key_named(keys[views::key_at(keys, x, cols)?].0)
     }
 
     /// The window of the terminal came to the front, or went to the back. Whatever the
@@ -4914,8 +4914,21 @@ mod tests {
         assert_eq!(mouse(&mut player, left, 44, 12), Some(Key::Char('/')));
         assert_eq!(mouse(&mut player, left, 55, 12), Some(Key::Char('?')));
         assert_eq!(mouse(&mut player, left, 64, 12), Some(Key::Tab));
-        // The key that ends the program is within reach where the line is cut short.
-        assert_eq!(mouse(&mut player, left, 77, 12), Some(Key::Char('q')));
+        // In eighty columns that is where the line ends: the next key does not fit whole,
+        // is not named, and is not there to be clicked. In a wider terminal it is.
+        assert_eq!(mouse(&mut player, left, 77, 12), None);
+        let mut wide = |x: u32| {
+            let click = Mouse {
+                did: left,
+                x,
+                y: 12,
+            };
+            player.mouse(click, (120, SIZE.1), true)
+        };
+        assert_eq!(wide(77), Some(Key::Char('q')));
+        assert_eq!(wide(86), Some(Key::Char('w')));
+        assert_eq!(wide(95), Some(Key::Char('o')));
+        assert_eq!(wide(110), None);
         // Letting go there, and the right button, come to nothing.
         assert_eq!(mouse(&mut player, MouseDid::Up(Button::Left), 2, 12), None);
         assert_eq!(

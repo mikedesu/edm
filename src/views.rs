@@ -209,10 +209,11 @@ pub fn draw_note(term: &mut Term, frame: &Frame, note: &Note) {
     let Some(y) = frame.note else {
         return;
     };
+    let (cols, _) = term.size();
     let mut line = Line::new(term, y, GROUND);
     match note {
         Note::Keys(keys) => {
-            for (key, does) in *keys {
+            for (key, does) in &keys[..keys_named(keys, cols)] {
                 let (key, does) = key_as_written(key, does);
                 line.put(&key, DETAIL);
                 line.put(&does, DIM);
@@ -233,11 +234,29 @@ fn key_as_written(key: &str, does: &str) -> (String, String) {
     (format!(" {key}"), format!(" {does}  "))
 }
 
-/// Which of `keys`, set out on the note line, is at column `x` of it: the place in `keys`
-/// of the key whose name or whose doing is written there.
-pub fn key_at(keys: &[(&str, &str)], x: u32) -> Option<usize> {
+/// How many of `keys`, from the first on, the note line of a terminal `cols` columns wide
+/// names: those that fit on it whole. A key that does not is left out, and so is every key
+/// after it: half of what a key does tells nobody what it does. The keys wanted most come
+/// first, so it is the ones wanted least that a narrow terminal goes without.
+pub fn keys_named(keys: &[(&str, &str)], cols: u32) -> usize {
     let mut end = 0;
-    keys.iter().position(|(key, does)| {
+    let fits = |(key, does): &&(&str, &str)| {
+        let (key, does) = key_as_written(key, does);
+        // The gap after what a key does is no part of it, and needs no room at the edge.
+        let whole = end + (term::columns(&key) + term::columns(does.trim_end())) as u32;
+        end += (term::columns(&key) + term::columns(&does)) as u32;
+        whole <= cols
+    };
+    keys.iter().take_while(fits).count()
+}
+
+/// Which of `keys`, set out on the note line of a terminal `cols` columns wide, is at
+/// column `x` of it: the place in `keys` of the key whose name or whose doing is written
+/// there.
+pub fn key_at(keys: &[(&str, &str)], x: u32, cols: u32) -> Option<usize> {
+    let mut end = 0;
+    let named = &keys[..keys_named(keys, cols)];
+    named.iter().position(|(key, does)| {
         let (key, does) = key_as_written(key, does);
         end += (term::columns(&key) + term::columns(&does)) as u32;
         x < end
@@ -516,14 +535,45 @@ mod tests {
         // arrows here: how wide libc takes one to be depends on the locale, and a test
         // runs in none.
         let keys = [("enter", "play"), ("space", "pause"), ("m", "mark")];
-        assert_eq!(key_at(&keys, 0), Some(0));
-        assert_eq!(key_at(&keys, 12), Some(0), "the gap after a key is its own");
-        assert_eq!(key_at(&keys, 13), Some(1));
-        assert_eq!(key_at(&keys, 26), Some(1));
-        assert_eq!(key_at(&keys, 27), Some(2));
-        assert_eq!(key_at(&keys, 35), Some(2));
-        assert_eq!(key_at(&keys, 36), None);
-        assert_eq!(key_at(&[], 0), None);
+        assert_eq!(key_at(&keys, 0, 80), Some(0));
+        assert_eq!(
+            key_at(&keys, 12, 80),
+            Some(0),
+            "the gap after a key is its own"
+        );
+        assert_eq!(key_at(&keys, 13, 80), Some(1));
+        assert_eq!(key_at(&keys, 26, 80), Some(1));
+        assert_eq!(key_at(&keys, 27, 80), Some(2));
+        assert_eq!(key_at(&keys, 35, 80), Some(2));
+        assert_eq!(key_at(&keys, 36, 80), None);
+        assert_eq!(key_at(&[], 0, 80), None);
+        // A key that is not named, for want of room, is not there to be clicked.
+        assert_eq!(key_at(&keys, 27, 33), None);
+        assert_eq!(key_at(&keys, 26, 33), Some(1));
+        assert_eq!(key_at(&keys, 0, 5), None);
+    }
+
+    #[test]
+    fn a_key_is_named_on_the_note_line_whole_or_not_at_all() {
+        // " enter play   space pause   m mark  ": the three end at columns 11, 25 and 34,
+        // each without the gap after it.
+        let keys = [("enter", "play"), ("space", "pause"), ("m", "mark")];
+        assert_eq!(keys_named(&keys, 200), 3);
+        assert_eq!(
+            keys_named(&keys, 34),
+            3,
+            "the gap after the last needs no room"
+        );
+        assert_eq!(keys_named(&keys, 33), 2);
+        assert_eq!(keys_named(&keys, 25), 2);
+        assert_eq!(keys_named(&keys, 24), 1);
+        assert_eq!(keys_named(&keys, 11), 1);
+        assert_eq!(keys_named(&keys, 10), 0);
+        assert_eq!(keys_named(&keys, 0), 0);
+        assert_eq!(keys_named(&[], 80), 0);
+        // One that does not fit ends the row, though a shorter one after it would.
+        let keys = [("enter", "play the file under the cursor"), ("m", "mark")];
+        assert_eq!(keys_named(&keys, 20), 0);
     }
 
     #[test]
