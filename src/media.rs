@@ -747,8 +747,10 @@ fn spawn_piped(mut command: Command) -> Result<(Child, ChildStdout)> {
     Ok((child, output))
 }
 
-/// Have the kernel terminate the child when this process dies, however it dies, so that no
-/// orphan keeps decoding.
+/// Have the kernel end the child when this process dies, however it dies, so that no orphan
+/// keeps decoding. It is ended outright, and not asked to end: `ffmpeg` takes a request to
+/// end only between two things it does, and looking up the name of a machine on the net is
+/// one thing. One that was asked while it did that was still there five seconds later.
 ///
 /// The kernel tells a child of a death that comes after the child has asked to be told. A
 /// child that is started as this process ends asks too late: by then nobody is left to die.
@@ -761,7 +763,7 @@ pub(crate) fn die_with_parent(command: &mut Command) {
     // be made there.
     unsafe {
         command.pre_exec(move || {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
             if libc::getppid() != parent {
                 return Err(io::Error::from_raw_os_error(libc::ESRCH));
             }
