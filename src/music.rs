@@ -3956,6 +3956,21 @@ mod tests {
     }
 
     #[test]
+    fn with_no_yt_dlp_an_address_that_is_typed_adds_nothing_and_says_why() {
+        let mut player = player_of(&["/m/a.mp3"], net::testing::with_nobody_to_ask());
+        player.ask_for_address();
+        type_address(&mut player, &format!("{ZOO} {CHILL}"));
+        assert!(player.address_key(Key::Enter));
+        assert_eq!(player.at(), At::List);
+        assert_eq!(player.list.len(), 1);
+        assert!(player.reading.is_empty());
+        assert_eq!(
+            news(&player),
+            Some("yt-dlp is not installed, and it is what finds the sound of YouTube")
+        );
+    }
+
+    #[test]
     fn several_addresses_typed_at_once_are_all_added() {
         let mut player = player_of(&[], net_with_a_playlist());
         player.ask_for_address();

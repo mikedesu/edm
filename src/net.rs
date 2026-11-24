@@ -12,6 +12,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::ffi::OsStr;
+use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::fs::PermissionsExt;
@@ -350,13 +352,19 @@ pub fn tool_trouble() -> Option<String> {
     static MISSING: OnceLock<bool> = OnceLock::new();
     let missing = *MISSING.get_or_init(|| {
         let folders = env::var_os("PATH").unwrap_or_default();
-        !env::split_paths(&folders).any(|folder| {
-            let tool = folder.join(TOOL);
-            tool.metadata()
-                .is_ok_and(|found| found.is_file() && found.permissions().mode() & 0o111 != 0)
-        })
+        !tool_is_among(&folders)
     });
     missing.then(no_tool)
+}
+
+/// Whether `yt-dlp` is in one of `folders`, written as the shell has them, as a file
+/// that may be run.
+fn tool_is_among(folders: &OsStr) -> bool {
+    env::split_paths(folders).any(|folder| {
+        let tool = folder.join(TOOL);
+        let runs = |found: fs::Metadata| found.is_file() && found.permissions().mode() & 0o111 != 0;
+        tool.metadata().is_ok_and(runs)
+    })
 }
 
 /// What is known of a track on the net without any of its sound.
@@ -440,8 +448,9 @@ pub struct Net {
     /// Whether `yt-dlp` is told to keep to IPv4, with when that was last looked into.
     /// `None` until it has been found out.
     v4_only: Mutex<(Option<bool>, Option<Instant>)>,
-    /// It is `yt-dlp` that is asked, and so `yt-dlp` has to be there.
-    wants_tool: bool,
+    /// Why nothing can be asked, if nothing can: it is `yt-dlp` that is asked, and it is
+    /// not there.
+    missing: Option<String>,
 }
 
 impl Net {
@@ -451,7 +460,7 @@ impl Net {
             run(TOOL, arguments, limit, each)
         };
         let mut net = Self::asking_with(Box::new(ask), Box::new(only_v4_gets_through));
-        net.wants_tool = true;
+        net.missing = tool_trouble();
         net
     }
 
@@ -463,14 +472,14 @@ impl Net {
             ask,
             reach,
             v4_only: Mutex::new((None, None)),
-            wants_tool: false,
+            missing: None,
         }
     }
 
     /// Why nothing can be asked of this net, if nothing can: the program that does the
     /// asking is not there.
     pub fn trouble(&self) -> Option<String> {
-        self.wants_tool.then(tool_trouble).flatten()
+        self.missing.clone()
     }
 
     /// Read the playlist at `address`, and hand each of its tracks to `each` as the site
@@ -990,6 +999,13 @@ pub(crate) mod testing {
     /// A net that has no answer to give: whatever is asked of it could not be found.
     pub fn unasked() -> Net {
         answering(|_| Err("ERROR: nothing is to be asked in this test".into()))
+    }
+
+    /// A net on a machine that has no `yt-dlp`.
+    pub fn with_nobody_to_ask() -> Net {
+        let mut net = unasked();
+        net.missing = Some(no_tool());
+        net
     }
 
     /// A net that answers with what `answer` gives for the address asked about: a line as
@@ -1983,6 +1999,37 @@ mod tests {
         // where yt-dlp is not there, and what it has against it is one thing every time.
         assert_eq!(net.trouble(), None);
         assert_eq!(Net::new().trouble(), tool_trouble());
+        assert_eq!(
+            testing::with_nobody_to_ask().trouble().as_deref(),
+            Some("yt-dlp is not installed, and it is what finds the sound of YouTube")
+        );
+    }
+
+    #[test]
+    fn yt_dlp_is_there_if_the_shell_would_find_it_and_could_run_it() {
+        use crate::library::testing::Scratch;
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new();
+        let (empty, other, bin) = (
+            scratch.folder("empty"),
+            scratch.folder("other"),
+            scratch.folder("bin"),
+        );
+        let among = |folders: &[&Path]| tool_is_among(&env::join_paths(folders).unwrap());
+        assert!(!among(&[]));
+        assert!(!among(&[&empty, &scratch.path().join("not there")]));
+        // A file of that name that may not be run is not it, and neither is a folder.
+        let tool = scratch.written("bin/yt-dlp");
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o644)).unwrap();
+        scratch.folder("other/yt-dlp");
+        assert!(!among(&[&empty, &other, &bin]));
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(among(&[&empty, &other, &bin]));
+        assert!(among(&[&bin]));
+        assert!(!among(&[&empty, &other]));
+        // A link to it counts as what it leads to.
+        std::os::unix::fs::symlink(&tool, empty.join("yt-dlp")).unwrap();
+        assert!(among(&[&empty]));
     }
 
     fn arguments(of: &[&str]) -> Vec<String> {
