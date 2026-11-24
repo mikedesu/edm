@@ -16,6 +16,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read};
+use std::panic;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -28,6 +29,9 @@ use cpal::{ErrorKind, FromSample, OutputCallbackInfo, Sample, SampleFormat, Size
 use crate::clock::{Clock, Reporter};
 use crate::media::{Input, PcmPipe};
 use crate::{NAME, Result};
+
+/// What is said of something that had to be found, when what looked for it fell over.
+const FELL_OVER: &str = "it could not be looked for";
 
 /// Finds what the decoder is to read for something that is not a file on disk. It is
 /// handed a way to ask whether the answer is still wanted, and may give up when it is not.
@@ -783,7 +787,10 @@ impl Audio {
         let hold = Arc::new(Hold::default());
         let (shared, theirs) = (Arc::clone(&self.shared), Arc::clone(&hold));
         let reader = thread::spawn(move || {
-            let found = find(&|| !theirs.gone.load(Ordering::SeqCst));
+            // If what looks for it falls over, it was not found, and that is said: with
+            // nothing said, whoever waits for the first of its sound would wait for good.
+            let looking = panic::AssertUnwindSafe(|| find(&|| !theirs.gone.load(Ordering::SeqCst)));
+            let found = panic::catch_unwind(looking).unwrap_or_else(|_| Err(FELL_OVER.into()));
             let samples = {
                 // Held while the decoder is started: whoever lets go of this decode
                 // either finds the decoder here and stops it, or has said that it is
@@ -2149,6 +2156,27 @@ mod tests {
         let tone = tone_file("after-gone", 100);
         audio.play(&tone, 0.0).expect("ffmpeg starts");
         assert_eq!(audio.failure(), None);
+        wait_for("the file to end", || audio.ended());
+        assert_eq!(audio.failure(), None);
+        std::fs::remove_file(&tone).expect("the file is still there");
+    }
+
+    #[test]
+    fn what_falls_over_while_it_looks_has_not_found_it_and_says_so() {
+        let mut audio = Audio::open_silent(Clock::new().reporter());
+        let fall = |_: &Path| -> std::result::Result<Input, String> {
+            panic!("this one falls over, which a test of it is to see")
+        };
+        audio.find_with(finder_of(fall, None, Arc::default()));
+        audio
+            .play(Path::new("far:/fell"), 0.0)
+            .expect("nothing to fail yet");
+        wait_for("word that it was not found", || audio.failure().is_some());
+        assert_eq!(audio.failure(), Some(Failure::NotFound(FELL_OVER.into())));
+        assert!(!audio.finding());
+        // The output is as good as it was.
+        let tone = tone_file("after-a-fall", 100);
+        audio.play(&tone, 0.0).expect("ffmpeg starts");
         wait_for("the file to end", || audio.ended());
         assert_eq!(audio.failure(), None);
         std::fs::remove_file(&tone).expect("the file is still there");
