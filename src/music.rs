@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,6 +17,7 @@ use crate::cover::{Backdrop, Covers, Laid, Room};
 use crate::effects::{self, Scene};
 use crate::library::{self, Places, Saved};
 use crate::media;
+use crate::net::{self, Address, Net};
 use crate::playlist::{self, Playlist, Scroll};
 use crate::tags::{self, Tag, Tags};
 use crate::term::{Blitter, Button, Key, Mouse, MouseDid, PanelId, Term};
@@ -226,6 +228,25 @@ const FRONT_CLICK: Duration = Duration::from_millis(150);
 /// deliver its first sound. The rest is to spare, for a disk that has to wake up first.
 const LINE_UP_AHEAD: f64 = 5.0;
 
+/// How many tracks on the net may fail one after another, with nothing between them that
+/// played, before the player stops instead of going on to the next. A net that is down, or
+/// a site that has had enough of being asked, would otherwise be asked about every track
+/// of a long playlist in a row, and each would be marked as one that cannot be played.
+const LOST_IN_A_ROW: usize = 3;
+
+/// How often a track on the net is started again with its stream asked for anew, when the
+/// one it had gives no sound or gives out before the end.
+const TRIES: u8 = 2;
+
+/// How much of a track on the net may be missing at its end before the track is taken to
+/// have been cut off, in seconds. What a site says of the length of a track is not right
+/// to the second.
+const CUT_SHORT: f64 = 5.0;
+
+/// How long a track on the net has to play, in seconds, for a stream that gives out
+/// after that to count as the first one to again.
+const STEADY: f64 = 30.0;
+
 #[cfg(test)]
 thread_local! {
     /// Review harness: every file the mark in the playlist went to, in order.
@@ -237,6 +258,37 @@ struct Loaded {
     path: PathBuf,
     title: String,
     duration: Option<f64>,
+    /// What there is to know of it as a track on the net, if it is one and no file.
+    far: Option<Far>,
+}
+
+impl Loaded {
+    /// What is at `path`, with what is known of it so far.
+    fn new(path: &Path, title: String, duration: Option<f64>) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            title,
+            duration,
+            far: net::address_of(path).map(|address| Far {
+                address,
+                settled: false,
+                live: false,
+                again: 0,
+            }),
+        }
+    }
+}
+
+/// A track on the net that is loaded.
+struct Far {
+    address: Address,
+    /// Its title and its length are what the site says they are. Until then they are what
+    /// a playlist said of it, or its address and no length.
+    settled: bool,
+    /// It is sent as it happens: it has no end, and no other place in it to go to.
+    live: bool,
+    /// How often it has been started again since it last played steadily.
+    again: u8,
 }
 
 /// The file that is to follow the loaded one with no gap between them.
@@ -274,12 +326,16 @@ impl Deck {
         self.clock.seek(at);
         self.analyzer.reset();
         self.began_at = at;
-        self.loaded = Some(Loaded {
-            path: path.to_path_buf(),
-            title,
-            duration,
-        });
+        self.loaded = Some(Loaded::new(path, title, duration));
         Ok(())
+    }
+
+    /// Whether the loaded file is a track on the net of which nothing has reached the
+    /// sound device yet: where its sound is has still to be found, or the first of it is
+    /// on its way. That takes seconds, where a file takes no time worth the name.
+    fn waiting(&self) -> bool {
+        let far = |loaded: &Loaded| loaded.far.is_some();
+        self.loaded.as_ref().is_some_and(far) && !self.audio.begun()
     }
 
     /// Stop the sound and forget the file. A pause ends with it: there is nothing to hold.
@@ -296,6 +352,11 @@ impl Deck {
         let Some(loaded) = &self.loaded else {
             return 0.0;
         };
+        // Until the first of a track on the net is heard, the clock runs with nothing to
+        // keep it, and the track stands where it was started.
+        if self.waiting() {
+            return self.began_at;
+        }
         let position = self.clock.now().unwrap_or(0.0).max(0.0);
         loaded.duration.map_or(position, |end| position.min(end))
     }
@@ -309,17 +370,28 @@ impl Deck {
         let Some(loaded) = &self.loaded else {
             return;
         };
+        // What is sent as it happens has no other place in it than where it is now.
+        if loaded.far.as_ref().is_some_and(|far| far.live) {
+            return;
+        }
         // Not into the very end of the file: that would be the next file, by a slow route.
         let last = loaded
             .duration
             .map_or(f64::INFINITY, |end| (end - 1.0).max(0.0));
-        let to = to.clamp(0.0, last);
-        // The sound starts afresh, and what was lined up behind it is let go of with it.
+        self.start_again(to.clamp(0.0, last));
+    }
+
+    /// Start the sound of the loaded file afresh at `at` seconds.
+    fn start_again(&mut self, at: f64) {
+        let Some(loaded) = &self.loaded else {
+            return;
+        };
+        // What was lined up behind it is let go of with the sound.
         self.lined_up = LinedUp::Nothing;
-        if self.audio.play(&loaded.path, to).is_ok() {
-            self.clock.seek(to);
+        if self.audio.play(&loaded.path, at).is_ok() {
+            self.clock.seek(at);
             self.analyzer.reset();
-            self.began_at = to;
+            self.began_at = at;
         }
     }
 
@@ -337,11 +409,7 @@ impl Deck {
     /// Line the file at `path` up to follow the loaded one with no gap between them.
     fn line_up(&mut self, path: &Path, title: String, duration: Option<f64>) {
         self.lined_up = match self.audio.play_next(path) {
-            Ok(()) => LinedUp::File(Loaded {
-                path: path.to_path_buf(),
-                title,
-                duration,
-            }),
+            Ok(()) => LinedUp::File(Loaded::new(path, title, duration)),
             Err(_) => LinedUp::GivenUp,
         };
     }
@@ -401,6 +469,7 @@ impl Deck {
         Bar {
             title: self.loaded.as_ref().map(|loaded| loaded.title.as_str()),
             paused: self.paused,
+            waiting: self.waiting(),
             position: self.position(),
             duration: self.loaded.as_ref().and_then(|loaded| loaded.duration),
             details,
@@ -413,6 +482,11 @@ struct Player {
     deck: Deck,
     list: Playlist,
     tags: Tags,
+    /// What is known of the tracks on the net, and the way to find out more.
+    net: Arc<Net>,
+    /// How many tracks on the net have failed one after another, with nothing between
+    /// them that played.
+    lost: usize,
     /// What was typed to show only some of the playlist. Empty when all of it shows.
     filter: String,
     /// The places in the playlist of the files that pass the filter, in order. `None`
@@ -458,8 +532,9 @@ struct Scrub {
     /// Where in the file the mouse has moved to since the sound last went anywhere, in
     /// seconds.
     wanted: Option<f64>,
-    /// When the sound last went to a place.
+    /// When the sound last went to a place, and where that was.
     sought: Instant,
+    at: Option<f64>,
 }
 
 /// The two lines of the bar.
@@ -514,6 +589,7 @@ impl Player {
     fn new(
         deck: Deck,
         mut tags: Tags,
+        net: Arc<Net>,
         places: Places,
         tracks: Vec<PathBuf>,
         saved: Option<Saved>,
@@ -524,6 +600,8 @@ impl Player {
             deck,
             list: Playlist::new(tracks, saved),
             tags,
+            net,
+            lost: 0,
             filter: String::new(),
             shown: None,
             scroll: Scroll::default(),
@@ -640,7 +718,9 @@ impl Player {
         let library::Gathered {
             tracks: files,
             mut said,
+            known,
         } = library::expand(&chosen, &media::no_sound_in);
+        self.note_said(known);
         if files.is_empty() {
             // Said with the folder as the heading shows it: there is more room that way.
             let nothing = match chosen.as_slice() {
@@ -655,6 +735,16 @@ impl Player {
         self.close_browser();
         self.add(files);
         self.say(said.join("; "));
+    }
+
+    /// Take in what playlists said of the tracks on the net that they name: what each is
+    /// called, and how long it is. That stands until the site itself is asked, which it is
+    /// when a track is played.
+    fn note_said(&mut self, said: Vec<library::Said>) {
+        for (path, title, duration) in said {
+            let title = Some(title);
+            self.tags.seed(&path, Tag::Sound { title, duration });
+        }
     }
 
     /// Put `files` at the end of the playlist, with the cursor on the first of them. If
@@ -836,7 +926,16 @@ impl Player {
             self.say("there is nowhere to save it: no home folder is known".into());
             return;
         };
-        match library::write_list(&file, self.list.tracks()) {
+        // What a track on the net is called goes into the file with it, as far as that is
+        // known: the address alone tells nobody what it is.
+        let titles = |path: &Path| match self.tags.get(path) {
+            Some(Tag::Sound {
+                title: Some(title),
+                duration,
+            }) => Some((title.clone(), *duration)),
+            _ => None,
+        };
+        match library::write_list(&file, self.list.tracks(), &titles) {
             Ok(left_out) => {
                 let files = self.list.len() - left_out;
                 let mut news = format!("saved {name}: {}", count_of(files, "file"));
@@ -917,6 +1016,7 @@ impl Player {
                     news += &format!("; {note}");
                 }
                 self.over = Over::Nothing;
+                self.note_said(read.known);
                 self.replace(read.files, Some(saved));
                 self.say(news);
             }
@@ -998,15 +1098,33 @@ impl Player {
         let Some(path) = self.list.get(index).map(Path::to_path_buf) else {
             return false;
         };
-        // The tags are nearly always in by now. If not, reading them here holds things up
-        // for a moment, once.
-        let begun = match self.tags.get_now(&path) {
-            Tag::Bad(reason) => Err(reason.clone()),
-            Tag::Sound { title, duration } => {
-                let title = title.clone();
-                let title = title.unwrap_or_else(|| tags::stem(&path).into_owned());
+        // The tags of a file are nearly always in by now. If not, reading them here holds
+        // things up for a moment, once. A track on the net is not asked about here: that
+        // takes seconds. It starts as what is known of it, and what the site says of it
+        // comes in with its sound.
+        let far = net::address_of(&path);
+        let tag = match far {
+            Some(_) => self.tags.get(&path).cloned(),
+            None => Some(self.tags.get_now(&path).clone()),
+        };
+        let begun = match tag {
+            // That the net could not be reached when a track was last asked about is
+            // nothing against the track. It is asked about again, now that its turn has
+            // come: the net may be back.
+            Some(Tag::Bad(reason)) if far.is_none() || reason != net::UNREACHED => Err(reason),
+            known => {
+                let (title, duration) = match known {
+                    Some(Tag::Sound { title, duration }) => (title, duration),
+                    _ => (None, None),
+                };
+                let title = title.unwrap_or_else(|| tags::name(&path).into_owned());
+                // Said only where there will be a wait: a track that was asked about
+                // ahead of time starts as a file does.
+                if far.is_some_and(|address| !self.net.ready(&address)) {
+                    self.say(format!("asking YouTube for {title}"));
+                }
                 self.deck
-                    .load(&path, title, *duration, at)
+                    .load(&path, title, duration, at)
                     .map_err(|e| e.to_string())
             }
         };
@@ -1086,6 +1204,12 @@ impl Player {
             return;
         };
         self.tags.want_next(path);
+        // Where the sound of a track on the net is has to be asked too, and that is
+        // asked ahead of time, so that the track starts as a file would when its turn
+        // comes.
+        if let Some(address) = net::address_of(path) {
+            self.net.warm(&address);
+        }
         if self.deck.wants_next()
             && let Some(Tag::Sound { duration, .. }) = self.tags.get(path)
         {
@@ -1116,8 +1240,15 @@ impl Player {
             self.notes
                 .push(format!("skipped {}: {reason}", path.display()));
         }
-        let name = path.file_name().unwrap_or(path.as_os_str());
-        self.say(format!("cannot play {}: {reason}", name.to_string_lossy()));
+        // A file goes by its name here, and a track on the net by what it is called.
+        let name = match net::is_address(path) {
+            true => self.tags.title(path).into_owned(),
+            false => {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                name.to_string_lossy().into_owned()
+            }
+        };
+        self.say(format!("cannot play {name}: {reason}"));
     }
 
     /// Put word of what has just happened on the note line for a while.
@@ -1128,6 +1259,15 @@ impl Player {
 
     /// Play the file at place `index` from its start, whatever was going on.
     fn play(&mut self, index: usize) {
+        // A track on the net that could not be had may be there now: the net was down,
+        // or the site had had enough for a while. Asked for outright, it is tried again.
+        if let Some(path) = self.list.get(index)
+            && net::is_address(path)
+            && self.tags.bad(path).is_some()
+        {
+            let path = path.to_path_buf();
+            self.tags.forget(&path);
+        }
         if self.start(index, 0.0) {
             self.deck.set_paused(false);
         }
@@ -1181,16 +1321,151 @@ impl Player {
     /// so, remember it, and go on. Started further in, it may only have been started past
     /// its end, which a seek can do in a file that does not say how long it is, or says it
     /// wrong. Then the file is over, and nothing is held against it.
+    ///
+    /// A track on the net is another matter: its stream has most likely run out, or the
+    /// site would not hand it over. It is started again with a stream asked for anew, and
+    /// only when that gives nothing either is the track given up.
     fn give_up_on_playing(&mut self) {
-        if self.deck.began_at == 0.0
-            && let Some(loaded) = &self.deck.loaded
-        {
+        if self.again(self.deck.began_at) {
+            return;
+        }
+        let Some(loaded) = &self.deck.loaded else {
+            return self.go_on();
+        };
+        if loaded.far.is_some() {
+            return self.lost_track("its stream gives no sound");
+        }
+        if self.deck.began_at == 0.0 {
             let path = loaded.path.clone();
             let reason = Failure::NoSound.to_string();
             self.tags.set_bad(&path, reason.clone());
             self.skip(&path, &reason);
         }
         self.go_on();
+    }
+
+    /// Start the track on the net that is loaded again at `at` seconds, with its stream
+    /// asked for anew. Returns `false` if what is loaded is no such track, or has been
+    /// started again too often already.
+    fn again(&mut self, at: f64) -> bool {
+        let loaded = self.deck.loaded.as_mut();
+        let Some(far) = loaded.and_then(|loaded| loaded.far.as_mut()) else {
+            return false;
+        };
+        if far.again >= TRIES {
+            return false;
+        }
+        far.again += 1;
+        if far.live {
+            // Whether it is still being sent is to be asked too: what is there once it is
+            // over is a recording, hours long, and nothing to go on with.
+            self.net.forget(&far.address);
+            far.settled = false;
+        } else {
+            self.net.spoil(&far.address);
+        }
+        self.deck.start_again(at);
+        self.changed = true;
+        true
+    }
+
+    /// The track on the net that is loaded cannot be had, for `reason`: say so, remember
+    /// it, and go on to the next. Unless that has happened to several in a row: then it is
+    /// not the tracks, and the playing stops, where going on would ask the site about
+    /// every track that is left and hold the same against each.
+    fn lost_track(&mut self, reason: &str) {
+        let Some(loaded) = &self.deck.loaded else {
+            return self.go_on();
+        };
+        let path = loaded.path.clone();
+        self.tags.set_bad(&path, reason.to_string());
+        self.skip(&path, reason);
+        // Nothing of it was heard, though it was started.
+        self.heard.remove(&path);
+        self.lost += 1;
+        if self.lost < LOST_IN_A_ROW {
+            return self.go_on();
+        }
+        self.lost = 0;
+        self.stop();
+        self.say(format!(
+            "stopped: {LOST_IN_A_ROW} in a row could not be had from the net, the last because {reason}"
+        ));
+    }
+
+    /// The file that is playing has been heard to its end, as far as the sound engine
+    /// can tell. A track on the net may only have been cut off: its stream gave out before
+    /// its time. Then it is taken up again where it stopped. Anything else is over, and
+    /// the next file plays.
+    fn ended(&mut self) {
+        let cut_off_at = self.deck.loaded.as_ref().and_then(|loaded| {
+            let far = loaded.far.as_ref()?;
+            let position = self.deck.position();
+            match loaded.duration {
+                Some(end) => (end - position > CUT_SHORT).then_some(position),
+                // What is sent as it happens has no end of its own, and is taken up
+                // where it is now.
+                None => far.live.then_some(0.0),
+            }
+        });
+        if !cut_off_at.is_some_and(|at| self.again(at)) {
+            self.go_on();
+        }
+    }
+
+    /// Something is to be heard, or will be in a moment. That ends a row of tracks that
+    /// could not be had, and a track on the net that has played for a while counts as
+    /// one that has given no trouble yet.
+    fn heard(&mut self) {
+        if !self.deck.audio.begun() {
+            return;
+        }
+        self.lost = 0;
+        let played = self.deck.position() - self.deck.began_at;
+        let loaded = self.deck.loaded.as_mut();
+        if let Some(far) = loaded.and_then(|loaded| loaded.far.as_mut())
+            && far.again > 0
+            && played > STEADY
+        {
+            far.again = 0;
+        }
+    }
+
+    /// Take in what the site says of the track on the net that is loaded, once it has
+    /// been asked: what the track is called and how long it is. Until then the track goes
+    /// by what a playlist said of it, or by its address. This is done every time round the
+    /// loop, and nearly always there is nothing to do.
+    fn settle(&mut self) {
+        let Some(loaded) = &mut self.deck.loaded else {
+            return;
+        };
+        let Some(far) = &mut loaded.far else {
+            return;
+        };
+        if far.settled {
+            return;
+        }
+        let Some(facts) = self.net.peek(&far.address) else {
+            return;
+        };
+        // It was being sent as it happened, and is not any more.
+        let over = far.live && !facts.live;
+        far.settled = true;
+        far.live = facts.live;
+        if let Some(title) = &facts.title {
+            loaded.title.clone_from(title);
+        }
+        loaded.duration = facts.duration;
+        let (path, title, duration) = (loaded.path.clone(), facts.title, facts.duration);
+        self.tags.set(&path, Tag::Sound { title, duration });
+        self.changed = true;
+        // A title that has just come in may be one the filter was waiting for.
+        if self.shown.is_some() {
+            self.sift_in_place();
+        }
+        if over {
+            self.go_on();
+        }
     }
 
     fn stop(&mut self) {
@@ -1275,6 +1550,7 @@ impl Player {
                         self.scrub = Some(Scrub {
                             wanted: None,
                             sought: Instant::now(),
+                            at: None,
                         });
                         self.scrub_to(mouse.x, cols, true);
                     }
@@ -1397,7 +1673,15 @@ impl Player {
     /// Take the sound to where the mouse has dragged the place in the file, if it has
     /// been long enough since it last went anywhere. This is done every time round the
     /// loop.
+    ///
+    /// A track on the net is not taken along: it takes seconds to start at another place,
+    /// and every start is a connection made to the site and dropped again. It goes to
+    /// where the button is let go.
     fn scrub_along(&mut self) {
+        let far = |loaded: &Loaded| loaded.far.is_some();
+        if self.deck.loaded.as_ref().is_some_and(far) {
+            return;
+        }
         if self
             .scrub
             .is_some_and(|scrub| scrub.sought.elapsed() >= SCRUB_PERIOD)
@@ -1411,7 +1695,13 @@ impl Player {
         if let Some(scrub) = &mut self.scrub
             && let Some(to) = scrub.wanted.take()
         {
+            // A button that comes up where it went down asks for the place the sound
+            // has just gone to. To go there again would start the sound a second time.
+            if scrub.at == Some(to) {
+                return;
+            }
             scrub.sought = Instant::now();
+            scrub.at = Some(to);
             self.deck.seek_to(to);
             self.changed = true;
         }
@@ -1701,6 +1991,7 @@ fn draw_playlist(
         tags: &player.tags,
         playing: player.list.playing(),
         paused: player.deck.paused,
+        waiting: player.deck.waiting(),
         scroll: player.scroll,
         empty: if player.shown.is_some() {
             NOTHING_PASSES
@@ -2154,6 +2445,9 @@ pub struct Start {
     /// The playlist file they were read from, when one was named and nothing else: then
     /// the playlist goes by its name, and saving it writes that file.
     pub saved: Option<Saved>,
+    /// What playlists said of the tracks on the net among them: what each is called, and
+    /// how long it is.
+    pub known: Vec<library::Said>,
 }
 
 /// Run the music player on what `start` holds. The first file of the playlist that will
@@ -2162,7 +2456,7 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
     // The sound device is opened before the terminal is taken over, so that anything the
     // sound libraries print lands on an ordinary screen.
     let clock = Clock::new();
-    let audio = if options.audio {
+    let mut audio = if options.audio {
         Audio::open(clock.reporter()).unwrap_or_else(|e| {
             notes.push(format!("no sound: {e}"));
             Audio::open_silent(clock.reporter())
@@ -2171,6 +2465,10 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
         Audio::open_silent(clock.reporter())
     };
     audio.set_volume(options.volume);
+    // What is on the net is asked about in one place, by the sound when a track is to
+    // play, and by the playlist for what the track is called.
+    let net = Arc::new(Net::new());
+    audio.find_with(net::finder(&net));
 
     let mut term = Term::new()?;
     if options.mouse && !term.hear_mouse() {
@@ -2202,7 +2500,9 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
     };
     notes.extend(start.said.iter().cloned());
     let places = Places::from_env();
-    let mut player = Player::new(deck, Tags::new(), places, start.tracks, start.saved, notes);
+    let tags = Tags::new(Arc::clone(&net));
+    let mut player = Player::new(deck, tags, net, places, start.tracks, start.saved, notes);
+    player.note_said(start.known);
     // The playlist is what the player shows. A visual shows from the start only when the
     // command line asked for one.
     player.visual = options.effect.is_some() || options.auto.is_some();
@@ -2353,6 +2653,7 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
         player.scrub_along();
         player.pull_along();
         player.follow();
+        player.settle();
         match player.deck.audio.failure() {
             Some(Failure::Device(reason)) => {
                 player
@@ -2360,9 +2661,10 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
                     .push(format!("the sound device failed: {reason}"));
                 break;
             }
+            Some(Failure::NotFound(reason)) => player.lost_track(&reason),
             Some(Failure::NoSound) => player.give_up_on_playing(),
-            None if player.deck.audio.ended() => player.go_on(),
-            None => {}
+            None if player.deck.audio.ended() => player.ended(),
+            None => player.heard(),
         }
         if player.take_changed() {
             stale = true;
@@ -2537,7 +2839,8 @@ mod tests {
             .map(|name| PathBuf::from(format!("/m/{name}.mp3")))
             .collect();
         let tags = Tags::reading_with(Arc::new(made_up), 0);
-        Player::new(deck, tags, Places::default(), tracks, None, Vec::new())
+        let net = Arc::new(net::testing::unasked());
+        Player::new(deck, tags, net, Places::default(), tracks, None, Vec::new())
     }
 
     /// The title of the file that is loaded.
@@ -2755,6 +3058,448 @@ mod tests {
         player.give_up_on_playing();
         assert_eq!(player.list.playing(), None);
         assert_eq!(player.skipped, 3);
+    }
+
+    const ZOO: &str = "https://www.youtube.com/watch?v=jNQXAC9IVRw";
+    const RICK: &str = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+    const LOFI: &str = "https://www.youtube.com/watch?v=rFZHOHl-L8A";
+    const GONE: &str = "https://www.youtube.com/watch?v=aaaaaaaaaaa";
+
+    /// What a site answers when asked about these four: two films, a stream that is sent
+    /// as it happens, and one that is not there.
+    fn site(address: &str) -> std::result::Result<String, String> {
+        match address {
+            ZOO => Ok(net::testing::track("Me at the zoo", 19)),
+            RICK => Ok(net::testing::track("Never Gonna Give You Up", 213)),
+            LOFI => Ok(net::testing::track("lofi radio", 0).replace(
+                r#""is_live": false, "live_status": "not_live""#,
+                r#""is_live": true, "live_status": "is_live""#,
+            )),
+            _ => Err("ERROR: [youtube] aaaaaaaaaaa: This video is unavailable".into()),
+        }
+    }
+
+    /// A player with these places in its playlist, as they stand: paths of files, and
+    /// addresses of tracks on the net, which `net` is asked about.
+    fn player_of(places: &[&str], net: Net) -> Player {
+        let mut player = player(&[]);
+        player.net = Arc::new(net);
+        player.list = Playlist::new(places.iter().map(PathBuf::from).collect(), None);
+        player
+    }
+
+    /// As the sound engine would by now: ask the site where the sound of the loaded
+    /// track is.
+    fn ask_the_site(player: &Player) {
+        let loaded = player.deck.loaded.as_ref().expect("something is loaded");
+        let address = net::address_of(&loaded.path).expect("a track on the net");
+        let _ = player.net.stream(&address, &|| true);
+    }
+
+    fn far(player: &Player) -> &Far {
+        let loaded = player.deck.loaded.as_ref().expect("something is loaded");
+        loaded.far.as_ref().expect("a track on the net")
+    }
+
+    #[test]
+    fn a_track_on_the_net_starts_at_once_and_is_called_by_its_address_until_the_site_answers() {
+        let mut player = player_of(&[ZOO, "/m/b.mp3"], net::testing::answering(site));
+        player.play(0);
+        // Nobody was asked on the way: asking takes seconds, and this is the thread that
+        // draws.
+        assert_eq!(loaded(&player), Some("youtube.com/watch?v=jNQXAC9IVRw"));
+        assert_eq!(player.tags.get(Path::new(ZOO)), None);
+        assert_eq!(player.list.playing(), Some(0));
+        assert_eq!(
+            news(&player),
+            Some("asking YouTube for youtube.com/watch?v=jNQXAC9IVRw")
+        );
+        let unsettled = player.deck.loaded.as_ref().unwrap();
+        assert_eq!(unsettled.duration, None);
+        assert!(!far(&player).settled);
+        // With nothing known yet, there is nothing to take in.
+        player.settle();
+        assert_eq!(loaded(&player), Some("youtube.com/watch?v=jNQXAC9IVRw"));
+
+        ask_the_site(&player);
+        player.settle();
+        assert_eq!(loaded(&player), Some("Me at the zoo"));
+        assert_eq!(player.deck.loaded.as_ref().unwrap().duration, Some(19.0));
+        assert!(far(&player).settled);
+        // The playlist says the same.
+        assert_eq!(player.tags.title(Path::new(ZOO)), "Me at the zoo");
+        assert_eq!(player.tags.duration(Path::new(ZOO)), Some(19.0));
+        // A file is still what it was, and has nothing to settle.
+        player.play(1);
+        assert_eq!(loaded(&player), Some("B"));
+        assert!(player.deck.loaded.as_ref().unwrap().far.is_none());
+        player.settle();
+        assert_eq!(loaded(&player), Some("B"));
+    }
+
+    #[test]
+    fn what_a_playlist_said_of_a_track_stands_until_the_site_says_otherwise() {
+        let mut player = player_of(&[ZOO, RICK], net::testing::answering(site));
+        player.note_said(vec![
+            (
+                PathBuf::from(ZOO),
+                "At the zoo, as a list had it".into(),
+                Some(20.0),
+            ),
+            (PathBuf::from(RICK), "Rick".into(), None),
+        ]);
+        assert_eq!(
+            player.tags.title(Path::new(ZOO)),
+            "At the zoo, as a list had it"
+        );
+        assert_eq!(player.summary(), "2 files", "one of them has no length yet");
+        player.play(0);
+        assert_eq!(loaded(&player), Some("At the zoo, as a list had it"));
+        assert_eq!(player.deck.loaded.as_ref().unwrap().duration, Some(20.0));
+        assert_eq!(
+            news(&player),
+            Some("asking YouTube for At the zoo, as a list had it")
+        );
+        ask_the_site(&player);
+        player.settle();
+        assert_eq!(loaded(&player), Some("Me at the zoo"));
+        assert_eq!(player.deck.loaded.as_ref().unwrap().duration, Some(19.0));
+
+        // A track whose stream is at hand starts as a file does, with nothing said.
+        player.news = None;
+        player.play(0);
+        assert_eq!(loaded(&player), Some("Me at the zoo"));
+        assert_eq!(news(&player), None);
+    }
+
+    #[test]
+    fn a_title_that_comes_in_from_the_site_is_one_the_filter_can_be_waiting_for() {
+        let mut player = player_of(&[ZOO, RICK], net::testing::answering(site));
+        player.play(0);
+        type_filter(&mut player, "zoo");
+        assert_eq!(player.rows(), 0, "its address has no zoo in it");
+        ask_the_site(&player);
+        player.settle();
+        assert_eq!(player.rows(), 1);
+    }
+
+    #[test]
+    fn a_track_that_cannot_be_found_is_marked_and_the_next_one_plays() {
+        let mut player = player_of(&[GONE, "/m/b.mp3"], net::testing::answering(site));
+        player.play(0);
+        assert_eq!(player.heard.len(), 1);
+        player.deck.audio.pretend_lost("this video is unavailable");
+        let Some(Failure::NotFound(reason)) = player.deck.audio.failure() else {
+            panic!("the sound engine did not say that it was not found");
+        };
+        player.lost_track(&reason);
+        assert_eq!(loaded(&player), Some("B"));
+        assert_eq!(
+            player.tags.bad(Path::new(GONE)),
+            Some("this video is unavailable")
+        );
+        assert_eq!(
+            player.notes,
+            [format!("skipped {GONE}: this video is unavailable")]
+        );
+        // Nothing of it was heard, and it is not counted among what played.
+        assert!(!player.heard.contains(Path::new(GONE)));
+        assert_eq!(player.lost, 1);
+        // Something is heard now, and that is the end of the row.
+        player.heard();
+        assert_eq!(player.lost, 0);
+
+        // It is passed over like any file that will not play.
+        player.previous();
+        assert_eq!(loaded(&player), Some("B"));
+        // Asked for outright, it is tried again: the site may have it now.
+        player.play(0);
+        assert_eq!(loaded(&player), Some("youtube.com/watch?v=aaaaaaaaaaa"));
+        assert_eq!(player.tags.get(Path::new(GONE)), None);
+    }
+
+    #[test]
+    fn several_in_a_row_that_cannot_be_had_stop_the_playing() {
+        let places = [GONE, ZOO, RICK, LOFI, "/m/after.mp3"];
+        let mut player = player_of(&places, net::testing::unasked());
+        player.play(0);
+        for lost in 1..LOST_IN_A_ROW {
+            player.deck.audio.pretend_lost("the net cannot be reached");
+            player.lost_track("the net cannot be reached");
+            assert_eq!(player.lost, lost);
+            assert_eq!(player.list.playing(), Some(lost), "it went on to the next");
+        }
+        player.deck.audio.pretend_lost("the net cannot be reached");
+        player.lost_track("the net cannot be reached");
+        // The playing stops there. It does not go on to ask about the rest.
+        assert_eq!(player.list.playing(), None);
+        assert!(player.deck.loaded.is_none());
+        assert_eq!(
+            news(&player),
+            Some(
+                "stopped: 3 in a row could not be had from the net, the last because the net \
+                 cannot be reached"
+            )
+        );
+        assert_eq!(
+            player.tags.get(Path::new(LOFI)),
+            None,
+            "the fourth was tried"
+        );
+        assert_eq!(player.lost, 0);
+        assert!(player.heard.is_empty());
+        // Each of the three says why, and each is tried again when it is asked for.
+        for place in &places[..LOST_IN_A_ROW] {
+            assert_eq!(
+                player.tags.bad(Path::new(place)),
+                Some("the net cannot be reached")
+            );
+        }
+        player.play(1);
+        assert_eq!(player.list.playing(), Some(1));
+        assert_eq!(player.tags.get(Path::new(ZOO)), None);
+    }
+
+    #[test]
+    fn a_net_that_was_down_is_held_against_no_track() {
+        let places = [ZOO, RICK, LOFI, GONE, "/m/after.mp3"];
+        let mut player = player_of(&places, net::testing::unasked());
+        // As the playlist would have it by now: every track on screen was asked about,
+        // and of none could anything be found out.
+        for place in &places[..4] {
+            player.tags.set_bad(Path::new(place), net::UNREACHED.into());
+        }
+        player.play(0);
+        assert_eq!(player.list.playing(), Some(0), "it was not tried");
+        for lost in 1..LOST_IN_A_ROW {
+            player.deck.audio.pretend_lost(net::UNREACHED);
+            player.lost_track(net::UNREACHED);
+            // The next one is tried in its turn, though the same is said of it.
+            assert_eq!(player.list.playing(), Some(lost));
+        }
+        player.deck.audio.pretend_lost(net::UNREACHED);
+        player.lost_track(net::UNREACHED);
+        assert_eq!(player.list.playing(), None, "it went on asking");
+        // With the net back, the space bar starts where the cursor is, and what comes
+        // after plays in its turn, with nothing to be done about each.
+        player.net = Arc::new(net::testing::answering(site));
+        player.scroll.cursor = 0;
+        player.toggle();
+        assert_eq!(player.list.playing(), Some(0));
+        ask_the_site(&player);
+        player.settle();
+        assert_eq!(loaded(&player), Some("Me at the zoo"));
+        assert!(player.next());
+        assert_eq!(player.list.playing(), Some(1));
+        // Any other reason is one against the track itself, and that one is passed over.
+        player
+            .tags
+            .set_bad(Path::new(LOFI), "this video is unavailable".into());
+        assert!(player.next());
+        assert_eq!(player.list.playing(), Some(3));
+    }
+
+    #[test]
+    fn a_stream_that_gives_no_sound_is_asked_for_anew_before_the_track_is_given_up() {
+        let mut player = player_of(&[ZOO, "/m/b.mp3"], net::testing::answering(site));
+        player.play(0);
+        ask_the_site(&player);
+        player.settle();
+        let zoo = net::address_of(Path::new(ZOO)).unwrap();
+        assert!(player.net.ready(&zoo));
+        // The stream that was at hand gave nothing: it is forgotten, and the track is
+        // started again, as often as that is tried.
+        for again in 1..=TRIES {
+            player.give_up_on_playing();
+            assert_eq!(loaded(&player), Some("Me at the zoo"));
+            assert_eq!(far(&player).again, again);
+            assert!(
+                !player.net.ready(&zoo),
+                "the stream that gave nothing was kept"
+            );
+            assert_eq!(player.tags.bad(Path::new(ZOO)), None);
+            ask_the_site(&player);
+        }
+        player.give_up_on_playing();
+        assert_eq!(loaded(&player), Some("B"));
+        assert_eq!(
+            player.tags.bad(Path::new(ZOO)),
+            Some("its stream gives no sound")
+        );
+        assert_eq!(player.lost, 1);
+    }
+
+    #[test]
+    fn a_stream_that_gives_out_after_a_seek_is_taken_up_at_the_same_place() {
+        let mut player = player_of(&[RICK], net::testing::answering(site));
+        player.play(0);
+        ask_the_site(&player);
+        player.settle();
+        player.deck.seek_to(120.0);
+        assert_eq!(player.deck.began_at, 120.0);
+        player.give_up_on_playing();
+        assert_eq!(loaded(&player), Some("Never Gonna Give You Up"));
+        assert_eq!(player.deck.began_at, 120.0);
+        assert_eq!(far(&player).again, 1);
+    }
+
+    #[test]
+    fn a_track_that_is_cut_off_before_its_end_is_taken_up_where_it_stopped() {
+        let mut player = player_of(&[RICK, "/m/b.mp3"], net::testing::answering(site));
+        player.play(0);
+        ask_the_site(&player);
+        player.settle();
+        // The stream gave out at 1:40 of 3:33.
+        player.deck.clock.seek(100.0);
+        player.ended();
+        assert_eq!(loaded(&player), Some("Never Gonna Give You Up"));
+        assert!(
+            (player.deck.began_at - 100.0).abs() < 0.5,
+            "{}",
+            player.deck.began_at
+        );
+        assert_eq!(far(&player).again, 1);
+        // Once it has played on for a while, the next time counts as the first again.
+        player.heard();
+        assert_eq!(far(&player).again, 1, "it has not played for long yet");
+        player.deck.clock.seek(100.0 + STEADY + 1.0);
+        player.heard();
+        assert_eq!(far(&player).again, 0);
+        // At its end, give or take what the site was out by, it is over.
+        player.deck.clock.seek(213.0 - CUT_SHORT + 1.0);
+        player.ended();
+        assert_eq!(loaded(&player), Some("B"));
+    }
+
+    #[test]
+    fn a_track_that_keeps_being_cut_off_is_given_up_and_the_next_plays() {
+        let mut player = player_of(&[RICK, "/m/b.mp3"], net::testing::answering(site));
+        player.play(0);
+        ask_the_site(&player);
+        player.settle();
+        for _ in 0..TRIES {
+            player.deck.clock.seek(50.0);
+            player.ended();
+            assert_eq!(loaded(&player), Some("Never Gonna Give You Up"));
+        }
+        player.deck.clock.seek(50.0);
+        player.ended();
+        assert_eq!(loaded(&player), Some("B"));
+        // Nothing is held against it: what there was of it played.
+        assert_eq!(player.tags.bad(Path::new(RICK)), None);
+    }
+
+    #[test]
+    fn a_file_that_ends_early_is_over_whatever_its_tags_said() {
+        let mut player = player(&["a", "b"]);
+        read_tags(&mut player);
+        player.play(0);
+        player.deck.clock.seek(10.0);
+        player.ended();
+        assert_eq!(loaded(&player), Some("B"));
+        // And a track whose length is not known yet has nothing to be short of.
+        let mut player = player_of(&[ZOO, "/m/b.mp3"], net::testing::unasked());
+        player.play(0);
+        player.ended();
+        assert_eq!(loaded(&player), Some("B"));
+    }
+
+    #[test]
+    fn what_is_sent_as_it_happens_has_no_other_place_and_is_taken_up_when_it_gives_out() {
+        let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let net = {
+            let over = Arc::clone(&over);
+            net::testing::answering(move |address| {
+                match over.load(std::sync::atomic::Ordering::SeqCst) {
+                    // What is there once it is over: a recording, hours long.
+                    true => Ok(net::testing::track("lofi radio", 40_000)),
+                    false => site(address),
+                }
+            })
+        };
+        let mut player = player_of(&[LOFI, "/m/b.mp3"], net);
+        player.play(0);
+        ask_the_site(&player);
+        player.settle();
+        assert!(far(&player).live);
+        assert_eq!(player.deck.loaded.as_ref().unwrap().duration, None);
+        // The arrows and the mouse on the bar go nowhere in it.
+        player.deck.clock.seek(600.0);
+        player.deck.seek_by(-SEEK_STEP);
+        assert_eq!(player.deck.began_at, 0.0);
+        assert!(player.deck.position() >= 600.0);
+        assert_eq!(player.place_at(10, 100), None);
+
+        // Its stream gives out after some hours: it is asked for anew, and what it is as
+        // well.
+        player.ended();
+        assert_eq!(loaded(&player), Some("lofi radio"));
+        assert!(!far(&player).settled);
+        ask_the_site(&player);
+        player.settle();
+        assert!(far(&player).live && far(&player).settled);
+        // The next time, it is no longer being sent: it is over, and the next file plays.
+        player.heard();
+        player.deck.clock.seek(STEADY + 1.0);
+        player.heard();
+        over.store(true, std::sync::atomic::Ordering::SeqCst);
+        player.ended();
+        assert_eq!(loaded(&player), Some("lofi radio"));
+        ask_the_site(&player);
+        player.settle();
+        assert_eq!(loaded(&player), Some("B"));
+    }
+
+    #[test]
+    fn the_track_that_comes_next_is_asked_about_before_its_turn() {
+        let mut player = player_of(&["/m/a.mp3", ZOO], net::testing::answering(site));
+        player.play(0);
+        let zoo = net::address_of(Path::new(ZOO)).unwrap();
+        assert!(!player.net.ready(&zoo));
+        player.follow();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !player.net.ready(&zoo) {
+            assert!(
+                Instant::now() < deadline,
+                "the next track was never asked about"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        // And what it is called is asked for with the rest of what the playlist wants.
+        assert_eq!(player.tags.asked_next(), Some(Path::new(ZOO)));
+    }
+
+    #[test]
+    fn a_saved_playlist_says_what_its_tracks_on_the_net_are_called() {
+        let scratch = Scratch::new();
+        let mut player = player_at_home(&scratch, &["a"]);
+        player.net = Arc::new(net::testing::answering(site));
+        player.add(vec![PathBuf::from(ZOO), PathBuf::from(RICK)]);
+        player.play(1);
+        ask_the_site(&player);
+        player.settle();
+        player.ask_for_name();
+        type_name(&mut player, "from the net");
+        assert!(player.save_key(Key::Enter));
+        assert_eq!(news(&player), Some("saved from the net: 3 files"));
+        let file = scratch.path().join("data/playlists/from the net.m3u8");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            format!("#EXTM3U\n/m/a.mp3\n#EXTINF:19,Me at the zoo\n{ZOO}\n{RICK}\n")
+        );
+
+        // Opened in another player, the track goes by that name with nobody asked.
+        let mut other = player_at_home(&scratch, &[]);
+        other.net = Arc::new(net::testing::unasked());
+        other.open_picker();
+        assert!(other.picker_key(Key::Enter));
+        assert_eq!(other.list.len(), 3);
+        assert_eq!(other.tags.title(Path::new(ZOO)), "Me at the zoo");
+        assert_eq!(other.tags.duration(Path::new(ZOO)), Some(19.0));
+        assert_eq!(
+            other.tags.title(Path::new(RICK)),
+            "youtube.com/watch?v=dQw4w9WgXcQ"
+        );
     }
 
     #[test]
@@ -3326,6 +4071,57 @@ mod tests {
         // Nothing is left over for the next time round.
         player.scrub_along();
         assert!(is_at(&player, 20.625), "at {}", position(&player));
+    }
+
+    /// The number of the decode that is under way: it goes up with every start of the
+    /// sound.
+    fn starts(player: &Player) -> u64 {
+        player.deck.audio.review_peek().current
+    }
+
+    #[test]
+    fn a_click_on_the_bar_starts_the_sound_once_and_not_once_for_each_way_of_the_button() {
+        let mut player = player(&["a"]);
+        player.play(0);
+        let before = starts(&player);
+        click_at(&mut player, 39, 13);
+        assert_eq!(starts(&player), before + 1);
+        // The button that comes up somewhere else goes there.
+        mouse(&mut player, MouseDid::Down(Button::Left), 20, 13);
+        mouse(&mut player, MouseDid::Up(Button::Left), 60, 13);
+        assert_eq!(starts(&player), before + 3);
+        assert_eq!(player.deck.began_at, 75.625);
+        // And a second click on the same place goes there again.
+        click_at(&mut player, 60, 13);
+        assert_eq!(starts(&player), before + 4);
+    }
+
+    #[test]
+    fn a_track_on_the_net_goes_to_where_the_button_is_let_go_and_nowhere_on_the_way() {
+        let mut player = player_of(&[RICK], net::testing::answering(site));
+        player.play(0);
+        ask_the_site(&player);
+        player.settle();
+        player.toggle();
+        // 213 seconds on a line of eighty columns.
+        mouse(&mut player, MouseDid::Down(Button::Left), 8, 13);
+        let down = player.deck.began_at;
+        assert!((down - 22.63).abs() < 0.01, "at {down}");
+        let before = starts(&player);
+        for x in [9, 20, 40, 60] {
+            mouse(&mut player, MouseDid::Dragged(Button::Left), x, 13);
+            player.scrub.as_mut().expect("held").sought = Instant::now() - SCRUB_PERIOD;
+            player.scrub_along();
+        }
+        assert_eq!(starts(&player), before, "the site was gone to on the way");
+        assert_eq!(player.deck.began_at, down);
+        mouse(&mut player, MouseDid::Up(Button::Left), 60, 13);
+        assert_eq!(starts(&player), before + 1);
+        assert!(
+            (player.deck.began_at - 161.08).abs() < 0.01,
+            "at {}",
+            player.deck.began_at
+        );
     }
 
     #[test]
@@ -4232,7 +5028,7 @@ mod tests {
         let folder = scratch.path().join("data/playlists");
         for name in ["one", "three", "two"] {
             let file = folder.join(format!("{name}.m3u8"));
-            library::write_list(&file, &[PathBuf::from("/m/a.mp3")]).unwrap();
+            library::write_list(&file, &[PathBuf::from("/m/a.mp3")], &|_| None).unwrap();
         }
         player.open_picker();
         let Over::Picker(picker) = &player.over else {
@@ -4537,7 +5333,7 @@ mod tests {
         let scratch = Scratch::new();
         let mut player = player_at_home(&scratch, &["a", "b"]);
         let elsewhere = scratch.path().join("lists/mix.m3u");
-        library::write_list(&elsewhere, player.list.tracks()).unwrap();
+        library::write_list(&elsewhere, player.list.tracks(), &|_| None).unwrap();
         let mix = Saved {
             name: "mix".into(),
             path: elsewhere.clone(),
@@ -4564,8 +5360,13 @@ mod tests {
             paths.map(PathBuf::from).collect()
         };
         let folder = scratch.path().join("data/playlists");
-        library::write_list(&folder.join("mix 10.m3u8"), &files(&["p", "q", "r"])).unwrap();
-        library::write_list(&folder.join("mix 2.m3u8"), &files(&["bad", "k"])).unwrap();
+        library::write_list(
+            &folder.join("mix 10.m3u8"),
+            &files(&["p", "q", "r"]),
+            &|_| None,
+        )
+        .unwrap();
+        library::write_list(&folder.join("mix 2.m3u8"), &files(&["bad", "k"]), &|_| None).unwrap();
 
         // Something is playing, paused, with a filter on.
         player.play(1);
@@ -4608,7 +5409,7 @@ mod tests {
         let scratch = Scratch::new();
         let mut player = player_at_home(&scratch, &["x", "y"]);
         let file = scratch.path().join("data/playlists/gone.m3u8");
-        library::write_list(&file, &[]).unwrap();
+        library::write_list(&file, &[], &|_| None).unwrap();
         player.play(0);
         player.open_picker();
         fs::remove_file(&file).unwrap();
@@ -4635,7 +5436,7 @@ mod tests {
         let scratch = Scratch::new();
         let mut player = player_at_home(&scratch, &["x"]);
         let file = scratch.path().join("data/playlists/empty.m3u8");
-        library::write_list(&file, &[]).unwrap();
+        library::write_list(&file, &[], &|_| None).unwrap();
         player.play(0);
         player.open_picker();
         player.picker_key(Key::Enter);
@@ -5003,7 +5804,9 @@ mod review_fuzz {
             let count = 2 + rng.below(8);
             let tracks: Vec<PathBuf> = (0..count).map(|_| name(&mut rng, &mut names)).collect();
             let tags = Tags::reading_with(Arc::new(made_up), 0);
-            let mut player = Player::new(deck, tags, Places::default(), tracks, None, Vec::new());
+            let net = Arc::new(net::testing::unasked());
+            let places = Places::default();
+            let mut player = Player::new(deck, tags, net, places, tracks, None, Vec::new());
             if rng.below(3) > 0 {
                 for path in player.list.tracks().to_vec() {
                     player.tags.get_now(&path);
@@ -5216,7 +6019,7 @@ mod review_fuzz {
                 self.device();
             }
             match self.player.deck.audio.failure() {
-                Some(Failure::Device(_)) => unreachable!(),
+                Some(Failure::Device(_) | Failure::NotFound(_)) => unreachable!(),
                 Some(Failure::NoSound) => {
                     let peek = self.player.deck.audio.review_peek();
                     let (path, _) = self.asked(peek.current).expect("something was asked for");

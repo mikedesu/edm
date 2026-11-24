@@ -15,6 +15,7 @@ use std::str::Chars;
 use std::thread;
 
 use crate::NAME;
+use crate::net::{self, Kind};
 
 /// How the names of files end that are taken for music when a folder is looked through:
 /// sound in the usual formats, tracker modules, and the music of old games. A file that is
@@ -72,14 +73,22 @@ pub fn is_list(path: &Path) -> bool {
 }
 
 /// What reading a playlist file came to.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct ListRead {
-    /// The files it names, in order, each with its whole path.
+    /// What it names, in order: files, each with its whole path, and tracks on the net,
+    /// each as its address.
     pub files: Vec<PathBuf>,
-    /// How many lines name something that is not a file, such as a station on the net.
-    /// Those are left out.
+    /// How many lines name something that cannot be played, such as a station on the
+    /// net. Those are left out.
     pub left_out: usize,
+    /// What it says of the tracks on the net that it names: what each is called, and how
+    /// long it is in seconds. Of a file it says nothing that the file does not say better.
+    pub known: Vec<Said>,
 }
+
+/// What a playlist says of something it names: its place, what it is called, and how long
+/// it is in seconds, where it says that.
+pub type Said = (PathBuf, String, Option<f64>);
 
 /// Read the playlist file at `path`.
 pub fn read_list(path: &Path) -> io::Result<ListRead> {
@@ -88,21 +97,62 @@ pub fn read_list(path: &Path) -> io::Result<ListRead> {
     Ok(parse_list(&text, whole.parent().unwrap_or(Path::new("/"))))
 }
 
+/// What a line of a playlist says of the one after it, where it says something:
+/// `#EXTINF:` and then the length in whole seconds, a comma, and what it is called. A
+/// length below nought means that it is not known.
+fn said_of_next(line: &[u8]) -> Option<(String, Option<f64>)> {
+    let said = std::str::from_utf8(line.strip_prefix(b"#EXTINF:")?).ok()?;
+    let (length, title) = said.split_once(',')?;
+    // The length may have more after it: `123 tvg-id="x"`.
+    let seconds = length.split_whitespace().next()?.parse::<f64>().ok();
+    let title = title.trim();
+    (!title.is_empty()).then(|| {
+        let duration = seconds.filter(|seconds| seconds.is_finite() && *seconds > 0.0);
+        (title.to_string(), duration)
+    })
+}
+
 /// Read the text of a playlist that lies in `folder`: a path to a line, where a path that
 /// does not start at the root starts at the folder of the playlist. Empty lines and lines
-/// that start with `#` say nothing about files.
+/// that start with `#` say nothing about files. A line may be the address of a track on
+/// the net, and then the line before it may say what the track is called.
 fn parse_list(text: &[u8], folder: &Path) -> ListRead {
     let mut read = ListRead::default();
     // Some programs put a mark at the very start of a file to say that it is UTF-8.
     let text = text.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(text);
+    let mut said = None;
     for line in text.split(|&byte| byte == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.is_empty() || line.starts_with(b"#") {
+        if line.is_empty() {
             continue;
         }
-        // A line like `http://…` is an address, and no path however it is read. Some
+        if line.starts_with(b"#") {
+            said = said_of_next(line).or(said);
+            continue;
+        }
+        let said = said.take();
+        let written = std::str::from_utf8(line).ok();
+        // A track on the net, at a site that is known. A playlist of a site is not gone
+        // into from here: what it names would have to be fetched before this one could
+        // be shown.
+        match written.and_then(net::address) {
+            Some(Ok(address)) if address.kind == Kind::Track && address.trouble().is_none() => {
+                let place = address.as_path();
+                if let Some((title, duration)) = said {
+                    read.known.push((place.clone(), title, duration));
+                }
+                read.files.push(place);
+                continue;
+            }
+            Some(_) => {
+                read.left_out += 1;
+                continue;
+            }
+            None => {}
+        }
+        // A line like `rtsp://…` is an address, and no path however it is read. Some
         // programs write a file that way too, as `file:///…`, and that one is a path.
-        match std::str::from_utf8(line).ok().and_then(address) {
+        match written.and_then(address) {
             Some(Address::File(path)) => read.files.push(path),
             Some(Address::Other(_)) => read.left_out += 1,
             None => read.files.push(folder.join(OsStr::from_bytes(line))),
@@ -111,9 +161,15 @@ fn parse_list(text: &[u8], folder: &Path) -> ListRead {
     read
 }
 
+/// What is known of a file or a track when a playlist is written: what it is called, and
+/// how long it is. `None` where nothing is known.
+pub type Titles<'a> = dyn Fn(&Path) -> Option<(String, Option<f64>)> + 'a;
+
 /// The text of a playlist of `files`, and how many of them had to be left out: a path with
-/// a line break in it cannot be written a path to a line.
-fn list_text(files: &[PathBuf]) -> (Vec<u8>, usize) {
+/// a line break in it cannot be written a path to a line. Before a track on the net goes
+/// what `titles` knows of it, in the way other players write that too: without it, the
+/// playlist would be a row of addresses to whoever reads it, this program included.
+fn list_text(files: &[PathBuf], titles: &Titles) -> (Vec<u8>, usize) {
     let mut text = format!("{LIST_HEADER}\n").into_bytes();
     let mut left_out = 0;
     for file in files {
@@ -121,6 +177,17 @@ fn list_text(files: &[PathBuf]) -> (Vec<u8>, usize) {
         if path.contains(&b'\n') || path.contains(&b'\r') {
             left_out += 1;
             continue;
+        }
+        if net::is_address(file)
+            && let Some((title, duration)) = titles(file)
+        {
+            // One line, whatever the site put into the title.
+            let title: String = title
+                .chars()
+                .map(|letter| if letter.is_control() { ' ' } else { letter })
+                .collect();
+            let seconds = duration.map_or(-1, |duration| duration.round() as i64);
+            text.extend(format!("#EXTINF:{seconds},{}\n", title.trim()).bytes());
         }
         text.extend_from_slice(path);
         text.push(b'\n');
@@ -131,8 +198,8 @@ fn list_text(files: &[PathBuf]) -> (Vec<u8>, usize) {
 /// Write a playlist of `files` to `path`, in place of what is there. Returns how many of
 /// the files had to be left out. The new file is written whole beside the old one and then
 /// takes its name, so that a failure half way leaves the old one as it was.
-pub fn write_list(path: &Path, files: &[PathBuf]) -> io::Result<usize> {
-    let (text, left_out) = list_text(files);
+pub fn write_list(path: &Path, files: &[PathBuf], titles: &Titles) -> io::Result<usize> {
+    let (text, left_out) = list_text(files, titles);
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
@@ -375,12 +442,24 @@ pub enum Named {
     List(PathBuf),
     /// A file that is there and may be read. Whether it is media is still to be seen.
     File(PathBuf),
+    /// A track on the net, or a list of them, at a site that is played from.
+    Net(net::Address),
 }
 
 /// Tell what `named` stands for, as it was typed on the command line. A path comes out
 /// whole, from the root down. What is turned away comes back as the reason why: an address,
 /// and what is not there, may not be read, or is no file.
 pub fn tell(named: &Path) -> Result<Named, String> {
+    match named.to_str().and_then(net::address) {
+        Some(Ok(address)) => {
+            return match address.trouble() {
+                Some(trouble) => Err(trouble),
+                None => Ok(Named::Net(address)),
+            };
+        }
+        Some(Err(reason)) => return Err(reason),
+        None => {}
+    }
     let path = match named.to_str().map(address) {
         Some(Some(Address::File(path))) => path,
         Some(Some(Address::Other(kind))) => return Err(address_trouble(kind)),
@@ -461,11 +540,12 @@ fn unescaped(text: &str) -> Vec<u8> {
     out
 }
 
-/// Why an address of this kind is turned away.
+/// Why an address of this kind is turned away. One of the web never gets this far: it is
+/// read before this, as an address of a site that is known or of one that is not.
 fn address_trouble(kind: &str) -> String {
     match kind.to_ascii_lowercase().as_str() {
         "file" => "it names a file on another machine".into(),
-        _ => format!("it is an address, and {NAME} plays files"),
+        kind => format!("{NAME} opens no address that begins with {kind}://"),
     }
 }
 
@@ -474,13 +554,16 @@ fn address_trouble(kind: &str) -> String {
 pub type Judge<'a> = dyn Fn(&Path) -> Option<String> + Sync + 'a;
 
 /// What the things that were named came to.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Gathered {
-    /// The files to play, in order, each with its whole path.
+    /// What there is to play, in order: files, each with its whole path, and tracks on
+    /// the net, each as its address.
     pub tracks: Vec<PathBuf>,
     /// What there is to say about finding them: what was turned away and why, and what
     /// could not be read.
     pub said: Vec<String>,
+    /// What the playlists among the things named say of the tracks on the net in them.
+    pub known: Vec<Said>,
 }
 
 /// One of the things named, as far as a look at the disk tells what it comes to.
@@ -514,9 +597,16 @@ pub fn expand(named: &[PathBuf], judge: &Judge<'_>) -> Gathered {
             Ok(Named::List(path)) => match read_list(&path) {
                 Ok(read) => {
                     gathered.said.extend(left_out_note(read.left_out));
+                    gathered.known.extend(read.known);
                     Part::Tracks(read.files)
                 }
                 Err(e) => Part::Refused(format!("{shown} could not be read: {e}")),
+            },
+            Ok(Named::Net(address)) => match address.kind {
+                Kind::Track => Part::Tracks(vec![address.as_path()]),
+                Kind::List => {
+                    Part::Refused(format!("{shown}: a playlist of YouTube cannot be read yet"))
+                }
             },
             Ok(Named::Folder(path)) => {
                 let found = music_under(&path);
@@ -596,8 +686,10 @@ fn look_into(files: &[&Path], judge: &Judge<'_>) -> Vec<Option<String>> {
 pub fn left_out_note(left_out: usize) -> Option<String> {
     match left_out {
         0 => None,
-        1 => Some("1 line that names no file was left out".into()),
-        lines => Some(format!("{lines} lines that name no file were left out")),
+        1 => Some("1 line that names nothing to play was left out".into()),
+        lines => Some(format!(
+            "{lines} lines that name nothing to play were left out"
+        )),
     }
 }
 
@@ -963,6 +1055,11 @@ mod tests {
         None
     }
 
+    /// Nothing is known of what anything is called.
+    fn untitled(_: &Path) -> Option<(String, Option<f64>)> {
+        None
+    }
+
     /// A look into a file that goes by its name: one with `sound` in it has sound.
     fn sound_by_name(path: &Path) -> Option<String> {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -1043,7 +1140,8 @@ mod tests {
             [
                 format!("{}: there is no such file", missing.display()),
                 format!("{}: it is empty", empty.display()),
-                "https://radio.example/stream.mp3: it is an address, and edm plays files"
+                "https://radio.example/stream.mp3: edm plays from YouTube, and from nowhere \
+                 else on the net"
                     .to_string(),
                 "/dev/null: it is a device, and no file".to_string(),
             ]
@@ -1180,14 +1278,83 @@ mod tests {
         let spaced = scratch.written("album/two words.mp3");
         let address = format!("file://{}", spaced.display()).replace(' ', "%20");
         assert_eq!(tell(Path::new(&address)), Ok(Named::File(spaced)));
-        // Any other address is no file.
-        assert_eq!(
-            tell(Path::new("https://example.com/song.mp3")),
-            Err("it is an address, and edm plays files".into())
-        );
         assert_eq!(
             tell(Path::new("file://elsewhere/music/song.mp3")),
             Err("it names a file on another machine".into())
+        );
+    }
+
+    #[test]
+    fn an_address_that_is_named_is_told_for_what_it_leads_to() {
+        // A video of YouTube, however its address is written.
+        let video = net::address("https://www.youtube.com/watch?v=jNQXAC9IVRw")
+            .unwrap()
+            .unwrap();
+        for written in [
+            "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+            "https://youtu.be/jNQXAC9IVRw?si=abc",
+            "youtu.be/jNQXAC9IVRw",
+        ] {
+            assert_eq!(
+                tell(Path::new(written)),
+                Ok(Named::Net(video.clone())),
+                "{written}"
+            );
+        }
+        // What is known and cannot be played, and what is not known, each says so.
+        for (written, why) in [
+            (
+                "spotify:track:4cOdK2wGLETKBW3PvgPWqT",
+                "edm cannot play from Spotify yet",
+            ),
+            (
+                "https://open.spotify.com/album/1DFixLWuPkv3KT3TnV35m3",
+                "edm cannot play from Spotify yet",
+            ),
+            (
+                "https://www.youtube.com/@jawed",
+                "it names neither a video nor a playlist of YouTube",
+            ),
+            (
+                "https://example.com/song.mp3",
+                "edm plays from YouTube, and from nowhere else on the net",
+            ),
+            (
+                "rtsp://camera.example/1",
+                "edm opens no address that begins with rtsp://",
+            ),
+            (
+                "FTP://example.com/a.mp3",
+                "edm opens no address that begins with ftp://",
+            ),
+        ] {
+            assert_eq!(tell(Path::new(written)), Err(why.to_string()), "{written}");
+        }
+    }
+
+    #[test]
+    fn a_track_on_the_net_that_is_named_goes_into_the_playlist_as_its_address() {
+        let scratch = Scratch::new();
+        let song = scratch.written("song.mp3");
+        let never = |path: &Path| -> Option<String> { panic!("{} was read", path.display()) };
+        let named = [
+            PathBuf::from("https://youtu.be/jNQXAC9IVRw?t=3"),
+            song.clone(),
+            PathBuf::from("spotify:track:4cOdK2wGLETKBW3PvgPWqT"),
+            PathBuf::from("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ"),
+        ];
+        let gathered = expand(&named, &never);
+        assert_eq!(
+            gathered.tracks,
+            [
+                PathBuf::from("https://www.youtube.com/watch?v=jNQXAC9IVRw"),
+                song,
+                PathBuf::from("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            ]
+        );
+        assert_eq!(
+            gathered.said,
+            ["spotify:track:4cOdK2wGLETKBW3PvgPWqT: edm cannot play from Spotify yet"]
         );
     }
 
@@ -1369,10 +1536,143 @@ mod tests {
             ]
         );
         assert_eq!(read.left_out, 2);
+        assert_eq!(read.known, []);
         assert_eq!(parse_list(b"", Path::new("/lists")), ListRead::default());
         assert_eq!(
             parse_list(b"\n\r\n#EXTM3U\n", Path::new("/lists")),
             ListRead::default()
+        );
+    }
+
+    #[test]
+    fn a_playlist_holds_tracks_on_the_net_with_what_they_are_called() {
+        let text = "#EXTM3U\n\
+                    #EXTINF:19,Me at the zoo\n\
+                    https://www.youtube.com/watch?v=jNQXAC9IVRw\n\
+                    #EXTINF:246,The Prodigy - Voodoo People\n\
+                    /music/104 Voodoo People.flac\n\
+                    https://youtu.be/dQw4w9WgXcQ?si=abc\n\
+                    #EXTINF:-1 tvg-id=\"x\",A stream, with a comma\n\
+                    # a remark between the two\n\
+                    \n\
+                    https://www.youtube.com/watch?v=rFZHOHl-L8A\n\
+                    #EXTINF:5,Said of a playlist\n\
+                    https://www.youtube.com/playlist?list=PLOtNYlNIGer0jmWpFtTWqMkfP56iuZg1w\n\
+                    #EXTINF:5,Said of Spotify\n\
+                    spotify:track:4cOdK2wGLETKBW3PvgPWqT\n\
+                    https://www.youtube.com/watch?v=aaaaaaaaaaa\n\
+                    https://www.youtube.com/@jawed\n\
+                    https://example.com/radio.mp3\n";
+        let read = parse_list(text.as_bytes(), Path::new("/lists"));
+        let zoo = PathBuf::from("https://www.youtube.com/watch?v=jNQXAC9IVRw");
+        let live = PathBuf::from("https://www.youtube.com/watch?v=rFZHOHl-L8A");
+        assert_eq!(
+            read.files,
+            [
+                zoo.clone(),
+                PathBuf::from("/music/104 Voodoo People.flac"),
+                // Written the one way, however it was written in the file.
+                PathBuf::from("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+                live.clone(),
+                PathBuf::from("https://www.youtube.com/watch?v=aaaaaaaaaaa"),
+            ]
+        );
+        // What is said of a file is not kept: the file says it better. What is said of
+        // something that is left out is not said of what comes after it.
+        assert_eq!(
+            read.known,
+            [
+                (zoo, "Me at the zoo".to_string(), Some(19.0)),
+                (live, "A stream, with a comma".to_string(), None),
+            ]
+        );
+        // A playlist of the site, Spotify, a page that is nothing to play, another site.
+        assert_eq!(read.left_out, 4);
+    }
+
+    #[test]
+    fn what_a_line_says_of_the_next_is_read_and_anything_else_is_a_remark() {
+        assert_eq!(
+            said_of_next(b"#EXTINF:246,The Prodigy - Voodoo People"),
+            Some(("The Prodigy - Voodoo People".into(), Some(246.0)))
+        );
+        assert_eq!(
+            said_of_next(b"#EXTINF:-1,  no length  "),
+            Some(("no length".into(), None))
+        );
+        assert_eq!(
+            said_of_next(b"#EXTINF:0,nought"),
+            Some(("nought".into(), None))
+        );
+        assert_eq!(
+            said_of_next(b"#EXTINF:12.5 group=\"a\",with more"),
+            Some(("with more".into(), Some(12.5)))
+        );
+        assert_eq!(
+            said_of_next(b"#EXTINF:soon,odd length"),
+            Some(("odd length".into(), None))
+        );
+        for remark in [
+            &b"#EXTM3U"[..],
+            b"# a remark",
+            b"#EXTINF:246",
+            b"#EXTINF:246,",
+            b"#EXTINF:246,   ",
+            b"#EXTINF:,title",
+            b"#EXTINF:\xff,title",
+            b"EXTINF:1,no hash",
+        ] {
+            assert_eq!(
+                said_of_next(remark),
+                None,
+                "{}",
+                String::from_utf8_lossy(remark)
+            );
+        }
+    }
+
+    #[test]
+    fn a_track_on_the_net_is_written_with_what_it_is_called() {
+        let files = [
+            PathBuf::from("/m/a.mp3"),
+            PathBuf::from("https://www.youtube.com/watch?v=jNQXAC9IVRw"),
+            PathBuf::from("https://www.youtube.com/watch?v=rFZHOHl-L8A"),
+            PathBuf::from("https://www.youtube.com/watch?v=aaaaaaaaaaa"),
+        ];
+        let titles = |path: &Path| match path.to_str()? {
+            "/m/a.mp3" => Some(("A file".to_string(), Some(100.0))),
+            zoo if zoo.ends_with("jNQXAC9IVRw") => Some(("Me at the zoo".to_string(), Some(19.4))),
+            live if live.ends_with("rFZHOHl-L8A") => {
+                Some(("lofi radio\nwith a line break".to_string(), None))
+            }
+            _ => None,
+        };
+        let (text, left_out) = list_text(&files, &titles);
+        assert_eq!(left_out, 0);
+        assert_eq!(
+            String::from_utf8(text.clone()).unwrap(),
+            "#EXTM3U\n\
+             /m/a.mp3\n\
+             #EXTINF:19,Me at the zoo\n\
+             https://www.youtube.com/watch?v=jNQXAC9IVRw\n\
+             #EXTINF:-1,lofi radio with a line break\n\
+             https://www.youtube.com/watch?v=rFZHOHl-L8A\n\
+             https://www.youtube.com/watch?v=aaaaaaaaaaa\n"
+        );
+        // And it reads back as it was written.
+        let read = parse_list(&text, Path::new("/lists"));
+        assert_eq!(read.files, files);
+        assert_eq!(read.left_out, 0);
+        assert_eq!(
+            read.known,
+            [
+                (files[1].clone(), "Me at the zoo".to_string(), Some(19.0)),
+                (
+                    files[2].clone(),
+                    "lofi radio with a line break".to_string(),
+                    None
+                ),
+            ]
         );
     }
 
@@ -1387,7 +1687,7 @@ mod tests {
             b"/music/caf\xE9.mp3",
             "the name was changed on the way in"
         );
-        let (written, left_out) = list_text(&read.files);
+        let (written, left_out) = list_text(&read.files, &untitled);
         assert_eq!(written, b"#EXTM3U\n/music/caf\xE9.mp3\n");
         assert_eq!(left_out, 0);
     }
@@ -1399,10 +1699,10 @@ mod tests {
             PathBuf::from("/m/two\nlines.mp3"),
             PathBuf::from("/m/b.mp3"),
         ];
-        let (text, left_out) = list_text(&files);
+        let (text, left_out) = list_text(&files, &untitled);
         assert_eq!(text, b"#EXTM3U\n/m/a.mp3\n/m/b.mp3\n");
         assert_eq!(left_out, 1);
-        assert_eq!(list_text(&[]), (b"#EXTM3U\n".to_vec(), 0));
+        assert_eq!(list_text(&[], &untitled), (b"#EXTM3U\n".to_vec(), 0));
     }
 
     #[test]
@@ -1415,13 +1715,13 @@ mod tests {
             PathBuf::from("/music/a song.mp3"),
             PathBuf::from("/music/ spaces at both ends .ogg"),
         ];
-        assert_eq!(write_list(&list, &files).unwrap(), 0);
+        assert_eq!(write_list(&list, &files, &untitled).unwrap(), 0);
         let read = read_list(&list).unwrap();
         assert_eq!(read.files, files);
         assert_eq!(read.left_out, 0);
 
         // Written again, the new one takes the place of the old, and nothing else is left.
-        assert_eq!(write_list(&list, &files[..1]).unwrap(), 0);
+        assert_eq!(write_list(&list, &files[..1], &untitled).unwrap(), 0);
         assert_eq!(read_list(&list).unwrap().files, files[..1]);
         let folder = fs::read_dir(list.parent().unwrap()).unwrap();
         let left: Vec<_> = folder.map(|entry| entry.unwrap().file_name()).collect();
@@ -1433,7 +1733,7 @@ mod tests {
         let scratch = Scratch::new();
         // A folder where the file should go: nothing can take its name.
         let list = scratch.folder("lists/chill.m3u8");
-        assert!(write_list(&list, &[PathBuf::from("/m/a.mp3")]).is_err());
+        assert!(write_list(&list, &[PathBuf::from("/m/a.mp3")], &untitled).is_err());
         assert!(list.is_dir());
         let folder = fs::read_dir(scratch.path().join("lists")).unwrap();
         assert_eq!(folder.count(), 1, "a half-written file was left behind");
@@ -1488,7 +1788,7 @@ mod tests {
             Some(scratch.path().join("data/edm/playlists/chill.m3u8"))
         );
         for name in ["mix 10", "mix 2", "Chill", "old"] {
-            write_list(&places.list_file(name).unwrap(), &[]).unwrap();
+            write_list(&places.list_file(name).unwrap(), &[], &untitled).unwrap();
         }
         let folder = places.playlists.clone().unwrap();
         fs::rename(folder.join("old.m3u8"), folder.join("old.m3u")).unwrap();
@@ -1526,13 +1826,13 @@ mod tests {
             gathered.said,
             [
                 format!("{}: there is no such file", gone.display()),
-                "1 line that names no file was left out".to_string(),
+                "1 line that names nothing to play was left out".to_string(),
             ]
         );
         assert_eq!(left_out_note(0), None);
         assert_eq!(
             left_out_note(3).as_deref(),
-            Some("3 lines that name no file were left out")
+            Some("3 lines that name nothing to play were left out")
         );
     }
 

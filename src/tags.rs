@@ -3,6 +3,10 @@
 //! Reading the tags of a file takes `ffprobe` some hundredths of a second, and a playlist can
 //! hold thousands of files. So they are read on threads of their own, the files on screen
 //! first, and a file goes by its name until its tags are in.
+//!
+//! A track on the net has no tags to read. What it is called and how long it is has to be
+//! asked of the site it is at, which takes seconds for each. So only those on screen are
+//! asked about, and the one that plays next: a list of them can be hundreds long.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -13,6 +17,7 @@ use std::thread;
 
 use crate::library;
 use crate::media;
+use crate::net::{self, Net};
 
 /// Threads that read tags. Two get through a long playlist in half the time of one, and leave
 /// the rest of the machine to the sound and the picture.
@@ -77,9 +82,10 @@ pub struct Tags {
 }
 
 impl Tags {
-    /// Start the readers. They stop when this value is dropped.
-    pub fn new() -> Self {
-        Self::reading_with(Arc::new(read), READERS)
+    /// Start the readers. They stop when this value is dropped. What is on the net is
+    /// asked of `net`.
+    pub fn new(net: Arc<Net>) -> Self {
+        Self::reading_with(Arc::new(move |path| read(&net, path)), READERS)
     }
 
     /// Start `readers` threads that read files with `read`.
@@ -119,6 +125,30 @@ impl Tags {
         self.known.insert(path.to_path_buf(), Tag::Bad(reason));
     }
 
+    /// Note what `path` turned out to be when it was played, whatever was known of it.
+    pub fn set(&mut self, path: &Path, tag: Tag) {
+        self.known.insert(path.to_path_buf(), tag);
+    }
+
+    /// Note what a list said of `path` when it named it, until more is known: nothing is
+    /// read or asked while this stands.
+    pub fn seed(&mut self, path: &Path, tag: Tag) {
+        self.known.entry(path.to_path_buf()).or_insert(tag);
+    }
+
+    /// Forget what is known of `path`, so that it is read anew the next time it is wanted.
+    pub fn forget(&mut self, path: &Path) {
+        if self.known.remove(path).is_none() {
+            return;
+        }
+        self.queue.lock().begun.remove(path);
+        // What was asked for last is to be asked for again, if this was it.
+        self.on_screen.clear();
+        if self.coming.as_deref() == Some(path) {
+            self.coming = None;
+        }
+    }
+
     /// What the file is called on screen: its title once its tags are read and if it has one,
     /// else its name without the folder and the extension.
     pub fn title<'a>(&'a self, path: &'a Path) -> Cow<'a, str> {
@@ -126,7 +156,7 @@ impl Tags {
             Some(Tag::Sound {
                 title: Some(title), ..
             }) => Cow::Borrowed(title),
-            _ => stem(path),
+            _ => name(path),
         }
     }
 
@@ -146,11 +176,12 @@ impl Tags {
         }
     }
 
-    /// Have these files read some time, after those asked for before.
+    /// Have these files read some time, after those asked for before. What is on the net
+    /// is left out: it is asked about when it comes on screen, or is about to play.
     pub fn want<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>) {
         let unread: Vec<PathBuf> = paths
             .into_iter()
-            .filter(|path| !self.known.contains_key(*path))
+            .filter(|path| !self.known.contains_key(*path) && !net::is_address(path))
             .map(Path::to_path_buf)
             .collect();
         if unread.is_empty() {
@@ -252,8 +283,21 @@ fn work(queue: &Queue, answers: &Sender<(PathBuf, Tag)>, read: &dyn Fn(&Path) ->
     }
 }
 
-/// Read the tags of the file at `path`, and tell whether it can be played at all.
-fn read(path: &Path) -> Tag {
+/// Read the tags of the file at `path`, and tell whether it can be played at all. For a
+/// track on the net, `net` is asked what it is.
+fn read(net: &Net, path: &Path) -> Tag {
+    if net::is_address(path) {
+        let asked = net::address_of(path)
+            .ok_or_else(|| "it is no address of anything to play".to_string())
+            .and_then(|address| net.facts(&address));
+        return match asked {
+            Ok(facts) => Tag::Sound {
+                title: facts.title,
+                duration: facts.duration,
+            },
+            Err(reason) => Tag::Bad(reason),
+        };
+    }
     // A file that is not there is found out without starting a program to look for it: an
     // old playlist can name hundreds. And what is no file is never handed to one: a pipe
     // would keep it waiting for good.
@@ -269,6 +313,16 @@ fn read(path: &Path) -> Tag {
             },
         },
         Err(e) => Tag::Bad(e.to_string()),
+    }
+}
+
+/// What a file is called while its title is not known: its name without the folder and
+/// the extension. A track on the net goes by its address, without the part that every
+/// address has.
+pub fn name(path: &Path) -> Cow<'_, str> {
+    match net::address_of(path) {
+        Some(address) => Cow::Owned(address.short().to_string()),
+        None => stem(path),
     }
 }
 
@@ -449,11 +503,132 @@ mod tests {
 
     #[test]
     fn a_file_that_is_not_there_is_bad_without_asking_ffprobe() {
+        let net = net::testing::unasked();
         assert_eq!(
-            read(Path::new("/nonexistent/edm/no-such-file.mp3")),
+            read(&net, Path::new("/nonexistent/edm/no-such-file.mp3")),
             Tag::Bad("there is no such file".into())
         );
-        assert_eq!(read(Path::new("/")), Tag::Bad("it is a folder".into()));
+        assert_eq!(
+            read(&net, Path::new("/")),
+            Tag::Bad("it is a folder".into())
+        );
+    }
+
+    #[test]
+    fn a_track_on_the_net_is_what_the_site_says_it_is() {
+        let net = net::testing::answering(|address| match address {
+            a if a.ends_with("v=jNQXAC9IVRw") => Ok(net::testing::track("Me at the zoo", 19)),
+            _ => Err("ERROR: [youtube] aaaaaaaaaaa: This video is unavailable".into()),
+        });
+        assert_eq!(
+            read(
+                &net,
+                Path::new("https://www.youtube.com/watch?v=jNQXAC9IVRw")
+            ),
+            Tag::Sound {
+                title: Some("Me at the zoo".into()),
+                duration: Some(19.0)
+            }
+        );
+        assert_eq!(
+            read(
+                &net,
+                Path::new("https://www.youtube.com/watch?v=aaaaaaaaaaa")
+            ),
+            Tag::Bad("this video is unavailable".into())
+        );
+        // An address that is in a playlist and names nothing: nobody is asked about it.
+        assert_eq!(
+            read(&net, Path::new("https://www.youtube.com/feed/library")),
+            Tag::Bad("it is no address of anything to play".into())
+        );
+    }
+
+    #[test]
+    fn a_track_on_the_net_is_asked_about_only_when_it_is_on_screen_or_next() {
+        let mut tags = Tags::reading_with(Arc::new(made_up), 1);
+        let far = [
+            PathBuf::from("https://www.youtube.com/watch?v=aaaaaaaaaaa"),
+            PathBuf::from("https://www.youtube.com/watch?v=bbbbbbbbbbb"),
+            PathBuf::from("https://www.youtube.com/watch?v=ccccccccccc"),
+        ];
+        let near = PathBuf::from("/m/near.mp3");
+        tags.want(far.iter().map(PathBuf::as_path).chain([near.as_path()]));
+        collect_until(&mut tags, |tags| tags.get(&near).is_some());
+        for far in &far {
+            assert_eq!(tags.get(far), None, "{} was asked about", far.display());
+        }
+        tags.want_first([far[0].as_path()]);
+        tags.want_next(&far[1]);
+        collect_until(&mut tags, |tags| {
+            tags.get(&far[0]).is_some() && tags.get(&far[1]).is_some()
+        });
+        assert_eq!(tags.get(&far[2]), None);
+        // While its title is not known, it goes by its address.
+        assert_eq!(tags.title(&far[2]), "youtube.com/watch?v=ccccccccccc");
+    }
+
+    #[test]
+    fn what_a_list_said_of_a_track_stands_until_more_is_known() {
+        let mut tags = Tags::reading_with(Arc::new(made_up), 1);
+        let far = Path::new("https://www.youtube.com/watch?v=aaaaaaaaaaa");
+        let said = Tag::Sound {
+            title: Some("Said by the list".into()),
+            duration: Some(204.0),
+        };
+        tags.seed(far, said.clone());
+        assert_eq!(tags.get(far), Some(&said));
+        assert_eq!(tags.title(far), "Said by the list");
+        // Nothing is asked while that stands, and what is known is not said over.
+        tags.want_first([far]);
+        tags.want_next(far);
+        tags.seed(far, Tag::Bad("another list".into()));
+        tags.want([Path::new("/m/after.mp3")]);
+        collect_until(&mut tags, |tags| {
+            tags.get(Path::new("/m/after.mp3")).is_some()
+        });
+        assert_eq!(tags.get(far), Some(&said));
+        // What playing it showed takes its place.
+        let played = Tag::Sound {
+            title: Some("Said by the site".into()),
+            duration: None,
+        };
+        tags.set(far, played.clone());
+        assert_eq!(tags.get(far), Some(&played));
+    }
+
+    #[test]
+    fn what_is_forgotten_is_read_anew_when_it_is_wanted() {
+        let reads = Arc::new(Mutex::new(0));
+        let read: Read = {
+            let reads = Arc::clone(&reads);
+            Arc::new(move |path: &Path| {
+                *reads.lock().unwrap() += 1;
+                made_up(path)
+            })
+        };
+        let mut tags = Tags::reading_with(read, 1);
+        let song = path("song");
+        tags.want_first([song.as_path()]);
+        tags.want_next(&song);
+        collect_until(&mut tags, |tags| tags.get(&song).is_some());
+        assert_eq!(*reads.lock().unwrap(), 1);
+        tags.set_bad(&song, "it would not play".into());
+
+        tags.forget(&song);
+        assert_eq!(tags.get(&song), None);
+        // Asked for in each of the three ways, it is read once more.
+        tags.want_next(&song);
+        collect_until(&mut tags, |tags| tags.get(&song).is_some());
+        assert_eq!(tags.bad(&song), None);
+        assert_eq!(*reads.lock().unwrap(), 2);
+        tags.forget(&song);
+        tags.want_first([song.as_path()]);
+        collect_until(&mut tags, |tags| tags.get(&song).is_some());
+        assert_eq!(*reads.lock().unwrap(), 3);
+        // Forgetting what was never known changes nothing.
+        tags.forget(Path::new("/m/never.mp3"));
+        assert_eq!(*reads.lock().unwrap(), 3);
     }
 
     #[test]

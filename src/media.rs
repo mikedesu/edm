@@ -1,6 +1,7 @@
 //! Media input: stream facts from `ffprobe`, raw frames and samples from `ffmpeg` child
 //! processes.
 
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
@@ -479,7 +480,7 @@ pub fn read_picture(path: &Path, stream: Option<u32>, side: u32) -> Result<Pictu
         "scale=w='min({side},iw)':h='min({side},ih)'\
          :force_original_aspect_ratio=decrease:flags=area"
     );
-    let mut command = ffmpeg_reading(path, 0.0);
+    let mut command = ffmpeg_reading(&Input::file(path), 0.0);
     command.args(["-map", &map, "-frames:v", "1", "-an", "-sn", "-vf", &filter]);
     // The plainest form ffmpeg can write a picture in says how big it is, and then gives
     // the pixels as they are.
@@ -555,7 +556,7 @@ impl VideoPipe {
             "fps={}/{},scale={width}:{height}:flags=bicubic,setsar=1",
             rate.num, rate.den
         );
-        let mut command = ffmpeg_reading(path, start);
+        let mut command = ffmpeg_reading(&Input::file(path), start);
         command.args(["-map", "0:v:0", "-an", "-sn", "-vf", &filter]);
         command.args(["-pix_fmt", "rgba", "-f", "rawvideo", "-"]);
         let (child, frames) = spawn_piped(command)?;
@@ -582,6 +583,95 @@ impl Drop for VideoPipe {
     }
 }
 
+/// Something for `ffmpeg` to read: a file on disk, or a stream on the net.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Input {
+    from: OsString,
+    /// What to say when asking for a stream on the net: names, and what goes with each.
+    /// A file has none.
+    headers: Vec<(String, String)>,
+    far: bool,
+}
+
+/// How long `ffmpeg` waits for a stream on the net to give more before it takes the
+/// connection for dead, in millionths of a second, and the longest it waits before it tries
+/// to connect again, in seconds.
+const STREAM_WAIT: &str = "20000000";
+const RECONNECT_WAIT: &str = "10";
+
+impl Input {
+    /// The file at `path`. The path has to be whole, from the root down: `ffmpeg` reads
+    /// some names that are not as options, and some as addresses in a notation of its own.
+    pub fn file(path: &Path) -> Self {
+        Self {
+            from: path.as_os_str().to_os_string(),
+            headers: Vec::new(),
+            far: false,
+        }
+    }
+
+    /// The stream at the address `url`, asked for with `headers`. `None` unless `url` is
+    /// an address of the web and nothing else: it comes from the net by way of another
+    /// program, and `ffmpeg` would read a file or run a filter as readily if it were
+    /// handed the name of one. A header that could not be sent as one line is left out.
+    pub fn stream(url: &str, headers: &[(String, String)]) -> Option<Self> {
+        let web = url.starts_with("https://") || url.starts_with("http://");
+        let plain = |text: &str| !text.chars().any(|letter| letter.is_control());
+        if !web || !plain(url) || url.contains(char::is_whitespace) {
+            return None;
+        }
+        let sendable = |(name, value): &&(String, String)| {
+            let named = !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+            named && plain(value)
+        };
+        Some(Self {
+            from: url.into(),
+            headers: headers.iter().filter(sendable).cloned().collect(),
+            far: true,
+        })
+    }
+
+    /// The options that go before `-i` when `ffmpeg` or `ffprobe` reads this.
+    fn options(&self) -> Vec<OsString> {
+        if !self.far {
+            return Vec::new();
+        }
+        let mut options: Vec<OsString> = Vec::new();
+        let mut rest = String::new();
+        for (name, value) in &self.headers {
+            if name.eq_ignore_ascii_case("user-agent") {
+                options.extend(["-user_agent".into(), value.into()]);
+            } else {
+                rest += &format!("{name}: {value}\r\n");
+            }
+        }
+        if !rest.is_empty() {
+            options.extend(["-headers".into(), rest.into()]);
+        }
+        // A connection that drops in the middle of a long stream is made again from
+        // where it stood, and one that goes quiet for good is given up, where ffmpeg
+        // would otherwise wait on it for ever.
+        let steady = [
+            ("-reconnect", "1"),
+            ("-reconnect_streamed", "1"),
+            ("-reconnect_on_network_error", "1"),
+            ("-reconnect_delay_max", RECONNECT_WAIT),
+            ("-rw_timeout", STREAM_WAIT),
+        ];
+        for (option, value) in steady {
+            options.extend([option.into(), value.into()]);
+        }
+        options
+    }
+
+    fn from(&self) -> &OsStr {
+        &self.from
+    }
+}
+
 /// An `ffmpeg` process that decodes the first audio stream of a file to raw samples:
 /// interleaved stereo, 32-bit little-endian floats.
 pub struct PcmPipe {
@@ -590,9 +680,9 @@ pub struct PcmPipe {
 }
 
 impl PcmPipe {
-    /// Decode the sound of `path` from `start` seconds, resampled to `rate` Hz.
-    pub fn spawn(path: &Path, start: f64, rate: u32) -> Result<Self> {
-        let mut command = ffmpeg_reading(path, start);
+    /// Decode the sound of `input` from `start` seconds, resampled to `rate` Hz.
+    pub fn spawn(input: &Input, start: f64, rate: u32) -> Result<Self> {
+        let mut command = ffmpeg_reading(input, start);
         // Downstream, a count of samples stands in for time, so the stream must have no holes.
         // `first_pts=0` pads or trims the beginning so that the first sample is the sound at
         // `start`, and `async=1` fills gaps with silence.
@@ -624,15 +714,16 @@ impl Drop for PcmPipe {
     }
 }
 
-/// An `ffmpeg` command that reads `path` from `start` seconds, prints nothing but errors and
+/// An `ffmpeg` command that reads `input` from `start` seconds, prints nothing but errors and
 /// leaves the keyboard alone.
-fn ffmpeg_reading(path: &Path, start: f64) -> Command {
+fn ffmpeg_reading(input: &Input, start: f64) -> Command {
     let mut command = Command::new("ffmpeg");
     command.args(["-v", "error", "-nostdin"]);
+    command.args(input.options());
     if start > 0.0 {
         command.args(["-ss", &format!("{start:.6}")]);
     }
-    command.arg("-i").arg(path);
+    command.arg("-i").arg(input.from());
     command
 }
 
@@ -652,11 +743,22 @@ fn spawn_piped(mut command: Command) -> Result<(Child, ChildStdout)> {
 
 /// Have the kernel terminate the child when this process dies, however it dies, so that no
 /// orphan keeps decoding.
-fn die_with_parent(command: &mut Command) {
-    // SAFETY: the closure runs between fork and exec and makes one async-signal-safe syscall.
+///
+/// The kernel tells a child of a death that comes after the child has asked to be told. A
+/// child that is started as this process ends asks too late: by then nobody is left to die.
+/// Children are started from threads that go on while the program ends, so that does
+/// happen. Such a child finds out by looking who its parent is, and goes no further.
+pub(crate) fn die_with_parent(command: &mut Command) {
+    // SAFETY: asking for the number of this process cannot fail, and changes nothing.
+    let parent = unsafe { libc::getpid() };
+    // SAFETY: the closure runs between fork and exec, and makes two system calls that may
+    // be made there.
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            if libc::getppid() != parent {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
             Ok(())
         });
     }
@@ -760,6 +862,106 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn header(name: &str, value: &str) -> (String, String) {
+        (name.to_string(), value.to_string())
+    }
+
+    #[test]
+    fn a_stream_is_read_from_an_address_of_the_web_and_from_nothing_else() {
+        for url in [
+            "https://rr2---sn.googlevideo.com/videoplayback?expire=1&id=o-AD",
+            "http://example.com/stream",
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/1/x.m3u8",
+        ] {
+            assert!(Input::stream(url, &[]).is_some(), "{url}");
+        }
+        // What ffmpeg would read as readily, if it were handed it: a file, several files
+        // one after another, what is typed, a filter that makes sound up, an option.
+        for url in [
+            "/etc/passwd",
+            "file:///etc/passwd",
+            "concat:/etc/passwd|/etc/hosts",
+            "pipe:0",
+            "lavfi:anullsrc",
+            "-i",
+            "",
+            "ftp://example.com/a.mp3",
+            "rtmp://example.com/live",
+            "HTTPS://example.com/a",
+            " https://example.com/a",
+            "https://example.com/a b",
+            "https://example.com/a\nb",
+            "https://example.com/a\u{0}",
+        ] {
+            assert_eq!(Input::stream(url, &[]), None, "{url:?}");
+        }
+    }
+
+    #[test]
+    fn a_stream_is_asked_for_with_its_headers_and_a_file_with_none() {
+        let headers = [
+            header("User-Agent", "Mozilla/5.0 (X11; Linux)"),
+            header("Accept", "*/*"),
+            header("Accept-Language", "en-us,en;q=0.5"),
+            // What could not be sent as one line, or would bring another along with it.
+            header("Evil", "one\r\nX-Other: two"),
+            header("Two Words", "x"),
+            header("Colon:", "x"),
+            header("", "x"),
+        ];
+        let stream = Input::stream("https://example.com/s?a=1&b=2", &headers).unwrap();
+        let options: Vec<String> = stream
+            .options()
+            .iter()
+            .map(|option| option.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            options,
+            [
+                "-user_agent",
+                "Mozilla/5.0 (X11; Linux)",
+                "-headers",
+                "Accept: */*\r\nAccept-Language: en-us,en;q=0.5\r\n",
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_on_network_error",
+                "1",
+                "-reconnect_delay_max",
+                "10",
+                "-rw_timeout",
+                "20000000",
+            ]
+        );
+        // They go before the place to start at and before the stream itself: ffmpeg
+        // takes an option for the input that follows it.
+        let command = ffmpeg_reading(&stream, 12.5);
+        let said: Vec<String> = command
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(said[..3], ["-v", "error", "-nostdin"]);
+        assert_eq!(said[3..17], options[..]);
+        assert_eq!(
+            said[17..],
+            ["-ss", "12.500000", "-i", "https://example.com/s?a=1&b=2"]
+        );
+        // With no headers given, none are sent, and the connection is held on to still.
+        let bare = Input::stream("https://example.com/s", &[]).unwrap();
+        assert_eq!(bare.options().len(), 10);
+        assert_eq!(bare.options()[0], "-reconnect");
+
+        let file = Input::file(Path::new("/music/a song.flac"));
+        assert!(file.options().is_empty());
+        let command = ffmpeg_reading(&file, 0.0);
+        let said: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            said,
+            ["-v", "error", "-nostdin", "-i", "/music/a song.flac"]
+        );
+    }
 
     #[test]
     fn frame_rate_parses_ffprobe_rationals() {

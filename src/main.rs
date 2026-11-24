@@ -15,10 +15,12 @@ mod clock;
 mod cover;
 mod effects;
 mod fft;
+mod json;
 mod layout;
 mod library;
 mod media;
 mod music;
+mod net;
 mod playlist;
 mod tags;
 mod term;
@@ -50,7 +52,7 @@ const USAGE: &str = "\
 Play a video, or music from a playlist with visuals, in the terminal as truecolour
 block glyphs.
 
-Usage: edm [OPTIONS] [FILE|FOLDER|PLAYLIST]...
+Usage: edm [OPTIONS] [FILE|FOLDER|PLAYLIST|ADDRESS]...
 
 A video plays alone. Music files go into a playlist, which is what the player shows,
 and start to play at once. A folder stands for the music in it and in the folders
@@ -59,9 +61,13 @@ is opened under its own name. With nothing named the playlist starts out empty.
 A playlist is not kept unless it is saved. Saved ones are .m3u8 files in
 ~/.local/share/edm/playlists.
 
+The address of a video of YouTube goes into the playlist as well, and its sound
+is played: https://www.youtube.com/watch?v=... or https://youtu.be/... It is
+yt-dlp that finds the sound, and that takes some seconds for each video.
+
 What is named and is no sound or video is turned away, with the reason: text,
-a picture, an address, a pipe or a device. If nothing named is left to play,
-edm ends there and says why.
+a picture, a pipe or a device, an address of anything else. If nothing named is
+left to play, edm ends there and says why.
 
 Options:
   -b, --blitter <SET>   Glyph set: auto, half, quad, sex or oct [default: auto]
@@ -140,8 +146,8 @@ const STATS_PERIOD: f64 = 0.5;
 
 #[derive(Debug, PartialEq)]
 struct Options {
-    /// The files to play, and folders of them. With none, the music player opens on an
-    /// empty playlist.
+    /// What is to play, as it was named: files, folders of them, playlists, and addresses
+    /// of tracks on the net. With none, the music player opens on an empty playlist.
     paths: Vec<PathBuf>,
     /// `None` picks the glyph set automatically.
     blitter: Option<Blitter>,
@@ -734,6 +740,7 @@ fn play(options: &Options) -> Result<String> {
                 name: tags::stem(path).into_owned(),
                 path: path.clone(),
             }),
+            known: read.known,
         };
         return Ok(music::run(options, start, notes)?.to_string());
     }
@@ -742,7 +749,7 @@ fn play(options: &Options) -> Result<String> {
     // playing this is, and a film is played by itself.
     let music = told
         .iter()
-        .any(|told| matches!(told, Ok(Named::Folder(_) | Named::List(_))));
+        .any(|told| matches!(told, Ok(Named::Folder(_) | Named::List(_) | Named::Net(_))));
     if !music {
         let mut refused = Vec::new();
         let mut first = None;
@@ -777,7 +784,15 @@ fn play(options: &Options) -> Result<String> {
     }
     // Music: what is not media is turned away here, and said. With nothing left, there is
     // nothing to open the player on that was asked for.
-    let gathered = library::expand(&options.paths, &media::no_sound_in);
+    let mut gathered = library::expand(&options.paths, &media::no_sound_in);
+    // A track on the net wants a program to ask where its sound is. Without that program
+    // no such track can play, and it is better said once here than of each in its turn.
+    if let Some(trouble) = net::tool_trouble()
+        && gathered.tracks.iter().any(|track| net::is_address(track))
+    {
+        gathered.tracks.retain(|track| !net::is_address(track));
+        gathered.said.insert(0, trouble);
+    }
     if gathered.tracks.is_empty() {
         return Err(turned_away(&gathered.said).into());
     }
@@ -785,6 +800,7 @@ fn play(options: &Options) -> Result<String> {
         tracks: gathered.tracks,
         said: gathered.said,
         saved: None,
+        known: gathered.known,
     };
     Ok(music::run(options, start, notes)?.to_string())
 }

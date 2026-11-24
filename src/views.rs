@@ -244,6 +244,17 @@ pub fn key_at(keys: &[(&str, &str)], x: u32) -> Option<usize> {
     })
 }
 
+/// The mark that stands before what is playing, in the playlist and in the bar: whether
+/// it sounds, is held, or is a track on the net whose sound is still being found. A pause
+/// is said first: it is what the one at the keys did, and what a key will undo.
+fn playing_mark(paused: bool, waiting: bool) -> char {
+    match (paused, waiting) {
+        (true, _) => '‖',
+        (false, true) => '…',
+        (false, false) => '▶',
+    }
+}
+
 /// The playlist as it is to be shown.
 pub struct List<'a> {
     pub tracks: &'a [PathBuf],
@@ -253,6 +264,8 @@ pub struct List<'a> {
     /// The place in the list of the file that is playing, and whether it is paused.
     pub playing: Option<usize>,
     pub paused: bool,
+    /// The file that is playing is a track on the net whose sound is still being found.
+    pub waiting: bool,
     pub scroll: Scroll,
     /// What to say in place of the list when there is nothing in it to show.
     pub empty: &'a [&'a str],
@@ -301,10 +314,9 @@ pub fn draw_list(term: &mut Term, frame: &Frame, list: &List) {
             (None, None) => " ".into(),
         };
         line.right(&right, lesser);
-        let mark = match (playing, list.paused) {
-            (true, false) => '▶',
-            (true, true) => '‖',
-            (false, _) => ' ',
+        let mark = match playing {
+            true => playing_mark(list.paused, list.waiting),
+            false => ' ',
         };
         line.put(&format!(" {mark} {:>digits$}  ", index + 1), lesser);
         line.put(&list.tags.title(path), colour);
@@ -445,6 +457,8 @@ pub struct Bar<'a> {
     /// What is playing. `None` when nothing is.
     pub title: Option<&'a str>,
     pub paused: bool,
+    /// What is playing is a track on the net whose sound is still being found.
+    pub waiting: bool,
     /// How far into the file the sound is, in seconds, and how long the file is.
     pub position: f64,
     pub duration: Option<f64>,
@@ -483,9 +497,8 @@ pub fn draw_bar(term: &mut Term, panel: PanelId, bar: &Bar) {
     term.panel_text(panel, cols - width.min(cols), 1, &details, DETAIL);
 
     let (state, title, colour) = match bar.title {
-        Some(title) if bar.paused => ("‖", title, TITLE),
-        Some(title) => ("▶", title, TITLE),
-        None => ("■", "nothing is playing", DETAIL),
+        Some(title) => (playing_mark(bar.paused, bar.waiting), title, TITLE),
+        None => ('■', "nothing is playing", DETAIL),
     };
     // The details are kept whole, and the title gets what is left.
     let room = (cols.saturating_sub(width) as usize).saturating_sub(1);
@@ -525,6 +538,14 @@ mod tests {
         assert_eq!(lit(CURSOR, [0; 3]), CURSOR);
         // More light than there is room for is cut off.
         assert_eq!(lit([200, 0, 250], [255, 0, 20]), [255, 0, 255]);
+    }
+
+    #[test]
+    fn what_plays_is_marked_as_sounding_held_or_still_being_found() {
+        assert_eq!(playing_mark(false, false), '▶');
+        assert_eq!(playing_mark(true, false), '‖');
+        assert_eq!(playing_mark(false, true), '…');
+        assert_eq!(playing_mark(true, true), '‖');
     }
 
     #[test]

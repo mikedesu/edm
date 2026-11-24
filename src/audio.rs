@@ -8,6 +8,10 @@
 //! A second file can be lined up behind the one that plays. It is decoded into a queue of
 //! its own, and when the first runs out the device goes on from that queue in the same
 //! buffer: the two are joined with nothing between them.
+//!
+//! What plays need not be a file on disk. For a track on the net, what the decoder is to
+//! read has to be found first, which can take seconds. That is done on the thread that goes
+//! on to read the samples, so that whoever started the track does not wait for it.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -22,8 +26,17 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, FromSample, OutputCallbackInfo, Sample, SampleFormat, SizedSample};
 
 use crate::clock::{Clock, Reporter};
-use crate::media::PcmPipe;
+use crate::media::{Input, PcmPipe};
 use crate::{NAME, Result};
+
+/// Finds what the decoder is to read for something that is not a file on disk. It is
+/// handed a way to ask whether the answer is still wanted, and may give up when it is not.
+/// An `Err` says why nothing was found, in a few words.
+pub type Find = Box<dyn FnOnce(&dyn Fn() -> bool) -> std::result::Result<Input, String> + Send>;
+
+/// Tells a file on disk from what has to be found first, by where it is: `None` for a
+/// file, and for anything else the way to find it.
+pub type Finder = Arc<dyn Fn(&Path) -> Option<Find> + Send + Sync>;
 
 /// Samples per frame. Sound is stereo all the way from the decoder to the device callback.
 pub const CHANNELS: usize = 2;
@@ -31,6 +44,13 @@ pub const CHANNELS: usize = 2;
 /// How much sound the reader keeps queued ahead of the device, in seconds. The decoder runs far
 /// faster than playback, so this only has to cover a hiccup in reading.
 const QUEUE_SECONDS: f64 = 0.5;
+
+/// How much sound is kept queued of what had to be found first, in seconds: a stream on
+/// the net. Its decoder does not deliver at an even pace. What is sent as it happens comes
+/// five seconds at a time, and between two of those the decoder reads the list of them
+/// anew, which is a megabyte for an hour of YouTube and takes a second or two. With half
+/// a second queued, the sound ran dry at that two to four times a minute.
+const STREAM_QUEUE_SECONDS: f64 = 10.0;
 
 /// Sound that must be queued before a file starts to play, in seconds, so that its first
 /// buffer is not cut short by a decoder that has only just begun to deliver.
@@ -89,6 +109,11 @@ struct Feed {
     generation: u64,
     /// The decoder has delivered everything in the file.
     decoded_all: bool,
+    /// Why there was nothing for a decoder to read, if what plays had to be found first
+    /// and was not.
+    lost: Option<String>,
+    /// More is kept queued than of a file: this is a stream on the net.
+    deep: bool,
 }
 
 impl Feed {
@@ -97,6 +122,17 @@ impl Feed {
             queue: VecDeque::new(),
             generation,
             decoded_all: false,
+            lost: None,
+            deep: false,
+        }
+    }
+
+    /// How long the queue is let get, in seconds of sound.
+    fn depth(&self) -> f64 {
+        if self.deep {
+            STREAM_QUEUE_SECONDS
+        } else {
+            QUEUE_SECONDS
         }
     }
 
@@ -353,13 +389,12 @@ impl Shared {
     /// full. Returns `false` once that decode has been replaced or dropped, and its samples
     /// are no longer wanted.
     fn push(&self, generation: u64, samples: &[f32]) -> bool {
-        let full = self.samples_in(QUEUE_SECONDS);
         let mut state = self.lock();
         loop {
             let Some(feed) = state.feed_of(generation) else {
                 return false;
             };
-            if feed.queue.len() < full {
+            if feed.queue.len() < self.samples_in(feed.depth()) {
                 feed.queue.extend(samples);
                 return true;
             }
@@ -372,6 +407,15 @@ impl Shared {
 
     fn finish_decoding(&self, generation: u64) {
         if let Some(feed) = self.lock().feed_of(generation) {
+            feed.decoded_all = true;
+        }
+    }
+
+    /// Note that there was nothing for the decode numbered `generation` to read, and why.
+    /// It is over then, with no sound delivered.
+    fn lose(&self, generation: u64, reason: String) {
+        if let Some(feed) = self.lock().feed_of(generation) {
+            feed.lost = Some(reason);
             feed.decoded_all = true;
         }
     }
@@ -418,6 +462,8 @@ pub enum Failure {
     Device(String),
     /// The decoder had nothing to give: there is no sound in the file that it can read.
     NoSound,
+    /// What plays had to be found before it could be decoded, and was not. This holds why.
+    NotFound(String),
 }
 
 impl fmt::Display for Failure {
@@ -425,22 +471,47 @@ impl fmt::Display for Failure {
         match self {
             Self::Device(error) => write!(f, "the sound device failed ({error})"),
             Self::NoSound => f.write_str("ffmpeg found no sound to decode"),
+            Self::NotFound(reason) => f.write_str(reason),
         }
+    }
+}
+
+/// What a decode has in common with the thread that reads for it.
+#[derive(Default)]
+struct Hold {
+    /// The `ffmpeg` process. There is none yet while what it is to read is being found, and
+    /// there never is one if that is not found.
+    pipe: Mutex<Option<PcmPipe>>,
+    /// Nobody wants this decode any more.
+    gone: AtomicBool,
+}
+
+impl Hold {
+    /// A thread that falls over while it holds this leaves the process where it was.
+    fn pipe(&self) -> MutexGuard<'_, Option<PcmPipe>> {
+        self.pipe.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 /// A decode in progress: the `ffmpeg` process and the thread reading from it.
 struct Decode {
-    pipe: PcmPipe,
+    hold: Arc<Hold>,
     reader: Option<JoinHandle<()>>,
 }
 
 impl Drop for Decode {
     fn drop(&mut self) {
+        self.hold.gone.store(true, Ordering::SeqCst);
+        let Some(mut pipe) = self.hold.pipe().take() else {
+            // What it was to read is still being found, which can take seconds more, and
+            // nobody is to wait for that. The thread finds that it is not wanted when it
+            // next looks, and ends by itself, having started nothing.
+            return;
+        };
         // The reader is either reading, which ends when the decoder dies, or waiting for room
         // in its queue. Whoever drops a decode has ended that wait first, by taking the queue
         // away and waking the readers: `Audio::stop` and `Audio::drop_next` do.
-        self.pipe.stop();
+        pipe.stop();
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
@@ -481,6 +552,9 @@ pub struct Audio {
     next_decode: Option<Decode>,
     _output: Output,
     device: String,
+    /// Tells what has to be found before it can be decoded, and finds it. Without one,
+    /// everything is a file on disk.
+    finder: Option<Finder>,
 }
 
 impl Audio {
@@ -524,6 +598,7 @@ impl Audio {
             next_decode: None,
             _output: Output::Device { _stream: stream },
             device: name,
+            finder: None,
         })
     }
 
@@ -544,6 +619,7 @@ impl Audio {
                 thread: Some(thread),
             },
             device: "no device".into(),
+            finder: None,
         }
     }
 
@@ -559,10 +635,33 @@ impl Audio {
             next_decode: None,
             _output: Output::Deaf,
             device: "no device".into(),
+            finder: None,
         }
     }
 
+    /// Have `finder` tell what is no file on disk, and find what the decoder is to read
+    /// for it. That is asked of it for everything played from now on.
+    pub fn find_with(&mut self, finder: Finder) {
+        self.finder = Some(finder);
+    }
+
+    /// The way to find what the decoder is to read for `path`, if it is no file on disk.
+    fn find(&self, path: &Path) -> Option<Find> {
+        self.finder.as_ref().and_then(|finder| finder(path))
+    }
+
+    /// Whether what plays is still being found: it is no file on disk, and there is
+    /// nothing for a decoder to read yet.
+    #[cfg(test)]
+    pub fn finding(&self) -> bool {
+        let unfound = |decode: &Decode| decode.hold.pipe().is_none();
+        self.decode.as_ref().is_some_and(unfound) && self.shared.lock().feed.lost.is_none()
+    }
+
     /// Start playing the sound of `path` from `start` seconds, in place of whatever was playing.
+    ///
+    /// For what has to be found first, this starts the finding and comes back at once. If
+    /// nothing is found, `failure` says so, and why.
     pub fn play(&mut self, path: &Path, start: f64) -> Result<()> {
         self.stop();
         #[cfg(test)]
@@ -581,15 +680,30 @@ impl Audio {
                 .push((generation, path.to_path_buf(), start));
             return Ok(());
         }
-        let pipe = PcmPipe::spawn(path, start, self.shared.rate)?;
+        let find = self.find(path);
+        let pipe = match find {
+            Some(_) => None,
+            None => Some(PcmPipe::spawn(&Input::file(path), start, self.shared.rate)?),
+        };
         let generation = {
             let mut state = self.shared.lock();
             state.line.origin = start;
             // Sound that starts in mid-file is faded in, for the same reason a pause fades out.
             state.gain_now = if start > 0.0 { 0.0 } else { state.gain };
+            state.feed.deep = find.is_some();
+            // Room for all the queue will hold, so that it does not have to grow by so
+            // much while the device waits for the state.
+            if find.is_some() {
+                let room = self.shared.samples_in(STREAM_QUEUE_SECONDS) + READ_FRAMES * CHANNELS;
+                state.feed.queue.reserve(room);
+            }
             state.feed.generation
         };
-        self.decode = Some(self.read(pipe, generation));
+        self.decode = match (pipe, find) {
+            (Some(pipe), _) => Some(self.read(pipe, generation)),
+            (None, Some(find)) => Some(self.find_and_read(find, start, generation)),
+            (None, None) => None,
+        };
         Ok(())
     }
 
@@ -613,15 +727,17 @@ impl Audio {
         let deaf = matches!(self._output, Output::Deaf);
         #[cfg(not(test))]
         let deaf = false;
-        let pipe = if deaf {
+        let find = if deaf { None } else { self.find(path) };
+        let pipe = if deaf || find.is_some() {
             None
         } else {
-            Some(PcmPipe::spawn(path, 0.0, self.shared.rate)?)
+            Some(PcmPipe::spawn(&Input::file(path), 0.0, self.shared.rate)?)
         };
         // Room for all the queue will hold, so that it does not have to grow while the
         // device waits for the state.
-        let room = self.shared.samples_in(QUEUE_SECONDS) + READ_FRAMES * CHANNELS;
         let mut feed = Feed::new(0);
+        feed.deep = find.is_some();
+        let room = self.shared.samples_in(feed.depth()) + READ_FRAMES * CHANNELS;
         feed.queue.reserve(room);
         let generation = {
             let mut state = self.shared.lock();
@@ -637,7 +753,11 @@ impl Audio {
             }
             state.decodes
         };
-        self.next_decode = pipe.map(|pipe| self.read(pipe, generation));
+        self.next_decode = match (pipe, find) {
+            (Some(pipe), _) => Some(self.read(pipe, generation)),
+            (None, Some(find)) => Some(self.find_and_read(find, 0.0, generation)),
+            (None, None) => None,
+        };
         Ok(())
     }
 
@@ -646,8 +766,52 @@ impl Audio {
         let samples = pipe.take_samples().expect("a new pipe has its samples");
         let shared = Arc::clone(&self.shared);
         let reader = thread::spawn(move || read_samples(samples, &shared, generation));
+        let hold = Hold {
+            pipe: Mutex::new(Some(pipe)),
+            gone: AtomicBool::new(false),
+        };
         Decode {
-            pipe,
+            hold: Arc::new(hold),
+            reader: Some(reader),
+        }
+    }
+
+    /// Start a thread that finds what is to be decoded with `find`, decodes it from `start`
+    /// seconds, and moves the samples into the feed numbered `generation`. If nothing is
+    /// found, or no decoder can be started on it, that feed is told so and is over.
+    fn find_and_read(&self, find: Find, start: f64, generation: u64) -> Decode {
+        let hold = Arc::new(Hold::default());
+        let (shared, theirs) = (Arc::clone(&self.shared), Arc::clone(&hold));
+        let reader = thread::spawn(move || {
+            let found = find(&|| !theirs.gone.load(Ordering::SeqCst));
+            let samples = {
+                // Held while the decoder is started: whoever lets go of this decode
+                // either finds the decoder here and stops it, or has said that it is
+                // not wanted before one is started.
+                let mut pipe = theirs.pipe();
+                if theirs.gone.load(Ordering::SeqCst) {
+                    return;
+                }
+                let begun = found.and_then(|input| {
+                    PcmPipe::spawn(&input, start, shared.rate).map_err(|e| e.to_string())
+                });
+                match begun {
+                    Ok(mut begun) => {
+                        let samples = begun.take_samples().expect("a new pipe has its samples");
+                        *pipe = Some(begun);
+                        samples
+                    }
+                    Err(reason) => {
+                        drop(pipe);
+                        shared.lose(generation, reason);
+                        return;
+                    }
+                }
+            };
+            read_samples(samples, &shared, generation);
+        });
+        Decode {
+            hold,
             reader: Some(reader),
         }
     }
@@ -719,6 +883,15 @@ impl Audio {
         self.shared.lock().feed.decoded_all = true;
     }
 
+    /// As if what plays had to be found first, and was not, for this reason.
+    #[cfg(test)]
+    pub fn pretend_lost(&self, reason: &str) {
+        let mut state = self.shared.lock();
+        state.feed.lost = Some(reason.into());
+        state.feed.decoded_all = true;
+        state.handed = state.line.base;
+    }
+
     /// As if the first of the file that is playing had gone to the device, or had not yet.
     #[cfg(test)]
     pub fn pretend_begun(&self, begun: bool) {
@@ -751,6 +924,8 @@ impl Audio {
             state.feed.generation = state.decodes;
             state.feed.queue.clear();
             state.feed.decoded_all = false;
+            state.feed.lost = None;
+            state.feed.deep = false;
             state.handed = 0;
             state.line.base = 0;
             state.leaving = None;
@@ -794,6 +969,9 @@ impl Audio {
             && state.last_asked.elapsed() > DEVICE_STALL
         {
             return Some(Failure::Device(error.clone()));
+        }
+        if let Some(reason) = &state.feed.lost {
+            return Some(Failure::NotFound(reason.clone()));
         }
         (state.feed.decoded_all && state.played() == 0 && state.feed.queue.is_empty())
             .then_some(Failure::NoSound)
@@ -1264,6 +1442,7 @@ mod tests {
             next_decode: None,
             _output: Output::Deaf,
             device: "a test".into(),
+            finder: None,
         }
     }
 
@@ -1806,6 +1985,287 @@ mod tests {
         }
     }
 
+    /// A way to find things that are no files for the sound engine: what is at a place
+    /// that begins with `far:` has to be found, and is found as `found` says. Before it
+    /// answers, the finder waits for word to go on, if it is given a way to hear it. It
+    /// notes whether it was still wanted when it looked.
+    fn finder_of(
+        found: impl Fn(&Path) -> std::result::Result<Input, String> + Send + Sync + 'static,
+        go: Option<std::sync::mpsc::Receiver<()>>,
+        wanted_then: Arc<Mutex<Vec<bool>>>,
+    ) -> Finder {
+        let found = Arc::new(found);
+        let go = Arc::new(Mutex::new(go));
+        Arc::new(move |path: &Path| {
+            if !path.starts_with("far:") {
+                return None;
+            }
+            let (found, go, path) = (Arc::clone(&found), Arc::clone(&go), path.to_path_buf());
+            let wanted_then = Arc::clone(&wanted_then);
+            let find = move |wanted: &dyn Fn() -> bool| {
+                if let Some(go) = go.lock().unwrap().as_ref() {
+                    go.recv().expect("word to go on");
+                }
+                wanted_then.lock().unwrap().push(wanted());
+                found(&path)
+            };
+            Some(Box::new(find) as Find)
+        })
+    }
+
+    #[test]
+    fn what_has_to_be_found_first_plays_once_it_is_found() {
+        let tone = tone_file("found", 250);
+        let (go, may_go) = std::sync::mpsc::channel();
+        let wanted = Arc::new(Mutex::new(Vec::new()));
+        let clock = Clock::new();
+        let mut audio = Audio::open_silent(clock.reporter());
+        let there = tone.clone();
+        audio.find_with(finder_of(
+            move |_| Ok(Input::file(&there)),
+            Some(may_go),
+            Arc::clone(&wanted),
+        ));
+        // A file is played as ever, and is never being found.
+        audio.play(&tone, 0.0).expect("ffmpeg starts");
+        assert!(!audio.finding());
+        wait_for("the file to end", || audio.ended());
+
+        let asked = Instant::now();
+        audio
+            .play(Path::new("far:/track"), 0.0)
+            .expect("nothing to fail yet");
+        assert!(
+            asked.elapsed() < Duration::from_millis(500),
+            "it waited to be found"
+        );
+        // While it is being found, nothing has gone wrong and nothing is over.
+        thread::sleep(Duration::from_millis(150));
+        assert!(audio.finding());
+        assert!(!audio.begun() && !audio.ended() && !audio.decoded_all());
+        assert_eq!(audio.failure(), None);
+
+        go.send(()).unwrap();
+        wait_for("the sound to begin", || audio.begun());
+        assert!(!audio.finding());
+        wait_for("the middle of it", || clock.now() >= Some(0.2));
+        let mut heard = [0.0f32; 2 * 4800];
+        audio.window(0.2, &mut heard);
+        let power = heard.iter().map(|sample| sample * sample).sum::<f32>() / heard.len() as f32;
+        assert!((0.34..0.36).contains(&power.sqrt()), "{}", power.sqrt());
+        wait_for("the end of it", || audio.ended());
+        assert_eq!(audio.failure(), None);
+        assert_eq!(*wanted.lock().unwrap(), [true]);
+        std::fs::remove_file(&tone).expect("the file is still there");
+    }
+
+    #[test]
+    fn more_is_kept_queued_of_what_had_to_be_found_than_of_a_file() {
+        // Twelve seconds of tone: more than is ever queued of anything.
+        let tone = tone_file("deep", 12_000);
+        let clock = Clock::new();
+        let mut audio = Audio::open_silent(clock.reporter());
+        let there = tone.clone();
+        audio.find_with(finder_of(
+            move |_| Ok(Input::file(&there)),
+            None,
+            Arc::default(),
+        ));
+        // Held, so that nothing is taken out again, and the queue fills as far as it goes.
+        audio.set_paused(true);
+        let queued = |audio: &Audio| audio.shared.lock().feed.queue.len() / CHANNELS;
+        let settled = |audio: &Audio| {
+            let before = queued(audio);
+            thread::sleep(Duration::from_millis(150));
+            before > 0 && queued(audio) == before
+        };
+        let rate = f64::from(SILENT_RATE);
+
+        audio.play(&tone, 0.0).expect("ffmpeg starts");
+        wait_for("the queue of a file to fill", || settled(&audio));
+        let of_a_file = queued(&audio) as f64 / rate;
+        assert!(
+            (QUEUE_SECONDS..QUEUE_SECONDS + 0.2).contains(&of_a_file),
+            "{of_a_file} s"
+        );
+
+        audio
+            .play(Path::new("far:/stream"), 0.0)
+            .expect("nothing to fail yet");
+        wait_for("the queue of a stream to fill", || settled(&audio));
+        let of_a_stream = queued(&audio) as f64 / rate;
+        assert!(
+            (STREAM_QUEUE_SECONDS..STREAM_QUEUE_SECONDS + 0.2).contains(&of_a_stream),
+            "{of_a_stream} s"
+        );
+        // A file after it is a file again.
+        audio.play(&tone, 0.0).expect("ffmpeg starts");
+        wait_for("the queue of a file to fill", || settled(&audio));
+        assert!(queued(&audio) as f64 / rate < QUEUE_SECONDS + 0.2);
+
+        // And the stream that is lined up behind a file has the room of a stream.
+        audio
+            .play_next(Path::new("far:/stream"))
+            .expect("nothing to fail yet");
+        let next = |audio: &Audio| {
+            let state = audio.shared.lock();
+            state
+                .next
+                .as_ref()
+                .map_or(0, |next| next.queue.len() / CHANNELS)
+        };
+        wait_for("the queue of the next to fill", || {
+            let before = next(&audio);
+            thread::sleep(Duration::from_millis(150));
+            before > 0 && next(&audio) == before
+        });
+        assert!(next(&audio) as f64 / rate >= STREAM_QUEUE_SECONDS);
+        std::fs::remove_file(&tone).expect("the file is still there");
+    }
+
+    #[test]
+    fn what_cannot_be_found_fails_and_says_why() {
+        let wanted = Arc::new(Mutex::new(Vec::new()));
+        let mut audio = Audio::open_silent(Clock::new().reporter());
+        audio.find_with(finder_of(
+            |_| Err("this video is unavailable".into()),
+            None,
+            Arc::clone(&wanted),
+        ));
+        audio
+            .play(Path::new("far:/gone"), 0.0)
+            .expect("nothing to fail yet");
+        wait_for("word that it was not found", || audio.failure().is_some());
+        assert_eq!(
+            audio.failure(),
+            Some(Failure::NotFound("this video is unavailable".into()))
+        );
+        assert_eq!(
+            audio.failure().unwrap().to_string(),
+            "this video is unavailable"
+        );
+        assert!(!audio.finding() && !audio.begun());
+        // What is played next starts clean.
+        let tone = tone_file("after-gone", 100);
+        audio.play(&tone, 0.0).expect("ffmpeg starts");
+        assert_eq!(audio.failure(), None);
+        wait_for("the file to end", || audio.ended());
+        assert_eq!(audio.failure(), None);
+        std::fs::remove_file(&tone).expect("the file is still there");
+    }
+
+    #[test]
+    fn what_is_found_and_cannot_be_decoded_fails_as_a_file_would() {
+        let mut audio = Audio::open_silent(Clock::new().reporter());
+        let nothing = std::env::temp_dir().join(format!("edm-{}-nothing", std::process::id()));
+        audio.find_with(finder_of(
+            move |_| Ok(Input::file(&nothing)),
+            None,
+            Arc::default(),
+        ));
+        audio
+            .play(Path::new("far:/nothing-there"), 0.0)
+            .expect("nothing to fail yet");
+        wait_for("word that there is no sound", || audio.failure().is_some());
+        assert_eq!(audio.failure(), Some(Failure::NoSound));
+        assert!(!audio.finding());
+    }
+
+    #[test]
+    fn letting_go_of_what_is_still_being_found_waits_for_nothing() {
+        let tone = tone_file("let-go", 100);
+        let (go, may_go) = std::sync::mpsc::channel();
+        let wanted = Arc::new(Mutex::new(Vec::new()));
+        let mut audio = Audio::open_silent(Clock::new().reporter());
+        audio.find_with(finder_of(
+            |_| Err("found too late to matter".into()),
+            Some(may_go),
+            Arc::clone(&wanted),
+        ));
+        // Three in a row, each in place of the one before, and then a file: none of
+        // them is waited for, though none has been found.
+        let asked = Instant::now();
+        for track in ["far:/one", "far:/two", "far:/three"] {
+            audio
+                .play(Path::new(track), 0.0)
+                .expect("nothing to fail yet");
+            assert!(audio.finding());
+        }
+        audio.play(&tone, 0.0).expect("ffmpeg starts");
+        assert!(
+            asked.elapsed() < Duration::from_secs(2),
+            "one of them was waited for"
+        );
+        assert!(!audio.finding());
+        // They are found now, too late: each sees that nobody waits, and what it found
+        // is not held against the file that plays.
+        for _ in 0..3 {
+            go.send(()).unwrap();
+        }
+        wait_for("the finders to look", || wanted.lock().unwrap().len() == 3);
+        assert_eq!(*wanted.lock().unwrap(), [false, false, false]);
+        wait_for("the file to end", || audio.ended());
+        assert_eq!(audio.failure(), None);
+        // And an output that is dropped with something still being found does not wait.
+        audio
+            .play(Path::new("far:/four"), 0.0)
+            .expect("nothing to fail yet");
+        let dropped = Instant::now();
+        drop(audio);
+        assert!(dropped.elapsed() < Duration::from_secs(2));
+        std::fs::remove_file(&tone).expect("the file is still there");
+    }
+
+    #[test]
+    fn what_has_to_be_found_can_be_lined_up_and_follows_with_nothing_between() {
+        let (first, second) = (tone_file("near", 250), tone_file("far", 250));
+        let mut clock = Clock::new();
+        let mut audio = Audio::open_silent(clock.reporter());
+        let there = second.clone();
+        audio.find_with(finder_of(
+            move |_| Ok(Input::file(&there)),
+            None,
+            Arc::default(),
+        ));
+        audio.play(&first, 0.0).expect("ffmpeg starts");
+        audio
+            .play_next(Path::new("far:/second"))
+            .expect("nothing to fail yet");
+        wait_for("the sound to go over", || audio.gone_over(&mut clock));
+        // What was heard across the join is the one tone: a hole would pull the level down.
+        wait_for("some of the second", || clock.now() >= Some(0.1));
+        let mut heard = [0.0f32; 2 * 4800];
+        audio.window(0.05, &mut heard);
+        let power = heard.iter().map(|sample| sample * sample).sum::<f32>() / heard.len() as f32;
+        assert!((0.34..0.36).contains(&power.sqrt()), "{}", power.sqrt());
+        wait_for("the end of the second", || audio.ended());
+        assert_eq!(audio.failure(), None);
+        for file in [first, second] {
+            std::fs::remove_file(&file).expect("the file is still there");
+        }
+    }
+
+    #[test]
+    fn a_file_lined_up_that_is_not_found_leaves_the_one_before_to_end_as_the_last() {
+        let first = tone_file("last-after-all", 200);
+        let mut clock = Clock::new();
+        let mut audio = Audio::open_silent(clock.reporter());
+        audio.find_with(finder_of(
+            |_| Err("it is gone".into()),
+            None,
+            Arc::default(),
+        ));
+        audio.play(&first, 0.0).expect("ffmpeg starts");
+        audio
+            .play_next(Path::new("far:/gone"))
+            .expect("nothing to fail yet");
+        wait_for("the first to end", || audio.ended());
+        assert!(!audio.gone_over(&mut clock));
+        // The file that played has nothing held against it.
+        assert_eq!(audio.failure(), None);
+        std::fs::remove_file(&first).expect("the file is still there");
+    }
+
     #[test]
     fn a_file_plays_to_its_end_at_the_pace_of_a_device() {
         let path = tone_file("whole", 250);
@@ -1922,6 +2382,7 @@ mod tests {
                 thread: None,
             },
             device: "a test".into(),
+            finder: None,
         }
     }
 
@@ -2344,6 +2805,7 @@ mod review_model {
             next_decode: None,
             _output: Output::Deaf,
             device: "a model".into(),
+            finder: None,
         };
         let prefill = audio.shared.samples_in(PREFILL_SECONDS) / CHANNELS;
         let full = audio.shared.samples_in(QUEUE_SECONDS) / CHANNELS;
@@ -2670,6 +3132,7 @@ mod review_threads {
                 thread: None,
             },
             device: "a test".into(),
+            finder: None,
         };
         // Odd while the owner is in the middle of something.
         let seq = Arc::new(AtomicU64::new(0));
