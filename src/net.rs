@@ -83,6 +83,11 @@ const LEFT_ALONE: Duration = Duration::from_secs(60);
 const V6_WAIT: Duration = Duration::from_millis(1000);
 const V4_WAIT: Duration = Duration::from_secs(3);
 
+/// How long it is left at that when it could not be told which way gets through, before
+/// it is looked into again. It cannot be told when nothing gets through, and then looking
+/// up the name of the site alone can take as long as the machine waits for an answer.
+const LOOK_AGAIN: Duration = Duration::from_secs(30);
+
 /// What is said of a track when the site could not be asked about it at all: the net is
 /// down, or the machine is not on it. That is nothing against the track, which is as it
 /// was, and it is tried again whenever its turn comes.
@@ -432,8 +437,9 @@ pub struct Net {
     news: Condvar,
     ask: Box<Ask>,
     reach: Box<Reach>,
-    /// Whether `yt-dlp` is told to keep to IPv4. `None` until that has been found out.
-    v4_only: Mutex<Option<bool>>,
+    /// Whether `yt-dlp` is told to keep to IPv4, with when that was last looked into.
+    /// `None` until it has been found out.
+    v4_only: Mutex<(Option<bool>, Option<Instant>)>,
     /// It is `yt-dlp` that is asked, and so `yt-dlp` has to be there.
     wants_tool: bool,
 }
@@ -456,7 +462,7 @@ impl Net {
             news: Condvar::new(),
             ask,
             reach,
-            v4_only: Mutex::new(None),
+            v4_only: Mutex::new((None, None)),
             wants_tool: false,
         }
     }
@@ -676,10 +682,12 @@ impl Net {
         // The lock is held while this is found out: whoever else asks waits for the one
         // answer.
         let mut known = self.v4_only.lock().unwrap_or_else(PoisonError::into_inner);
-        if known.is_none() {
-            *known = (self.reach)();
+        let (keep, looked) = *known;
+        let lately = looked.is_some_and(|looked| looked.elapsed() < LOOK_AGAIN);
+        if keep.is_none() && !lately {
+            *known = ((self.reach)(), Some(Instant::now()));
         }
-        known.unwrap_or(false)
+        known.0.unwrap_or(false)
     }
 }
 
@@ -1571,11 +1579,33 @@ mod tests {
             let reach = move || answers.lock().unwrap().pop().expect("asked too often");
             Net::asking_with(Box::new(ask), Box::new(reach))
         };
-        // Twice it cannot be told, and the third time IPv6 is found to get through.
-        for id in ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc", "ddddddddddd"] {
-            net.facts(&other(id)).expect("facts");
-        }
-        assert_eq!(*told.lock().unwrap(), [false, false, false, false]);
+        // Twice it cannot be told, and the third time IPv6 is found to get through. It is
+        // not looked into for every track: one that cannot be told is left at that for
+        // a while.
+        let long_ago = Instant::now().checked_sub(LOOK_AGAIN + Duration::from_secs(1));
+        let ids = [
+            "aaaaaaaaaaa",
+            "bbbbbbbbbbb",
+            "ccccccccccc",
+            "ddddddddddd",
+            "eeeeeeeeeee",
+        ];
+        net.facts(&other(ids[0])).expect("facts");
+        net.facts(&other(ids[1])).expect("facts");
+        assert_eq!(
+            answers.lock().unwrap().len(),
+            2,
+            "it was looked into again at once"
+        );
+        net.v4_only.lock().unwrap().1 = long_ago;
+        net.facts(&other(ids[2])).expect("facts");
+        assert_eq!(answers.lock().unwrap().len(), 1);
+        net.v4_only.lock().unwrap().1 = long_ago;
+        net.facts(&other(ids[3])).expect("facts");
+        // Once it is known, it is known, however long ago that was.
+        net.v4_only.lock().unwrap().1 = long_ago;
+        net.facts(&other(ids[4])).expect("facts");
+        assert_eq!(*told.lock().unwrap(), [false; 5]);
         assert!(answers.lock().unwrap().is_empty());
     }
 
