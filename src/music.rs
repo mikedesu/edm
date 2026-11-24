@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,7 +18,7 @@ use crate::cover::{Backdrop, Covers, Laid, Room};
 use crate::effects::{self, Scene};
 use crate::library::{self, Places, Saved};
 use crate::media;
-use crate::net::{self, Address, Net};
+use crate::net::{self, Address, Kind, Listed, Net};
 use crate::playlist::{self, Playlist, Scroll};
 use crate::tags::{self, Tag, Tags};
 use crate::term::{Blitter, Button, Key, Mouse, MouseDid, PanelId, Term};
@@ -70,6 +71,7 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
             ("", "page up and down stop there; home and end go there"),
             ("enter", "play the file under the cursor"),
             ("a", "add music from the folders on disk"),
+            ("u", "add a video or a playlist of YouTube by its address"),
             ("d", "remove the file under the cursor"),
             ("J  K", "move it down, up"),
             ("/", "show only files with what is typed in title or path"),
@@ -131,12 +133,13 @@ const LIST_KEYS: &[(&str, &str)] = &[
     ("enter", "play"),
     ("space", "pause"),
     ("a", "add"),
+    ("u", "url"),
     ("/", "filter"),
     ("?", "keys"),
     ("tab", "visual"),
+    ("q", "quit"),
     ("w", "save"),
     ("o", "open"),
-    ("q", "quit"),
 ];
 
 /// What the keys do while the list of keys is up.
@@ -176,7 +179,18 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
 const EMPTY_LIST: &[&str] = &[
     "The playlist is empty.",
     "Enter brings up the folders on disk, to add music from.",
+    "u takes the address of a video or a playlist of YouTube.",
 ];
+
+/// What to say where the playlist would be when there is nothing in it yet, and a
+/// playlist on the net is being read that will put something there.
+const LIST_COMING: &[&str] = &[
+    "A playlist of YouTube is being read.",
+    "What is in it comes in here as YouTube lists it.",
+];
+
+/// What the note line says of an address that has not been typed yet.
+const ADDRESS_WANTED: &str = "of a video or a playlist of YouTube";
 
 /// What to say where the playlist would be when no file in it passes the filter.
 const NOTHING_PASSES: &[&str] = &[
@@ -487,6 +501,8 @@ struct Player {
     /// How many tracks on the net have failed one after another, with nothing between
     /// them that played.
     lost: usize,
+    /// The playlists on the net that are being read, each on a thread of its own.
+    reading: Vec<Reading>,
     /// What was typed to show only some of the playlist. Empty when all of it shows.
     filter: String,
     /// The places in the playlist of the files that pass the filter, in order. `None`
@@ -602,6 +618,7 @@ impl Player {
             tags,
             net,
             lost: 0,
+            reading: Vec::new(),
             filter: String::new(),
             shown: None,
             scroll: Scroll::default(),
@@ -631,6 +648,7 @@ impl Player {
             (Over::Browser(_), _) => At::Browser,
             (Over::Filter, _) => At::Filter,
             (Over::Save(_), _) => At::Save,
+            (Over::Address(_), _) => At::Address,
             (Over::Picker(_), _) => At::Picker,
             (Over::Nothing, true) => At::Visual,
             (Over::Nothing, false) => At::List,
@@ -715,10 +733,12 @@ impl Player {
             return;
         };
         let chosen = browser.chosen();
+        // What the folders hold is files and folders, and no address of anything.
         let library::Gathered {
             tracks: files,
             mut said,
             known,
+            lists: _,
         } = library::expand(&chosen, &media::no_sound_in);
         self.note_said(known);
         if files.is_empty() {
@@ -853,6 +873,192 @@ impl Player {
         }
         self.changed = true;
         true
+    }
+
+    /// Ask for the address of something on the net to add to the playlist.
+    fn ask_for_address(&mut self) {
+        self.over = Over::Address(String::new());
+        self.changed = true;
+    }
+
+    /// Hand a key to the address that is being typed. Returns `false` if none is. While
+    /// one is, every key is its own. An address is mostly not typed at all: it is put in
+    /// by the terminal from what was copied elsewhere, and comes as keys all the same.
+    fn address_key(&mut self, key: Key) -> bool {
+        let Over::Address(typed) = &mut self.over else {
+            return false;
+        };
+        match key {
+            Key::Char(letter) => typed.push(letter),
+            Key::Backspace => {
+                typed.pop();
+            }
+            Key::Enter => self.add_typed(),
+            Key::Escape => self.over = Over::Nothing,
+            _ => {}
+        }
+        self.changed = true;
+        true
+    }
+
+    /// What there is to say of the address typed so far: what it leads to, or why it will
+    /// not do. More than one can be typed, with spaces between them.
+    fn address_hint(&self, typed: &str) -> String {
+        match addresses(typed) {
+            Err(reason) => reason,
+            Ok(found) => match found.as_slice() {
+                [] => ADDRESS_WANTED.into(),
+                [one] if one.kind == Kind::List => "a playlist of YouTube".into(),
+                [_] => "a video of YouTube".into(),
+                several => format!("{} addresses of YouTube", several.len()),
+            },
+        }
+    }
+
+    /// Add what the addresses that were typed lead to. A video goes to the end of the
+    /// playlist at once, and a playlist is read, which takes a while. With an address
+    /// among them that will not do, the typing is left as it is, with the reason beside
+    /// it. With nothing typed, nothing is added.
+    fn add_typed(&mut self) {
+        let Over::Address(typed) = &self.over else {
+            return;
+        };
+        let Ok(found) = addresses(typed) else {
+            return;
+        };
+        self.over = Over::Nothing;
+        if found.is_empty() {
+            return;
+        }
+        if let Some(trouble) = self.net.trouble() {
+            return self.say(trouble);
+        }
+        let (lists, tracks): (Vec<Address>, Vec<Address>) = found
+            .into_iter()
+            .partition(|found| found.kind == Kind::List);
+        let mut news = Vec::new();
+        if !tracks.is_empty() {
+            news.push(format!("added {}", count_of(tracks.len(), "file")));
+            self.add(tracks.iter().map(Address::as_path).collect());
+        }
+        match lists.len() {
+            0 => {}
+            1 => news.push("reading a playlist of YouTube".into()),
+            count => news.push(format!("reading {count} playlists of YouTube")),
+        }
+        for list in lists {
+            self.read_list(list);
+        }
+        self.say(news.join("; "));
+    }
+
+    /// What to say where the playlist would be, when there is nothing in it to show.
+    fn says_when_empty(&self) -> &'static [&'static str] {
+        if self.shown.is_some() {
+            NOTHING_PASSES
+        } else if !self.reading.is_empty() {
+            LIST_COMING
+        } else {
+            EMPTY_LIST
+        }
+    }
+
+    /// Read the playlist on the net at `address`, on a thread of its own. What it holds
+    /// goes to the end of this playlist as it comes in: `take_in` sees to that.
+    fn read_list(&mut self, address: Address) {
+        let (send, came) = mpsc::channel();
+        let net = Arc::clone(&self.net);
+        thread::spawn(move || {
+            // If nobody listens any more, the player has ended, and so does this.
+            let read = net.list(&address, &mut |listed| {
+                let _ = send.send(Came::Track(listed));
+            });
+            let _ = send.send(Came::Done(read));
+        });
+        self.reading.push(Reading { came, begun: false });
+    }
+
+    /// Take in what the playlists on the net that are being read have handed over since
+    /// the last time. This is done every time round the loop.
+    ///
+    /// The tracks go to the end of the playlist, and go by what their own playlist called
+    /// them. Nothing else moves for them: not the cursor, and not what a filter shows,
+    /// except that a track which passes the filter shows. If nothing is playing when the
+    /// first of a playlist comes in, it starts.
+    fn take_in(&mut self) {
+        if self.reading.is_empty() {
+            return;
+        }
+        let mut reading = std::mem::take(&mut self.reading);
+        reading.retain_mut(|reading| {
+            let mut tracks = Vec::new();
+            let mut done = None;
+            loop {
+                match reading.came.try_recv() {
+                    Ok(Came::Track(listed)) => tracks.push(listed),
+                    Ok(Came::Done(read)) => done = Some(read),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    // The one that read it fell over.
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        done.get_or_insert(Err("it could not be read to its end".into()));
+                        break;
+                    }
+                }
+            }
+            if !tracks.is_empty() {
+                self.arrive(tracks, !reading.begun);
+                reading.begun = true;
+            }
+            let Some(read) = done else {
+                return true;
+            };
+            let news = match read {
+                Ok(read) if read.tracks == 0 => "there is nothing to play in that playlist".into(),
+                Ok(read) => {
+                    let mut news = format!("added {}", count_of(read.tracks, "file"));
+                    if let Some(title) = &read.title {
+                        news += &format!(" from {title}");
+                    }
+                    if read.left_out > 0 {
+                        news += &format!("; {} that cannot be had left out", read.left_out);
+                    }
+                    news
+                }
+                Err(reason) => {
+                    let news = format!("a playlist of YouTube could not be read: {reason}");
+                    self.notes.push(news.clone());
+                    news
+                }
+            };
+            self.say(news);
+            false
+        });
+        // A playlist that was begun on meanwhile is being read too.
+        reading.append(&mut self.reading);
+        self.reading = reading;
+    }
+
+    /// Put tracks that a playlist on the net handed over at the end of this playlist. If
+    /// they are the `first` of their playlist and nothing is loaded, the first of them
+    /// that will play starts.
+    fn arrive(&mut self, tracks: Vec<Listed>, first: bool) {
+        let mut paths = Vec::with_capacity(tracks.len());
+        for track in tracks {
+            let path = track.address.as_path();
+            if let Some(title) = track.title {
+                let (title, duration) = (Some(title), track.duration);
+                self.tags.seed(&path, Tag::Sound { title, duration });
+            }
+            paths.push(path);
+        }
+        let at = self.list.add(paths);
+        if self.shown.is_some() {
+            self.sift_in_place();
+        }
+        if first && self.deck.loaded.is_none() {
+            self.start_from(at as isize, 1, 0.0);
+        }
+        self.changed = true;
     }
 
     /// Ask for the name to save the playlist under, starting from the one it has.
@@ -1626,7 +1832,8 @@ impl Player {
     /// keys has nothing else to say there.
     fn note_names_keys(&self) -> bool {
         self.help.is_some()
-            || (self.news.is_none() && !matches!(self.over, Over::Filter | Over::Save(_)))
+            || (self.news.is_none()
+                && !matches!(self.over, Over::Filter | Over::Save(_) | Over::Address(_)))
     }
 
     /// The key that a click on column `x` of the note line comes to: the one named there.
@@ -1714,7 +1921,7 @@ impl Player {
         let top = match &self.over {
             Over::Browser(browser) => browser.scroll.top,
             Over::Picker(picker) => picker.scroll.top,
-            Over::Nothing | Over::Filter | Over::Save(_) => self.scroll.top,
+            Over::Nothing | Over::Filter | Over::Save(_) | Over::Address(_) => self.scroll.top,
         };
         (first..first + height)
             .contains(&y)
@@ -1732,8 +1939,8 @@ impl Player {
                 self.changed = true;
                 return;
             }
-            // The mouse has nothing to say to a name that is being typed.
-            (At::Save | At::Visual, _) => return,
+            // The mouse has nothing to say to a name or an address that is being typed.
+            (At::Save | At::Address | At::Visual, _) => return,
             (_, Over::Browser(browser)) => browser.entries().len(),
             (_, Over::Picker(picker)) => picker.lists.len(),
             (_, _) => self.rows(),
@@ -1856,7 +2063,7 @@ impl Player {
                 picker.scroll.cursor = grab.line;
                 self.open_picked();
             }
-            Over::Save(_) => return,
+            Over::Save(_) | Over::Address(_) => return,
             Over::Nothing | Over::Filter => {
                 // A filter that is being typed is kept, as Enter keeps it.
                 self.over = Over::Nothing;
@@ -1898,7 +2105,7 @@ impl Player {
                 }
                 Over::Picker(picker) => picker.scroll.roll(by, picker.lists.len(), page),
                 // The playlist shows under these, and behind a visual it is not seen.
-                Over::Nothing | Over::Filter | Over::Save(_) if !self.visual => {
+                Over::Nothing | Over::Filter | Over::Save(_) | Over::Address(_) if !self.visual => {
                     let rows = self.rows();
                     self.scroll.roll(by, rows, page);
                 }
@@ -1993,17 +2200,14 @@ fn draw_playlist(
         paused: player.deck.paused,
         waiting: player.deck.waiting(),
         scroll: player.scroll,
-        empty: if player.shown.is_some() {
-            NOTHING_PASSES
-        } else {
-            EMPTY_LIST
-        },
+        empty: player.says_when_empty(),
         cover,
     };
     views::draw_list(term, &frame, &list);
     let passing = format!("{} of {}", player.rows(), player.list.len());
-    let name_hint = match &player.over {
+    let hint = match &player.over {
         Over::Save(typed) => player.name_hint(typed),
+        Over::Address(typed) => player.address_hint(typed),
         _ => String::new(),
     };
     let note = match (&player.over, &player.news) {
@@ -2016,7 +2220,12 @@ fn draw_playlist(
         (Over::Save(typed), _) => Note::Prompt {
             label: "save as:",
             typed,
-            hint: &name_hint,
+            hint: &hint,
+        },
+        (Over::Address(typed), _) => Note::Prompt {
+            label: "address:",
+            typed,
+            hint: &hint,
         },
         (_, Some((news, _))) => Note::News(news),
         (_, None) => Note::Keys(player.keys_for()),
@@ -2197,8 +2406,40 @@ enum Over {
     Filter,
     /// The name to save the playlist under is being typed. This holds what has been so far.
     Save(String),
+    /// The address of something on the net is being typed, to add what it leads to.
+    Address(String),
     /// The saved playlists, to open one of.
     Picker(Picker),
+}
+
+/// A playlist on the net that is being read.
+struct Reading {
+    /// What its reader hands over.
+    came: Receiver<Came>,
+    /// Some of it has come in already.
+    begun: bool,
+}
+
+/// What the reader of a playlist on the net hands over.
+enum Came {
+    /// A track of it.
+    Track(Listed),
+    /// The end of it, and what the reading came to.
+    Done(std::result::Result<net::ListRead, String>),
+}
+
+/// The addresses in what was typed, with spaces between them, each of something that can
+/// be played. If one of them will not do, the reason why it will not.
+fn addresses(typed: &str) -> std::result::Result<Vec<Address>, String> {
+    let read = |word: &str| match net::address(word) {
+        None => Err("that is no address of YouTube".to_string()),
+        Some(Err(reason)) => Err(reason),
+        Some(Ok(address)) => match address.trouble() {
+            Some(trouble) => Err(trouble),
+            None => Ok(address),
+        },
+    };
+    typed.split_whitespace().map(read).collect()
 }
 
 /// The saved playlists as they were found when they were brought up.
@@ -2240,6 +2481,8 @@ enum At {
     Filter,
     /// The playlist, with the name to save it under being typed.
     Save,
+    /// The playlist, with the address of something to add being typed.
+    Address,
     /// The saved playlists, over the playlist.
     Picker,
     /// The list of keys, over everything.
@@ -2448,6 +2691,9 @@ pub struct Start {
     /// What playlists said of the tracks on the net among them: what each is called, and
     /// how long it is.
     pub known: Vec<library::Said>,
+    /// The playlists on the net that were named. What they hold is not known yet: it is
+    /// read once the player is up, and comes in at the end of the playlist.
+    pub lists: Vec<Address>,
 }
 
 /// Run the music player on what `start` holds. The first file of the playlist that will
@@ -2503,6 +2749,15 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
     let tags = Tags::new(Arc::clone(&net));
     let mut player = Player::new(deck, tags, net, places, start.tracks, start.saved, notes);
     player.note_said(start.known);
+    let lists = start.lists.len();
+    for list in start.lists {
+        player.read_list(list);
+    }
+    match lists {
+        0 => {}
+        1 => player.say("reading a playlist of YouTube".into()),
+        _ => player.say(format!("reading {lists} playlists of YouTube")),
+    }
     // The playlist is what the player shows. A visual shows from the start only when the
     // command line asked for one.
     player.visual = options.effect.is_some() || options.auto.is_some();
@@ -2591,6 +2846,7 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
                 || player.browser_key(key)
                 || player.filter_key(key)
                 || player.save_key(key)
+                || player.address_key(key)
                 || player.picker_key(key);
             if taken {
                 continue;
@@ -2641,6 +2897,7 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
                 (Key::Char('K'), At::List) => player.shift_under_cursor(false),
                 (Key::Char('/'), At::List) => player.over = Over::Filter,
                 (Key::Escape, At::List) => player.end_filter(),
+                (Key::Char('u'), At::List) => player.ask_for_address(),
                 (Key::Char('w'), At::List) => player.ask_for_name(),
                 (Key::Char('o'), At::List) => player.open_picker(),
                 _ => {}
@@ -2650,6 +2907,7 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
         if player.collect_tags() {
             stale = true;
         }
+        player.take_in();
         player.scrub_along();
         player.pull_along();
         player.follow();
@@ -2688,12 +2946,18 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
         let paused = player.deck.paused;
         let at = player.at();
         match at {
-            At::List | At::Browser | At::Filter | At::Save | At::Picker | At::Help => {
+            At::List
+            | At::Browser
+            | At::Filter
+            | At::Save
+            | At::Address
+            | At::Picker
+            | At::Help => {
                 // The time in the bar moves on while a file plays. Behind the playlist the
                 // cover changes when it has been read, and when the one before it has
                 // stayed up long enough. Nothing else changes by itself.
                 let moving = player.deck.loaded.is_some() && !paused;
-                let on_playlist = matches!(at, At::List | At::Filter | At::Save);
+                let on_playlist = matches!(at, At::List | At::Filter | At::Save | At::Address);
                 let cover = covers
                     .as_ref()
                     .and_then(|covers| covers.showing(frame_start));
@@ -3467,6 +3731,280 @@ mod tests {
         }
         // And what it is called is asked for with the rest of what the playlist wants.
         assert_eq!(player.tags.asked_next(), Some(Path::new(ZOO)));
+    }
+
+    const CHILL: &str = "https://www.youtube.com/playlist?list=PLOtNYlNIGer0jmWpFtTWqMkfP56iuZg1w";
+
+    /// A net that knows one playlist, with three videos in it and one that is private.
+    fn net_with_a_playlist() -> Net {
+        net::testing::listing(|address| match address {
+            CHILL => Ok(vec![
+                net::testing::listed("wOMwO5T3yT4", "SPACE TRIP", 2247),
+                r#"{"id": "privatevid1", "title": "[Private video]", "ie_key": "Youtube"}"#.into(),
+                net::testing::listed("GBUCmMxmup0", "LONG NIGHTS", 2625),
+                net::testing::listed("WI4-HUn8dFc", "SPACE TRIP II", 2756),
+            ]),
+            a if a.ends_with("list=PLempty") => Ok(Vec::new()),
+            _ => Err("ERROR: [youtube:tab] PLgone: The playlist does not exist.".into()),
+        })
+    }
+
+    /// Take in what the playlists that are being read hand over, until all of them have
+    /// been read to their ends.
+    fn read_to_the_end(player: &mut Player) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !player.reading.is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "a playlist was never read to its end"
+            );
+            player.take_in();
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn type_address(player: &mut Player, address: &str) {
+        for letter in address.chars() {
+            assert!(player.address_key(Key::Char(letter)));
+        }
+    }
+
+    fn typed_address(player: &Player) -> Option<&str> {
+        match &player.over {
+            Over::Address(typed) => Some(typed),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn an_address_that_is_typed_adds_the_video_it_leads_to() {
+        let mut player = player_of(&["/m/a.mp3"], net::testing::answering(site));
+        player.play(0);
+        assert!(
+            !player.address_key(Key::Char('x')),
+            "nothing is being typed yet"
+        );
+        player.ask_for_address();
+        assert_eq!(player.at(), At::Address);
+        assert_eq!(player.address_hint(""), ADDRESS_WANTED);
+        // Every key is a letter of it here, the ones that do something elsewhere too.
+        type_address(&mut player, "youtu.be/jNQXAC9IVRw?si=q n p");
+        assert_eq!(
+            typed_address(&player),
+            Some("youtu.be/jNQXAC9IVRw?si=q n p")
+        );
+        assert_eq!(loaded(&player), Some("A"));
+        for _ in " n p".chars() {
+            assert!(player.address_key(Key::Backspace));
+        }
+        assert_eq!(
+            player.address_hint(typed_address(&player).unwrap()),
+            "a video of YouTube"
+        );
+        assert!(player.address_key(Key::Enter));
+        assert_eq!(player.at(), At::List);
+        // It is at the end of the playlist, written the one way, with the cursor on it,
+        // and what was playing plays on.
+        assert_eq!(player.list.get(1), Some(Path::new(ZOO)));
+        assert_eq!(player.scroll.cursor, 1);
+        assert_eq!(loaded(&player), Some("A"));
+        assert_eq!(news(&player), Some("added 1 file"));
+        assert!(player.list.changed() || player.list.saved().is_none());
+
+        // With nothing playing, it starts.
+        let mut player = player_of(&[], net::testing::answering(site));
+        player.ask_for_address();
+        type_address(&mut player, RICK);
+        assert!(player.address_key(Key::Enter));
+        assert_eq!(player.list.playing(), Some(0));
+        assert_eq!(player.deck.loaded.as_ref().unwrap().path, Path::new(RICK));
+    }
+
+    #[test]
+    fn an_address_that_will_not_do_is_not_added_and_says_why() {
+        let mut player = player_of(&["/m/a.mp3"], net::testing::unasked());
+        for (typed, why) in [
+            ("song.mp3", "that is no address of YouTube"),
+            ("/music/song.mp3", "that is no address of YouTube"),
+            (
+                "https://example.com/a.mp3",
+                "edm plays from YouTube, and from nowhere else on the net",
+            ),
+            (
+                "https://www.youtube.com/@jawed",
+                "it names neither a video nor a playlist of YouTube",
+            ),
+            (
+                "https://youtu.be/short",
+                "that is not what YouTube calls a video",
+            ),
+            (
+                "spotify:track:4cOdK2wGLETKBW3PvgPWqT",
+                "edm cannot play from Spotify yet",
+            ),
+            // One that will do, and one after it that will not.
+            (
+                "youtu.be/jNQXAC9IVRw song.mp3",
+                "that is no address of YouTube",
+            ),
+        ] {
+            player.ask_for_address();
+            type_address(&mut player, typed);
+            assert_eq!(player.address_hint(typed), why, "{typed}");
+            // Enter leaves the typing as it is, with the reason beside it.
+            assert!(player.address_key(Key::Enter));
+            assert_eq!(typed_address(&player), Some(typed));
+            assert_eq!(player.list.len(), 1, "{typed}");
+            // Escape leaves without adding anything.
+            assert!(player.address_key(Key::Escape));
+            assert_eq!(player.at(), At::List);
+            assert_eq!(player.list.len(), 1);
+        }
+        // Enter on nothing at all is a way out too.
+        player.ask_for_address();
+        type_address(&mut player, "   ");
+        assert!(player.address_key(Key::Enter));
+        assert_eq!(player.at(), At::List);
+        assert_eq!(news(&player), None);
+        // The other keys do nothing while it is typed, and the mouse has no say in it.
+        player.ask_for_address();
+        assert!(player.address_key(Key::Up));
+        assert!(player.address_key(Key::Tab));
+        click(&mut player, 2);
+        assert_eq!(player.at(), At::Address);
+        assert_eq!(player.list.playing(), None);
+    }
+
+    #[test]
+    fn several_addresses_typed_at_once_are_all_added() {
+        let mut player = player_of(&[], net_with_a_playlist());
+        player.ask_for_address();
+        let typed = format!("  {ZOO}   youtu.be/dQw4w9WgXcQ {CHILL}\t");
+        type_address(&mut player, &typed);
+        assert_eq!(player.address_hint(&typed), "3 addresses of YouTube");
+        assert!(player.address_key(Key::Enter));
+        assert_eq!(
+            news(&player),
+            Some("added 2 files; reading a playlist of YouTube")
+        );
+        assert_eq!(
+            player.list.tracks(),
+            [PathBuf::from(ZOO), PathBuf::from(RICK)]
+        );
+        assert_eq!(player.reading.len(), 1);
+        read_to_the_end(&mut player);
+        assert_eq!(player.list.len(), 5);
+        // A playlist alone says that it is one, and two say how many.
+        assert_eq!(player.address_hint(CHILL), "a playlist of YouTube");
+        player.ask_for_address();
+        type_address(&mut player, &format!("{CHILL} {CHILL}"));
+        assert!(player.address_key(Key::Enter));
+        assert_eq!(news(&player), Some("reading 2 playlists of YouTube"));
+        read_to_the_end(&mut player);
+        assert_eq!(player.list.len(), 11);
+    }
+
+    #[test]
+    fn a_playlist_of_the_net_comes_in_at_the_end_and_starts_if_nothing_plays() {
+        let mut player = player_of(&[], net_with_a_playlist());
+        let chill = net::address(CHILL).unwrap().unwrap();
+        player.read_list(chill.clone());
+        read_to_the_end(&mut player);
+        let tracks: Vec<_> = player.list.tracks().to_vec();
+        assert_eq!(
+            tracks,
+            [
+                PathBuf::from("https://www.youtube.com/watch?v=wOMwO5T3yT4"),
+                PathBuf::from("https://www.youtube.com/watch?v=GBUCmMxmup0"),
+                PathBuf::from("https://www.youtube.com/watch?v=WI4-HUn8dFc"),
+            ]
+        );
+        // They go by what the playlist called them, with nobody asked about any of them.
+        assert_eq!(player.tags.title(&tracks[1]), "LONG NIGHTS");
+        assert_eq!(player.tags.duration(&tracks[1]), Some(2625.0));
+        assert_eq!(player.summary(), "3 files   2:07:08");
+        // The first of them plays, and the one that is private is said to be left out.
+        assert_eq!(player.list.playing(), Some(0));
+        assert_eq!(loaded(&player), Some("SPACE TRIP"));
+        assert_eq!(
+            news(&player),
+            Some("added 3 files from A list of the test; 1 that cannot be had left out")
+        );
+        assert!(player.notes.is_empty());
+
+        // Read again while something plays: nothing moves but the end of the playlist.
+        player.scroll.cursor = 1;
+        player.read_list(chill);
+        read_to_the_end(&mut player);
+        assert_eq!(player.list.len(), 6);
+        assert_eq!(player.list.playing(), Some(0));
+        assert_eq!(player.scroll.cursor, 1);
+        assert_eq!(loaded(&player), Some("SPACE TRIP"));
+    }
+
+    #[test]
+    fn a_playlist_that_comes_in_while_a_filter_is_on_shows_what_passes() {
+        let mut player = player_of(&["/m/space.mp3", "/m/other.mp3"], net_with_a_playlist());
+        type_filter(&mut player, "space");
+        player.filter_key(Key::Enter);
+        assert_eq!(player.rows(), 1);
+        player.read_list(net::address(CHILL).unwrap().unwrap());
+        read_to_the_end(&mut player);
+        assert_eq!(player.list.len(), 5);
+        // The two that are called SPACE TRIP, and the file there was. The filter stays.
+        assert_eq!(player.rows(), 3);
+        assert_eq!(player.filter, "space");
+        // Nothing was playing, so the first of what came in plays: the first that shows.
+        assert_eq!(player.list.playing(), Some(2));
+        assert_eq!(loaded(&player), Some("SPACE TRIP"));
+    }
+
+    #[test]
+    fn a_playlist_that_is_empty_or_cannot_be_read_says_so_and_adds_nothing() {
+        let mut player = player_of(&["/m/a.mp3"], net_with_a_playlist());
+        let gone = "https://www.youtube.com/playlist?list=PLgone";
+        player.read_list(net::address(gone).unwrap().unwrap());
+        read_to_the_end(&mut player);
+        assert_eq!(player.list.len(), 1);
+        let said = "a playlist of YouTube could not be read: the playlist does not exist";
+        assert_eq!(news(&player), Some(said));
+        assert_eq!(player.notes, [said], "it is in the report too");
+
+        let empty = "https://www.youtube.com/playlist?list=PLempty";
+        player.read_list(net::address(empty).unwrap().unwrap());
+        read_to_the_end(&mut player);
+        assert_eq!(player.list.len(), 1);
+        assert_eq!(
+            news(&player),
+            Some("there is nothing to play in that playlist")
+        );
+        assert_eq!(player.list.playing(), None);
+    }
+
+    #[test]
+    fn with_nothing_being_read_there_is_nothing_to_take_in() {
+        let mut player = player(&["a"]);
+        player.take_in();
+        assert!(player.reading.is_empty());
+        assert_eq!(player.list.len(), 1);
+        assert_eq!(news(&player), None);
+    }
+
+    #[test]
+    fn an_empty_playlist_says_what_is_to_be_done_or_what_is_on_its_way() {
+        let mut player = player_of(&[], net_with_a_playlist());
+        assert_eq!(player.says_when_empty(), EMPTY_LIST);
+        player.read_list(net::address(CHILL).unwrap().unwrap());
+        assert_eq!(player.says_when_empty(), LIST_COMING);
+        read_to_the_end(&mut player);
+        // With a filter that nothing passes, it is the filter that is spoken of.
+        type_filter(&mut player, "nothing is called this");
+        assert_eq!(player.says_when_empty(), NOTHING_PASSES);
+        player.end_filter();
+        while player.list.len() > 0 {
+            player.remove_under_cursor();
+        }
+        assert_eq!(player.says_when_empty(), EMPTY_LIST);
     }
 
     #[test]
@@ -4281,7 +4819,8 @@ mod tests {
         let mut player = player_at_home(&scratch, &["a", "b"]);
         player.page = 10;
         player.play(0);
-        // The note is on line 12: " enter play   space pause   a add   / filter   ? keys ".
+        // The note is on line 12:
+        // " enter play   space pause   a add   u url   / filter   ? keys   tab visual   q quit ".
         let left = MouseDid::Down(Button::Left);
         assert_eq!(mouse(&mut player, left, 2, 12), Some(Key::Enter));
         assert_eq!(
@@ -4291,8 +4830,12 @@ mod tests {
         );
         assert_eq!(mouse(&mut player, left, 14, 12), Some(Key::Char(' ')));
         assert_eq!(mouse(&mut player, left, 28, 12), Some(Key::Char('a')));
-        assert_eq!(mouse(&mut player, left, 36, 12), Some(Key::Char('/')));
-        assert_eq!(mouse(&mut player, left, 46, 12), Some(Key::Char('?')));
+        assert_eq!(mouse(&mut player, left, 36, 12), Some(Key::Char('u')));
+        assert_eq!(mouse(&mut player, left, 44, 12), Some(Key::Char('/')));
+        assert_eq!(mouse(&mut player, left, 55, 12), Some(Key::Char('?')));
+        assert_eq!(mouse(&mut player, left, 64, 12), Some(Key::Tab));
+        // The key that ends the program is within reach where the line is cut short.
+        assert_eq!(mouse(&mut player, left, 77, 12), Some(Key::Char('q')));
         // Letting go there, and the right button, come to nothing.
         assert_eq!(mouse(&mut player, MouseDid::Up(Button::Left), 2, 12), None);
         assert_eq!(
@@ -4308,6 +4851,8 @@ mod tests {
         player.news = None;
         // Nor while something is typed on it.
         player.over = Over::Filter;
+        assert_eq!(mouse(&mut player, left, 2, 12), None);
+        player.over = Over::Address("https://youtu.be/".into());
         assert_eq!(mouse(&mut player, left, 2, 12), None);
         // With a filter on, it names other keys: " esc end the filter  ".
         type_filter(&mut player, "a");

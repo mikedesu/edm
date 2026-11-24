@@ -564,6 +564,9 @@ pub struct Gathered {
     pub said: Vec<String>,
     /// What the playlists among the things named say of the tracks on the net in them.
     pub known: Vec<Said>,
+    /// The playlists on the net among the things named. What they hold has to be fetched,
+    /// which takes a while: it is not among `tracks`.
+    pub lists: Vec<net::Address>,
 }
 
 /// One of the things named, as far as a look at the disk tells what it comes to.
@@ -605,7 +608,8 @@ pub fn expand(named: &[PathBuf], judge: &Judge<'_>) -> Gathered {
             Ok(Named::Net(address)) => match address.kind {
                 Kind::Track => Part::Tracks(vec![address.as_path()]),
                 Kind::List => {
-                    Part::Refused(format!("{shown}: a playlist of YouTube cannot be read yet"))
+                    gathered.lists.push(address);
+                    Part::Tracks(Vec::new())
                 }
             },
             Ok(Named::Folder(path)) => {
@@ -1356,6 +1360,34 @@ mod tests {
             gathered.said,
             ["spotify:track:4cOdK2wGLETKBW3PvgPWqT: edm cannot play from Spotify yet"]
         );
+        assert!(gathered.lists.is_empty());
+    }
+
+    #[test]
+    fn a_playlist_on_the_net_that_is_named_is_kept_apart_to_be_read_later() {
+        let never = |path: &Path| -> Option<String> { panic!("{} was read", path.display()) };
+        let list = "https://www.youtube.com/playlist?list=PLOtNYlNIGer0jmWpFtTWqMkfP56iuZg1w";
+        let named = [
+            PathBuf::from("https://youtu.be/jNQXAC9IVRw"),
+            PathBuf::from(format!("{list}&si=abc")),
+            PathBuf::from("https://www.youtube.com/playlist?list=PLanother"),
+        ];
+        let gathered = expand(&named, &never);
+        // What it holds is not known here, and nothing stands for it among the tracks.
+        assert_eq!(
+            gathered.tracks,
+            [PathBuf::from("https://www.youtube.com/watch?v=jNQXAC9IVRw")]
+        );
+        let lists: Vec<&str> = gathered.lists.iter().map(net::Address::text).collect();
+        assert_eq!(
+            lists,
+            [list, "https://www.youtube.com/playlist?list=PLanother"]
+        );
+        assert!(gathered.said.is_empty());
+        // Named alone, it leaves nothing to play for now, and nothing said against it.
+        let gathered = expand(&named[1..2], &never);
+        assert!(gathered.tracks.is_empty() && gathered.said.is_empty());
+        assert_eq!(gathered.lists.len(), 1);
     }
 
     #[test]

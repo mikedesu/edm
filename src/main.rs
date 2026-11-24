@@ -62,8 +62,10 @@ A playlist is not kept unless it is saved. Saved ones are .m3u8 files in
 ~/.local/share/edm/playlists.
 
 The address of a video of YouTube goes into the playlist as well, and its sound
-is played: https://www.youtube.com/watch?v=... or https://youtu.be/... It is
-yt-dlp that finds the sound, and that takes some seconds for each video.
+is played: https://www.youtube.com/watch?v=... or https://youtu.be/... The
+address of a playlist of YouTube stands for the videos in it, which come in at
+the end of the playlist as YouTube lists them. It is yt-dlp that finds the
+sound, and that takes some seconds for each video.
 
 What is named and is no sound or video is turned away, with the reason: text,
 a picture, a pipe or a device, an address of anything else. If nothing named is
@@ -741,6 +743,7 @@ fn play(options: &Options) -> Result<String> {
                 path: path.clone(),
             }),
             known: read.known,
+            lists: Vec::new(),
         };
         return Ok(music::run(options, start, notes)?.to_string());
     }
@@ -787,13 +790,18 @@ fn play(options: &Options) -> Result<String> {
     let mut gathered = library::expand(&options.paths, &media::no_sound_in);
     // A track on the net wants a program to ask where its sound is. Without that program
     // no such track can play, and it is better said once here than of each in its turn.
+    let far = |gathered: &library::Gathered| {
+        !gathered.lists.is_empty() || gathered.tracks.iter().any(|track| net::is_address(track))
+    };
     if let Some(trouble) = net::tool_trouble()
-        && gathered.tracks.iter().any(|track| net::is_address(track))
+        && far(&gathered)
     {
         gathered.tracks.retain(|track| !net::is_address(track));
+        gathered.lists.clear();
         gathered.said.insert(0, trouble);
     }
-    if gathered.tracks.is_empty() {
+    // A playlist on the net has nothing in it yet: it is read once the player is up.
+    if gathered.tracks.is_empty() && gathered.lists.is_empty() {
         return Err(turned_away(&gathered.said).into());
     }
     let start = Start {
@@ -801,6 +809,7 @@ fn play(options: &Options) -> Result<String> {
         said: gathered.said,
         saved: None,
         known: gathered.known,
+        lists: gathered.lists,
     };
     Ok(music::run(options, start, notes)?.to_string())
 }

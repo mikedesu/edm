@@ -40,6 +40,17 @@ const FORMAT: &str = "bestaudio/best[height<=480]/best";
 const TRACK: &str =
     "%(.{id,fulltitle,title,duration,is_live,live_status,channel,url,http_headers})j";
 
+/// What `yt-dlp` is asked to print of each track of a playlist, as a line of JSON for
+/// each, without asking the site about the track itself.
+const LISTED: &str = "%(.{id,title,duration,ie_key,playlist_title})j";
+
+/// How long `yt-dlp` is given to read a playlist through. It asks the site for a hundred
+/// tracks at a time, and a playlist can hold thousands.
+const LIST_LIMIT: Duration = Duration::from_secs(600);
+
+/// What a playlist of YouTube calls a track that is in it and is not to be had.
+const NOT_TO_BE_HAD: &[&str] = &["[Private video]", "[Deleted video]"];
+
 /// How long `yt-dlp` waits for an answer from the net before it gives up on it, in seconds.
 const SOCKET_WAIT: &str = "15";
 
@@ -357,6 +368,27 @@ impl Stream {
     }
 }
 
+/// A track of a playlist on the net, as the playlist names it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Listed {
+    pub address: Address,
+    /// What the playlist calls it, and how long it says it is, in seconds.
+    pub title: Option<String>,
+    pub duration: Option<f64>,
+}
+
+/// What reading a playlist on the net came to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListRead {
+    /// What the playlist is called.
+    pub title: Option<String>,
+    /// How many tracks it handed over.
+    pub tracks: usize,
+    /// How many it names that are not to be had: private ones, ones that were taken
+    /// down, and what is no video at all.
+    pub left_out: usize,
+}
+
 /// Runs `yt-dlp` with these arguments, for no longer than the time given, and hands on
 /// each line it prints. An `Err` holds why it failed, in a few words. Tests put something
 /// in its place that needs no net.
@@ -389,6 +421,8 @@ pub struct Net {
     reach: Box<Reach>,
     /// Whether `yt-dlp` is told to keep to IPv4. `None` until that has been found out.
     v4_only: Mutex<Option<bool>>,
+    /// It is `yt-dlp` that is asked, and so `yt-dlp` has to be there.
+    wants_tool: bool,
 }
 
 impl Net {
@@ -397,7 +431,9 @@ impl Net {
         let ask = |arguments: &[String], limit: Duration, each: &mut dyn FnMut(&str)| {
             run(TOOL, arguments, limit, each)
         };
-        Self::asking_with(Box::new(ask), Box::new(only_v4_gets_through))
+        let mut net = Self::asking_with(Box::new(ask), Box::new(only_v4_gets_through));
+        net.wants_tool = true;
+        net
     }
 
     /// A net that asks with `ask`, and finds out which way gets through with `reach`.
@@ -408,7 +444,47 @@ impl Net {
             ask,
             reach,
             v4_only: Mutex::new(None),
+            wants_tool: false,
         }
+    }
+
+    /// Why nothing can be asked of this net, if nothing can: the program that does the
+    /// asking is not there.
+    pub fn trouble(&self) -> Option<String> {
+        self.wants_tool.then(tool_trouble).flatten()
+    }
+
+    /// Read the playlist at `address`, and hand each of its tracks to `each` as the site
+    /// hands them over, a hundred or so at a time. The tracks themselves are not asked
+    /// about: what the playlist says of each is all that is known of it. This takes as long
+    /// as the playlist is long.
+    pub fn list(
+        &self,
+        address: &Address,
+        each: &mut dyn FnMut(Listed),
+    ) -> Result<ListRead, String> {
+        let mut arguments = self.arguments();
+        arguments.extend(
+            ["--yes-playlist", "--flat-playlist", "--print", LISTED, "--"].map(String::from),
+        );
+        arguments.push(address.text().to_string());
+        let mut read = ListRead::default();
+        (self.ask)(&arguments, LIST_LIMIT, &mut |line| {
+            let Some(entry @ Value::Map(_)) = json::parse(line) else {
+                return;
+            };
+            if read.title.is_none() {
+                read.title = entry.text("playlist_title").map(str::to_string);
+            }
+            match listed_in(&entry) {
+                Some(listed) => {
+                    read.tracks += 1;
+                    each(listed);
+                }
+                None => read.left_out += 1,
+            }
+        })?;
+        Ok(read)
     }
 
     /// One who asks and falls over leaves nothing half-done here, so the others go on.
@@ -638,6 +714,27 @@ fn facts_in(answer: &Value) -> Facts {
             .filter(|duration| *duration > 0.0 && !live),
         live,
     }
+}
+
+/// The track that `entry`, a line of `yt-dlp` about one thing in a playlist, names. `None`
+/// if it is no video of YouTube, or one that is not to be had.
+fn listed_in(entry: &Value) -> Option<Listed> {
+    let id = entry.text("id").filter(|id| is_video(id))?;
+    // Where it says what kind of thing this is, it has to say that it is a video: a list
+    // of YouTube can hold other lists.
+    if entry.text("ie_key").is_some_and(|kind| kind != "Youtube") {
+        return None;
+    }
+    let title = entry.text("title").map(str::trim);
+    if title.is_some_and(|title| NOT_TO_BE_HAD.contains(&title)) {
+        return None;
+    }
+    let text = format!("https://www.youtube.com/watch?v={id}");
+    Some(Listed {
+        address: Address::new(Site::YouTube, Kind::Track, id, text),
+        title: title.filter(|title| !title.is_empty()).map(str::to_string),
+        duration: entry.number("duration").filter(|duration| *duration > 0.0),
+    })
 }
 
 /// The stream that `answer`, a line of `yt-dlp`, names. `None` if it names none, or
@@ -882,6 +979,32 @@ pub(crate) mod testing {
         Net::asking_with(Box::new(ask), Box::new(|| Some(false)))
     }
 
+    /// A net that answers with what `answer` gives for the address asked about, where
+    /// that is a playlist: the lines `yt-dlp` prints of what is in it.
+    pub fn listing(
+        answer: impl Fn(&str) -> Result<Vec<String>, String> + Send + Sync + 'static,
+    ) -> Net {
+        let ask = move |arguments: &[String], _: Duration, each: &mut dyn FnMut(&str)| {
+            let address = arguments.last().expect("an address is asked about");
+            match answer(address) {
+                Ok(lines) => {
+                    lines.iter().for_each(|line| each(line));
+                    Ok(())
+                }
+                Err(printed) => Err(why_failed(&printed)),
+            }
+        };
+        Net::asking_with(Box::new(ask), Box::new(|| Some(false)))
+    }
+
+    /// The line `yt-dlp` prints of a video in a playlist: what the site knows it by,
+    /// what it is called, and how many seconds long it is.
+    pub fn listed(id: &str, title: &str, seconds: u32) -> String {
+        format!(
+            r#"{{"id": "{id}", "title": "{title}", "duration": {seconds}, "ie_key": "Youtube", "playlist_title": "A list of the test"}}"#
+        )
+    }
+
     /// The line `yt-dlp` prints of a track with this title that is this many seconds
     /// long. Its stream holds good for six hours from now.
     pub fn track(title: &str, seconds: u32) -> String {
@@ -905,7 +1028,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{answering, track, track_until, unasked};
+    use super::testing::{answering, listed, listing, track, track_until, unasked};
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
@@ -1686,6 +1809,116 @@ mod tests {
         assert!(net.lock().asking.is_empty());
         fall.store(false, Ordering::SeqCst);
         assert!(net.facts(&zoo()).is_ok());
+    }
+
+    fn chill() -> Address {
+        address("https://www.youtube.com/playlist?list=PLOtNYlNIGer0jmWpFtTWqMkfP56iuZg1w")
+            .expect("an address")
+            .expect("of a playlist")
+    }
+
+    #[test]
+    fn a_playlist_hands_over_its_tracks_with_what_it_says_of_each() {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let net = {
+            let told = Arc::clone(&told);
+            let ask = move |arguments: &[String], limit: Duration, each: &mut dyn FnMut(&str)| {
+                assert_eq!(limit, LIST_LIMIT);
+                told.lock().unwrap().push(arguments.to_vec());
+                for line in [
+                    listed("wOMwO5T3yT4", "\\uff33\\uff30\\uff21\\uff23\\uff25 TRIP", 2247),
+                    // What a playlist holds of a video that is private, or was taken down.
+                    r#"{"id": "privatevid1", "title": "[Private video]", "ie_key": "Youtube"}"#.into(),
+                    r#"{"id": "deletedvid1", "title": "[Deleted video]", "ie_key": "Youtube"}"#.into(),
+                    // A list inside the list, and something that names nothing.
+                    r#"{"id": "PLOtNYlNIGer0jmWpFtTWqMkfP56iuZg1w", "title": "Another list", "ie_key": "YoutubeTab"}"#.into(),
+                    r#"{"id": "aaaaaaaaaaa", "title": "No video", "ie_key": "YoutubeTab"}"#.into(),
+                    r#"{"title": "No name"}"#.into(),
+                    "not a line of the answer".into(),
+                    // One that is live has no length, and one may have no title.
+                    r#"{"id": "rFZHOHl-L8A", "title": "lofi radio", "ie_key": "Youtube"}"#.into(),
+                    r#"{"id": "jNQXAC9IVRw", "duration": 19.0}"#.into(),
+                ] {
+                    each(&line);
+                }
+                Ok(())
+            };
+            Net::asking_with(Box::new(ask), Box::new(|| Some(false)))
+        };
+        let mut tracks = Vec::new();
+        let read = net
+            .list(&chill(), &mut |listed| tracks.push(listed))
+            .unwrap();
+        assert_eq!(
+            read,
+            ListRead {
+                title: Some("A list of the test".into()),
+                tracks: 3,
+                left_out: 5,
+            }
+        );
+        let listed: Vec<_> = tracks
+            .iter()
+            .map(|track| (track.address.text(), track.title.as_deref(), track.duration))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (
+                    "https://www.youtube.com/watch?v=wOMwO5T3yT4",
+                    Some("ＳＰＡＣＥ TRIP"),
+                    Some(2247.0)
+                ),
+                (
+                    "https://www.youtube.com/watch?v=rFZHOHl-L8A",
+                    Some("lofi radio"),
+                    None
+                ),
+                (
+                    "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+                    None,
+                    Some(19.0)
+                ),
+            ]
+        );
+        assert!(tracks.iter().all(|track| track.address.kind == Kind::Track));
+        let wanted: Vec<String> = [
+            "--no-warnings",
+            "--socket-timeout",
+            "15",
+            "--yes-playlist",
+            "--flat-playlist",
+            "--print",
+            LISTED,
+            "--",
+            "https://www.youtube.com/playlist?list=PLOtNYlNIGer0jmWpFtTWqMkfP56iuZg1w",
+        ]
+        .map(String::from)
+        .into();
+        assert_eq!(told.lock().unwrap()[0], wanted);
+        // Nothing of this is taken for what the tracks themselves have to say.
+        assert_eq!(net.peek(&tracks[0].address), None);
+    }
+
+    #[test]
+    fn a_playlist_that_is_empty_or_cannot_be_read_says_so() {
+        let net = listing(|address| match address {
+            a if a.ends_with("list=PLempty") => Ok(Vec::new()),
+            _ => Err("ERROR: [youtube:tab] PLgone: The playlist does not exist.".into()),
+        });
+        let empty = address("https://www.youtube.com/playlist?list=PLempty")
+            .unwrap()
+            .unwrap();
+        let mut none = |_: Listed| panic!("an empty playlist handed a track over");
+        assert_eq!(net.list(&empty, &mut none), Ok(ListRead::default()));
+        assert_eq!(
+            net.list(&chill(), &mut none),
+            Err("the playlist does not exist".into())
+        );
+        // A net of a test has nothing against being asked. The one that asks yt-dlp has,
+        // where yt-dlp is not there, and what it has against it is one thing every time.
+        assert_eq!(net.trouble(), None);
+        assert_eq!(Net::new().trouble(), tool_trouble());
     }
 
     fn arguments(of: &[&str]) -> Vec<String> {
