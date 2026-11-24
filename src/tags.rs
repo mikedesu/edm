@@ -6,13 +6,12 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
+use crate::library;
 use crate::media;
 
 /// Threads that read tags. Two get through a long playlist in half the time of one, and leave
@@ -256,50 +255,20 @@ fn work(queue: &Queue, answers: &Sender<(PathBuf, Tag)>, read: &dyn Fn(&Path) ->
 /// Read the tags of the file at `path`, and tell whether it can be played at all.
 fn read(path: &Path) -> Tag {
     // A file that is not there is found out without starting a program to look for it: an
-    // old playlist can name hundreds.
-    match fs::metadata(path) {
-        Ok(found) if found.is_dir() => return Tag::Bad("it is a folder".into()),
-        Ok(_) => {}
-        Err(e) => return Tag::Bad(why_unread(&e)),
+    // old playlist can name hundreds. And what is no file is never handed to one: a pipe
+    // would keep it waiting for good.
+    if let Some(trouble) = library::file_trouble(path) {
+        return Tag::Bad(trouble);
     }
     match media::probe_sound(path) {
-        Ok(info) if !info.has_audio => Tag::Bad("there is no sound in it".into()),
-        Ok(info) => Tag::Sound {
-            title: info.title,
-            duration: info.duration,
+        Ok(info) => match info.no_sound() {
+            Some(reason) => Tag::Bad(reason.into()),
+            None => Tag::Sound {
+                title: info.title,
+                duration: info.duration,
+            },
         },
-        Err(e) => Tag::Bad(why_unprobed(&e.to_string(), path)),
-    }
-}
-
-/// What ffprobe had against the file at `path`, out of everything it printed. Its last line
-/// is its verdict, after whatever the decoders had to say on the way, and starts with the
-/// name of the file, which whoever shows this has said already.
-fn why_unprobed(printed: &str, path: &Path) -> String {
-    let verdict = printed
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("ffprobe could not read it");
-    let name = format!("{}: ", path.display());
-    let verdict = verdict.strip_prefix(&name).unwrap_or(verdict);
-    // ffprobe starts its reasons with a capital letter, and this goes on in mid-sentence.
-    let mut letters = verdict.chars();
-    match letters.next() {
-        Some(first) if !verdict.starts_with("ffprobe") => {
-            first.to_lowercase().chain(letters).collect()
-        }
-        _ => verdict.to_string(),
-    }
-}
-
-/// Why a file could not be looked at, in a few words.
-fn why_unread(error: &io::Error) -> String {
-    match error.kind() {
-        io::ErrorKind::NotFound => "there is no such file".into(),
-        io::ErrorKind::PermissionDenied => "it may not be read".into(),
-        _ => error.to_string(),
+        Err(e) => Tag::Bad(e.to_string()),
     }
 }
 
@@ -485,27 +454,6 @@ mod tests {
             Tag::Bad("there is no such file".into())
         );
         assert_eq!(read(Path::new("/")), Tag::Bad("it is a folder".into()));
-    }
-
-    #[test]
-    fn of_all_ffprobe_prints_its_verdict_is_kept() {
-        let path = Path::new("/m/loose/broken.mp3");
-        let printed = "[mp3 @ 0x564a9f52adc0] Failed to read frame size: Could not seek to \
-                       1041.\n/m/loose/broken.mp3: Invalid argument\n";
-        assert_eq!(why_unprobed(printed, path), "invalid argument");
-        assert_eq!(
-            why_unprobed(
-                "/m/loose/broken.mp3: Invalid data found when processing input",
-                path
-            ),
-            "invalid data found when processing input"
-        );
-        // Something that is not about this file at all is passed on as it is.
-        assert_eq!(
-            why_unprobed("cannot run ffprobe (not found); is ffmpeg installed?", path),
-            "cannot run ffprobe (not found); is ffmpeg installed?"
-        );
-        assert_eq!(why_unprobed("\n", path), "ffprobe could not read it");
     }
 
     #[test]

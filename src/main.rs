@@ -27,7 +27,7 @@ mod views;
 use std::env;
 use std::fmt;
 use std::io::{self, IsTerminal};
-use std::path::{self, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use audio::Audio;
 use clock::Clock;
 use layout::Layout;
-use library::Saved;
+use library::{Named, Saved};
 use media::{VideoInfo, VideoPipe};
 use music::Start;
 use term::{Blitter, Caps, Key, Term};
@@ -58,6 +58,10 @@ in it, and an .m3u8 or .m3u playlist for the files it names. A playlist named al
 is opened under its own name. With nothing named the playlist starts out empty.
 A playlist is not kept unless it is saved. Saved ones are .m3u8 files in
 ~/.local/share/edm/playlists.
+
+What is named and is no sound or video is turned away, with the reason: text,
+a picture, an address, a pipe or a device. If nothing named is left to play,
+edm ends there and says why.
 
 Options:
   -b, --blitter <SET>   Glyph set: auto, half, quad, sex or oct [default: auto]
@@ -679,6 +683,23 @@ fn play_video(
     })
 }
 
+/// The most reasons that are given one by one when nothing that was named is left to play.
+const REASONS_GIVEN: usize = 12;
+
+/// What to say when nothing that was named is left to play: each reason on a line of its
+/// own, the way a shell would have them, so that a row of them can be read. A long row is
+/// cut short, and the rest counted.
+fn turned_away(reasons: &[String]) -> String {
+    let mut lines: Vec<&str> = reasons.iter().map(String::as_str).collect();
+    let more = lines.len().saturating_sub(REASONS_GIVEN);
+    lines.truncate(REASONS_GIVEN);
+    let counted = format!("and {more} more that cannot be played");
+    if more > 0 {
+        lines.push(&counted);
+    }
+    lines.join(&format!("\n{NAME}: "))
+}
+
 /// Play what `options` names, and return the report of how it went.
 fn play(options: &Options) -> Result<String> {
     if !io::stdout().is_terminal() {
@@ -694,80 +715,78 @@ fn play(options: &Options) -> Result<String> {
     if options.paths.is_empty() {
         return Ok(music::run(options, Start::default(), notes)?.to_string());
     }
+    // What each thing named is, as far as a look at the disk tells: a folder, a playlist,
+    // a file, or something that is turned away.
+    let told: Vec<_> = options
+        .paths
+        .iter()
+        .map(|named| library::tell(named))
+        .collect();
     // A playlist that is named alone is opened as itself: it keeps its name, and saving
     // it writes the file it came from.
-    let is_list = |path: &PathBuf| library::is_list(path) && path.is_file();
-    if let [only] = options.paths.as_slice()
-        && is_list(only)
-    {
-        let path = path::absolute(only)?;
-        let read = library::read_list(&path).map_err(|e| format!("{}: {e}", only.display()))?;
+    if let [Ok(Named::List(path))] = told.as_slice() {
+        let only = options.paths[0].display();
+        let read = library::read_list(path).map_err(|e| format!("{only}: {e}"))?;
         let start = Start {
             tracks: read.files,
             said: library::left_out_note(read.left_out).into_iter().collect(),
             saved: Some(Saved {
-                name: tags::stem(&path).into_owned(),
-                path,
+                name: tags::stem(path).into_owned(),
+                path: path.clone(),
             }),
         };
         return Ok(music::run(options, start, notes)?.to_string());
     }
     // A folder or a playlist among the things named makes it music, whatever the files
-    // turn out to be.
-    if options
-        .paths
+    // turn out to be. With files alone, the first that can be played decides what kind of
+    // playing this is, and a film is played by itself.
+    let music = told
         .iter()
-        .any(|path| path.is_dir() || is_list(path))
-    {
-        let (tracks, said) = library::expand(&options.paths);
-        if tracks.is_empty() {
-            return Err(said.join("; ").into());
-        }
-        let start = Start {
-            tracks,
-            said,
-            saved: None,
-        };
-        return Ok(music::run(options, start, notes)?.to_string());
-    }
-
-    // The first file that can be read decides what kind of playing this is. A list of music
-    // is not held up by one bad file: the music player skips those and says so.
-    let mut unreadable = Vec::new();
-    let readable = options.paths.iter().find_map(|path| {
-        media::probe(path)
-            .map_err(|e| unreadable.push(e.to_string()))
-            .ok()
-            .filter(|info| info.video.is_some() || info.has_audio)
-            .map(|info| (path, info))
-    });
-    let Some((path, info)) = readable else {
-        // ffprobe's own complaint names the file already.
-        let first = options.paths[0].display();
-        let reason = unreadable
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| format!("{first}: there is no video or sound in it"));
-        return Err(reason.into());
-    };
-    match &info.video {
-        Some(_) if options.paths.len() > 1 => {
-            Err(format!("{} is a video, and a video plays alone", path.display()).into())
-        }
-        Some(picture) => {
-            let report = play_video(options, path, picture, info.has_audio, notes)?;
-            Ok(report.to_string())
-        }
-        None => {
-            let (tracks, said) = library::expand(&options.paths);
-            let start = Start {
-                tracks,
-                said,
-                saved: None,
+        .any(|told| matches!(told, Ok(Named::Folder(_) | Named::List(_))));
+    if !music {
+        let mut refused = Vec::new();
+        let mut first = None;
+        for (named, told) in options.paths.iter().zip(&told) {
+            let named = named.display();
+            let found = match told {
+                Ok(Named::File(path)) => media::probe(path).map(|info| (path, info)),
+                Ok(_) => continue,
+                Err(reason) => Err(reason.clone().into()),
             };
-            Ok(music::run(options, start, notes)?.to_string())
+            match found {
+                Ok((path, info)) => match info.nothing_to_play() {
+                    None => {
+                        first = Some((named, path, info));
+                        break;
+                    }
+                    Some(reason) => refused.push(format!("{named}: {reason}")),
+                },
+                Err(reason) => refused.push(format!("{named}: {reason}")),
+            }
+        }
+        let Some((named, path, info)) = first else {
+            return Err(turned_away(&refused).into());
+        };
+        if let Some(picture) = &info.video {
+            if options.paths.len() > 1 {
+                return Err(format!("{named} is a video, and a video plays alone").into());
+            }
+            let report = play_video(options, path, picture, info.has_audio, notes)?;
+            return Ok(report.to_string());
         }
     }
+    // Music: what is not media is turned away here, and said. With nothing left, there is
+    // nothing to open the player on that was asked for.
+    let gathered = library::expand(&options.paths, &media::no_sound_in);
+    if gathered.tracks.is_empty() {
+        return Err(turned_away(&gathered.said).into());
+    }
+    let start = Start {
+        tracks: gathered.tracks,
+        said: gathered.said,
+        saved: None,
+    };
+    Ok(music::run(options, start, notes)?.to_string())
 }
 
 fn main() -> ExitCode {
@@ -957,6 +976,27 @@ mod tests {
         for line in usage.lines() {
             assert!(line.chars().count() <= 84, "too long: {line}");
         }
+    }
+
+    #[test]
+    fn what_was_turned_away_is_said_a_line_each_and_a_long_row_cut_short() {
+        let reasons = |count: usize| -> Vec<String> {
+            (0..count).map(|n| format!("{n}.txt: it is text")).collect()
+        };
+        assert_eq!(turned_away(&reasons(1)), "0.txt: it is text");
+        assert_eq!(
+            turned_away(&reasons(2)),
+            "0.txt: it is text\nedm: 1.txt: it is text"
+        );
+        let all = turned_away(&reasons(REASONS_GIVEN));
+        assert_eq!(all.lines().count(), REASONS_GIVEN);
+        assert!(!all.contains("more"));
+        let many = turned_away(&reasons(REASONS_GIVEN + 30));
+        assert_eq!(many.lines().count(), REASONS_GIVEN + 1);
+        assert!(
+            many.ends_with("\nedm: and 30 more that cannot be played"),
+            "{many}"
+        );
     }
 
     #[test]

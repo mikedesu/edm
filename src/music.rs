@@ -15,6 +15,7 @@ use crate::clock::Clock;
 use crate::cover::{Backdrop, Covers, Laid, Room};
 use crate::effects::{self, Scene};
 use crate::library::{self, Places, Saved};
+use crate::media;
 use crate::playlist::{self, Playlist, Scroll};
 use crate::tags::{self, Tag, Tags};
 use crate::term::{Blitter, Button, Key, Mouse, MouseDid, PanelId, Term};
@@ -636,7 +637,10 @@ impl Player {
             return;
         };
         let chosen = browser.chosen();
-        let (files, mut said) = library::expand(&chosen);
+        let library::Gathered {
+            tracks: files,
+            mut said,
+        } = library::expand(&chosen, &media::no_sound_in);
         if files.is_empty() {
             // Said with the folder as the heading shows it: there is more room that way.
             let nothing = match chosen.as_slice() {
@@ -3820,7 +3824,7 @@ mod tests {
         let scratch = Scratch::new();
         let mut player = player_at_home(&scratch, &[]);
         for n in 0..30 {
-            scratch.file(&format!("Music/many/{n:02}.mp3"));
+            scratch.written(&format!("Music/many/{n:02}.mp3"));
         }
         player.page = 10;
 
@@ -3867,7 +3871,7 @@ mod tests {
             "Music/album/cover.jpg",
             "Music/loose.ogg",
         ] {
-            scratch.file(name);
+            scratch.written(name);
         }
         scratch.folder("Music/empty");
         let mut player = player(names);

@@ -5,19 +5,20 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::iter::Peekable;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{self, Path, PathBuf};
 use std::str::Chars;
+use std::thread;
 
 use crate::NAME;
 
 /// How the names of files end that are taken for music when a folder is looked through:
 /// sound in the usual formats, tracker modules, and the music of old games. A file that is
-/// named outright is played whatever it is called.
+/// named outright is played whatever it is called, if a look into it finds sound there.
 const MUSIC: &[&str] = &[
     "mp3", "flac", "m4a", "m4b", "aac", "ogg", "oga", "opus", "wav", "wma", "aiff", "aif", "ape",
     "wv", "mka", "mpc", "mp2", "ac3", "weba", "caf", "tta", "mod", "xm", "s3m", "it", "nsf", "spc",
@@ -43,6 +44,13 @@ const SAVED_AS: &str = "m3u8";
 
 /// The first line of a playlist file. Other players look for it.
 const LIST_HEADER: &str = "#EXTM3U";
+
+/// The most refusals that are said one by one when things that were named are turned away.
+/// The rest are counted.
+const REFUSALS_NAMED: usize = 12;
+
+/// The most files that are looked into at the same time to tell whether they are media.
+const LOOKS_AT_ONCE: usize = 8;
 
 /// The longest name a playlist can be saved under, in bytes. A file name can be 255 long
 /// on most disks, and the ending has to fit too, on the file and on the one that is
@@ -92,12 +100,13 @@ fn parse_list(text: &[u8], folder: &Path) -> ListRead {
         if line.is_empty() || line.starts_with(b"#") {
             continue;
         }
-        // A line like `http://…` is an address, and no path however it is read.
-        if line.windows(3).any(|part| part == b"://") {
-            read.left_out += 1;
-            continue;
+        // A line like `http://…` is an address, and no path however it is read. Some
+        // programs write a file that way too, as `file:///…`, and that one is a path.
+        match std::str::from_utf8(line).ok().and_then(address) {
+            Some(Address::File(path)) => read.files.push(path),
+            Some(Address::Other(_)) => read.left_out += 1,
+            None => read.files.push(folder.join(OsStr::from_bytes(line))),
         }
-        read.files.push(folder.join(OsStr::from_bytes(line)));
     }
     read
 }
@@ -317,40 +326,270 @@ fn search_into(
     }
 }
 
-/// The files that the paths named on the command line stand for, and what there is to say
-/// about finding them. A folder stands for the music under it, and anything else for itself.
-/// Every path comes out whole, from the root down.
-pub fn expand(named: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
-    let (mut files, mut said) = (Vec::new(), Vec::new());
-    for path in named {
-        let path = path::absolute(path).unwrap_or_else(|_| path.clone());
-        if is_list(&path) && path.is_file() {
-            match read_list(&path) {
-                Ok(read) => {
-                    said.extend(left_out_note(read.left_out));
-                    files.extend(read.files);
-                }
-                Err(e) => said.push(format!("{} could not be read: {e}", path.display())),
-            }
-            continue;
-        }
-        if !path.is_dir() {
-            files.push(path);
-            continue;
-        }
-        let found = music_under(&path);
-        if found.files.is_empty() {
-            said.push(format!("there is no music in {}", path.display()));
-        }
-        if found.cut_short {
-            said.push(format!(
-                "{} holds too much to look through, and some of its music was left out",
-                path.display()
-            ));
-        }
-        files.extend(found.files);
+/// Why the thing at `path` cannot be taken for a file to play, going by what kind of thing
+/// it is, if it cannot: it is not there, or may not be read, or is no file at all. Nothing
+/// of what is in it is looked at for this.
+pub fn file_trouble(path: &Path) -> Option<String> {
+    let found = match fs::metadata(path) {
+        Ok(found) => found,
+        Err(e) => return Some(why_unread(&e)),
+    };
+    let kind = found.file_type();
+    // Opening a pipe waits for somebody to write to it, and a device gives whatever it
+    // gives for as long as it is read: neither is ever handed to a program to look into.
+    let what = if kind.is_dir() {
+        "it is a folder"
+    } else if kind.is_fifo() {
+        "it is a pipe, and no file"
+    } else if kind.is_socket() {
+        "it is a socket, and no file"
+    } else if kind.is_char_device() || kind.is_block_device() {
+        "it is a device, and no file"
+    } else if !kind.is_file() {
+        "it is no file"
+    } else if found.len() == 0 {
+        "it is empty"
+    } else {
+        // Whether a file may be read is found out by opening it: who may read it is more
+        // than its own bits say.
+        return File::open(path).err().map(|e| why_unread(&e));
+    };
+    Some(what.into())
+}
+
+/// Why something on disk could not be looked at, in a few words.
+fn why_unread(error: &io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::NotFound => "there is no such file".into(),
+        io::ErrorKind::PermissionDenied => "it may not be read".into(),
+        _ => error.to_string(),
     }
-    (files, said)
+}
+
+/// What a thing stands for that was named to be played.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Named {
+    /// A folder, which stands for the music in it.
+    Folder(PathBuf),
+    /// A playlist file, which stands for what it names.
+    List(PathBuf),
+    /// A file that is there and may be read. Whether it is media is still to be seen.
+    File(PathBuf),
+}
+
+/// Tell what `named` stands for, as it was typed on the command line. A path comes out
+/// whole, from the root down. What is turned away comes back as the reason why: an address,
+/// and what is not there, may not be read, or is no file.
+pub fn tell(named: &Path) -> Result<Named, String> {
+    let path = match named.to_str().map(address) {
+        Some(Some(Address::File(path))) => path,
+        Some(Some(Address::Other(kind))) => return Err(address_trouble(kind)),
+        _ => named.to_path_buf(),
+    };
+    // A whole path is a path to every program it is handed to. One that is not can be
+    // read as something else: an option, or an address in a notation of the program's own.
+    let path = path::absolute(&path).unwrap_or(path);
+    if path.is_dir() {
+        return Ok(Named::Folder(path));
+    }
+    match file_trouble(&path) {
+        Some(trouble) => Err(trouble),
+        None if is_list(&path) => Ok(Named::List(path)),
+        None => Ok(Named::File(path)),
+    }
+}
+
+/// What a text is that names something in the way of an address and not of a path.
+#[derive(Debug, PartialEq, Eq)]
+enum Address<'a> {
+    /// A file on this machine, said the long way round: `file:///music/a.mp3`.
+    File(PathBuf),
+    /// Any other. This holds what kind it says it is: `http`, `rtsp`.
+    Other(&'a str),
+}
+
+/// What kind of address `text` is, if it is one. An address says what kind it is, then
+/// `://`. A colon alone makes none: `Re: Stacks.mp3` is the name of a file.
+fn address(text: &str) -> Option<Address<'_>> {
+    // A file can be said as `file:/music/a.mp3` too, with nothing where the machine goes.
+    if let Some(rest) = text.strip_prefix("file:")
+        && rest.starts_with('/')
+    {
+        let path = match rest.strip_prefix("//") {
+            None => rest,
+            Some(after) => {
+                let (machine, path) = after.split_at(after.find('/').unwrap_or(after.len()));
+                if !(machine.is_empty() || machine == "localhost") || path.is_empty() {
+                    return Some(Address::Other("file"));
+                }
+                path
+            }
+        };
+        return Some(Address::File(PathBuf::from(OsString::from_vec(unescaped(
+            path,
+        )))));
+    }
+    let (kind, _) = text.split_once("://")?;
+    let mut letters = kind.chars();
+    let named = letters.next()?.is_ascii_alphabetic()
+        && letters.all(|letter| letter.is_ascii_alphanumeric() || "+-.".contains(letter));
+    named.then_some(Address::Other(kind))
+}
+
+/// The bytes that `text` stands for where an address spells a byte as `%` and two digits
+/// in base sixteen, as it has to spell a space. What is no such spelling is left as it is.
+fn unescaped(text: &str) -> Vec<u8> {
+    let digit = |byte: u8| (byte as char).to_digit(16).map(|digit| digit as u8);
+    let (bytes, mut out) = (text.as_bytes(), Vec::with_capacity(text.len()));
+    let mut at = 0;
+    while at < bytes.len() {
+        let spelt = match bytes[at..] {
+            [b'%', high, low, ..] => digit(high).zip(digit(low)),
+            _ => None,
+        };
+        match spelt {
+            Some((high, low)) => {
+                out.push(high << 4 | low);
+                at += 3;
+            }
+            None => {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Why an address of this kind is turned away.
+fn address_trouble(kind: &str) -> String {
+    match kind.to_ascii_lowercase().as_str() {
+        "file" => "it names a file on another machine".into(),
+        _ => format!("it is an address, and {NAME} plays files"),
+    }
+}
+
+/// What looks into a file that is to go into a playlist, and says why it has no sound to
+/// play if it has none. Tests put something in its place that needs no files.
+pub type Judge<'a> = dyn Fn(&Path) -> Option<String> + Sync + 'a;
+
+/// What the things that were named came to.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Gathered {
+    /// The files to play, in order, each with its whole path.
+    pub tracks: Vec<PathBuf>,
+    /// What there is to say about finding them: what was turned away and why, and what
+    /// could not be read.
+    pub said: Vec<String>,
+}
+
+/// One of the things named, as far as a look at the disk tells what it comes to.
+enum Part {
+    /// These files, which need no further look: they are music by their names, or come
+    /// from a folder or a playlist.
+    Tracks(Vec<PathBuf>),
+    /// This file, if a look into it finds sound. It goes by this name when it is refused.
+    Look(PathBuf, String),
+    /// Nothing: it is turned away, for this reason.
+    Refused(String),
+}
+
+/// The files that the things named stand for, and what there is to say about finding
+/// them. A folder stands for the music under it, a playlist for what it names, and a file
+/// for itself. Every path comes out whole, from the root down.
+///
+/// What is not media is turned away here, each with its reason. A file whose name says that
+/// it is music is let in as it is, and is looked into when its tags are read, as every
+/// file of a folder is: there can be thousands. Any other file is looked into with
+/// `judge` before it is let in, and so is found out before it is ever in a playlist.
+pub fn expand(named: &[PathBuf], judge: &Judge<'_>) -> Gathered {
+    let mut gathered = Gathered::default();
+    let mut parts = Vec::with_capacity(named.len());
+    for name in named {
+        let shown = name.display().to_string();
+        parts.push(match tell(name) {
+            Err(reason) => Part::Refused(format!("{shown}: {reason}")),
+            Ok(Named::File(path)) if is_music(&path) => Part::Tracks(vec![path]),
+            Ok(Named::File(path)) => Part::Look(path, shown),
+            Ok(Named::List(path)) => match read_list(&path) {
+                Ok(read) => {
+                    gathered.said.extend(left_out_note(read.left_out));
+                    Part::Tracks(read.files)
+                }
+                Err(e) => Part::Refused(format!("{shown} could not be read: {e}")),
+            },
+            Ok(Named::Folder(path)) => {
+                let found = music_under(&path);
+                if found.files.is_empty() {
+                    gathered
+                        .said
+                        .push(format!("there is no music in {}", path.display()));
+                }
+                if found.cut_short {
+                    gathered.said.push(format!(
+                        "{} holds too much to look through, and some of its music was left out",
+                        path.display()
+                    ));
+                }
+                Part::Tracks(found.files)
+            }
+        });
+    }
+
+    let looks: Vec<&Path> = parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Look(path, _) => Some(path.as_path()),
+            _ => None,
+        })
+        .collect();
+    let mut verdicts = look_into(&looks, judge).into_iter();
+    let mut refused = Vec::new();
+    for part in parts {
+        match part {
+            Part::Tracks(files) => gathered.tracks.extend(files),
+            Part::Refused(why) => refused.push(why),
+            Part::Look(path, shown) => match verdicts.next().flatten() {
+                Some(reason) => refused.push(format!("{shown}: {reason}")),
+                None => gathered.tracks.push(path),
+            },
+        }
+    }
+    // What was turned away is said first: it is what was asked for and not done.
+    let more = refused.len().saturating_sub(REFUSALS_NAMED);
+    refused.truncate(REFUSALS_NAMED);
+    if more > 0 {
+        refused.push(format!("{more} more that are not media were turned away"));
+    }
+    gathered.said.splice(0..0, refused);
+    gathered
+}
+
+/// What `judge` has against each of `files`, in their order. Several are looked into at a
+/// time: a look takes `ffprobe` some hundredths of a second, and a hundred files of some
+/// other kind than music can be named in one go.
+fn look_into(files: &[&Path], judge: &Judge<'_>) -> Vec<Option<String>> {
+    let cores = thread::available_parallelism().map_or(2, |cores| cores.get());
+    let share = files.len().div_ceil(cores.min(LOOKS_AT_ONCE)).max(1);
+    if files.len() <= 1 {
+        return files.iter().map(|file| judge(file)).collect();
+    }
+    thread::scope(|scope| {
+        let lookers: Vec<_> = files
+            .chunks(share)
+            .map(|some| {
+                let looker = scope.spawn(move || some.iter().map(|file| judge(file)).collect());
+                (some.len(), looker)
+            })
+            .collect();
+        let verdicts = lookers.into_iter().flat_map(|(count, looker)| {
+            // A look that fell over has nothing against its files. Their tags are still
+            // to be read, and that finds out what there is to find.
+            let found: Vec<_> = looker.join().unwrap_or_default();
+            found.into_iter().chain(std::iter::repeat(None)).take(count)
+        });
+        verdicts.collect()
+    })
 }
 
 /// What to say of the lines of a playlist that were left out, if any were.
@@ -511,6 +750,14 @@ pub(crate) mod testing {
             path
         }
 
+        /// Make a file of this name with something in it, which is not media of any
+        /// kind. Returns its path.
+        pub fn written(&self, name: &str) -> PathBuf {
+            let path = self.file(name);
+            fs::write(&path, b"not media\n").expect("a file");
+            path
+        }
+
         /// Make a folder of this name. Returns its path.
         pub fn folder(&self, name: &str) -> PathBuf {
             let path = self.0.join(name);
@@ -531,6 +778,7 @@ mod tests {
     use super::testing::Scratch;
     use super::*;
     use std::os::unix::fs::symlink;
+    use std::sync::Mutex;
 
     /// The paths of `files` as they lie under `root`, for comparing with what was expected.
     fn under(root: &Path, files: &[PathBuf]) -> Vec<String> {
@@ -710,33 +958,307 @@ mod tests {
         assert_eq!(under(scratch.path(), &some.files)[9], "1/4.mp3");
     }
 
+    /// A look into a file that has nothing against any.
+    fn all_is_sound(_: &Path) -> Option<String> {
+        None
+    }
+
+    /// A look into a file that goes by its name: one with `sound` in it has sound.
+    fn sound_by_name(path: &Path) -> Option<String> {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        (!name.contains("sound")).then(|| "it is not sound".into())
+    }
+
     #[test]
     fn a_folder_on_the_command_line_stands_for_the_music_in_it() {
         let scratch = Scratch::new();
-        let song = scratch.file("album/1.mp3");
+        let song = scratch.written("album/1.mp3");
         scratch.file("album/2.mp3");
-        let cover = scratch.file("album/cover.jpg");
+        scratch.file("album/cover.jpg");
         let empty = scratch.folder("empty");
-        let named = [
-            cover.clone(),
-            scratch.path().join("album"),
-            empty.clone(),
-            scratch.path().join("missing.mp3"),
-            song.clone(),
-        ];
-        let (files, said) = expand(&named);
-        // A file named outright is taken as it is, music by its name or not, there or not.
+        let named = [scratch.path().join("album"), empty.clone(), song.clone()];
+        let gathered = expand(&named, &all_is_sound);
+        // The files of a folder are taken by their names, and nothing is read of them. A
+        // file that is in the folder and is named as well is in the playlist twice.
         assert_eq!(
-            under(scratch.path(), &files),
+            under(scratch.path(), &gathered.tracks),
+            ["album/1.mp3", "album/2.mp3", "album/1.mp3"]
+        );
+        assert_eq!(
+            gathered.said,
+            [format!("there is no music in {}", empty.display())]
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_named_is_looked_into_unless_its_name_says_music() {
+        let scratch = Scratch::new();
+        let song = scratch.written("song.mp3");
+        let film = scratch.written("film with sound.mkv");
+        let cover = scratch.written("cover.jpg");
+        let notes = scratch.written("notes.txt");
+        let looked = Mutex::new(Vec::new());
+        let judge = |path: &Path| {
+            looked.lock().unwrap().push(path.to_path_buf());
+            sound_by_name(path)
+        };
+        let named = [cover.clone(), song.clone(), notes.clone(), film.clone()];
+        let gathered = expand(&named, &judge);
+        // The song is music by its name, and the film by what is in it. The order they
+        // were named in is kept.
+        assert_eq!(gathered.tracks, [song.clone(), film.clone()]);
+        // What is turned away is said, each with the reason and by the name it was given.
+        assert_eq!(
+            gathered.said,
             [
-                "album/cover.jpg",
-                "album/1.mp3",
-                "album/2.mp3",
-                "missing.mp3",
-                "album/1.mp3"
+                format!("{}: it is not sound", cover.display()),
+                format!("{}: it is not sound", notes.display()),
             ]
         );
-        assert_eq!(said, [format!("there is no music in {}", empty.display())]);
+        let mut looked = looked.into_inner().unwrap();
+        looked.sort();
+        let mut wanted = vec![cover, notes, film];
+        wanted.sort();
+        assert_eq!(looked, wanted, "the song was read, or a file was not");
+    }
+
+    #[test]
+    fn what_is_not_there_or_is_no_file_is_turned_away_before_any_look() {
+        let scratch = Scratch::new();
+        let song = scratch.written("song.mp3");
+        let empty = scratch.file("empty.mp3");
+        let missing = scratch.path().join("missing.mp3");
+        let never = |path: &Path| -> Option<String> { panic!("{} was read", path.display()) };
+        let named = [
+            missing.clone(),
+            song.clone(),
+            empty.clone(),
+            PathBuf::from("https://radio.example/stream.mp3"),
+            PathBuf::from("/dev/null"),
+        ];
+        let gathered = expand(&named, &never);
+        assert_eq!(gathered.tracks, [song]);
+        assert_eq!(
+            gathered.said,
+            [
+                format!("{}: there is no such file", missing.display()),
+                format!("{}: it is empty", empty.display()),
+                "https://radio.example/stream.mp3: it is an address, and edm plays files"
+                    .to_string(),
+                "/dev/null: it is a device, and no file".to_string(),
+            ]
+        );
+        // With nothing but that named, nothing is left, and the reasons are.
+        let gathered = expand(std::slice::from_ref(&missing), &never);
+        assert_eq!(gathered.tracks, Vec::<PathBuf>::new());
+        assert_eq!(gathered.said.len(), 1);
+    }
+
+    #[test]
+    fn many_refusals_are_counted_and_not_all_said() {
+        let scratch = Scratch::new();
+        let named: Vec<PathBuf> = (0..40)
+            .map(|n| scratch.written(&format!("{n:02} notes.txt")))
+            .chain([scratch.written("the sound.bin")])
+            .collect();
+        let gathered = expand(&named, &sound_by_name);
+        assert_eq!(under(scratch.path(), &gathered.tracks), ["the sound.bin"]);
+        assert_eq!(gathered.said.len(), REFUSALS_NAMED + 1);
+        // They are said in the order they were named in, whichever was looked into first.
+        for (n, said) in gathered.said[..REFUSALS_NAMED].iter().enumerate() {
+            assert!(
+                said.ends_with(&format!("{n:02} notes.txt: it is not sound")),
+                "{said}"
+            );
+        }
+        assert_eq!(
+            gathered.said[REFUSALS_NAMED],
+            "28 more that are not media were turned away"
+        );
+    }
+
+    #[test]
+    fn looks_into_many_files_come_back_in_the_order_of_the_files() {
+        let files: Vec<PathBuf> = (0..53).map(|n| PathBuf::from(format!("/m/{n}"))).collect();
+        let files: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+        let judge = |path: &Path| {
+            let number: u32 = path.file_name()?.to_str()?.parse().ok()?;
+            (!number.is_multiple_of(3)).then(|| number.to_string())
+        };
+        let verdicts = look_into(&files, &judge);
+        assert_eq!(verdicts.len(), 53);
+        for (n, verdict) in verdicts.iter().enumerate() {
+            let wanted = (!n.is_multiple_of(3)).then(|| n.to_string());
+            assert_eq!(*verdict, wanted, "file {n}");
+        }
+        assert_eq!(look_into(&[], &judge), []);
+        assert_eq!(look_into(&files[..1], &judge), [None]);
+        // A look that falls over has nothing against the files it had still to look into.
+        let falls = |path: &Path| -> Option<String> {
+            assert!(!path.ends_with("7"), "this one falls over");
+            Some("looked".into())
+        };
+        let verdicts = look_into(&files[..16], &falls);
+        assert_eq!(verdicts.len(), 16);
+        assert_eq!(verdicts[7], None);
+    }
+
+    #[test]
+    fn what_kind_of_thing_a_path_leads_to_is_told_without_reading_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new();
+        let song = scratch.written("song.mp3");
+        assert_eq!(file_trouble(&song), None);
+        assert_eq!(
+            file_trouble(&scratch.path().join("gone.mp3")).as_deref(),
+            Some("there is no such file")
+        );
+        assert_eq!(
+            file_trouble(scratch.path()).as_deref(),
+            Some("it is a folder")
+        );
+        assert_eq!(
+            file_trouble(&scratch.file("empty.mp3")).as_deref(),
+            Some("it is empty")
+        );
+        assert_eq!(
+            file_trouble(Path::new("/dev/null")).as_deref(),
+            Some("it is a device, and no file")
+        );
+        // A pipe that nobody writes to: opening it would wait for good.
+        let pipe = scratch.path().join("pipe.mp3");
+        let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the name is a string that ends in a nought, and it is not kept.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            file_trouble(&pipe).as_deref(),
+            Some("it is a pipe, and no file")
+        );
+        let socket = scratch.path().join("socket.mp3");
+        let _listening = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert_eq!(
+            file_trouble(&socket).as_deref(),
+            Some("it is a socket, and no file")
+        );
+        // A link counts as what it leads to, and one that leads nowhere as nothing there.
+        let link = scratch.path().join("link.mp3");
+        symlink(&song, &link).unwrap();
+        assert_eq!(file_trouble(&link), None);
+        let dead = scratch.path().join("dead.mp3");
+        symlink(scratch.path().join("gone.mp3"), &dead).unwrap();
+        assert_eq!(
+            file_trouble(&dead).as_deref(),
+            Some("there is no such file")
+        );
+        // A file that may not be read. Whoever runs the system may read every file, so
+        // there is nothing to see of this for them.
+        let locked = scratch.written("locked.mp3");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&locked).is_err() {
+            assert_eq!(file_trouble(&locked).as_deref(), Some("it may not be read"));
+        }
+    }
+
+    #[test]
+    fn what_is_named_is_told_for_a_folder_a_playlist_or_a_file() {
+        let scratch = Scratch::new();
+        let song = scratch.written("album/song.mp3");
+        let list = scratch.written("lists/mix.m3u8");
+        assert_eq!(
+            tell(&scratch.path().join("album")),
+            Ok(Named::Folder(scratch.path().join("album")))
+        );
+        assert_eq!(tell(&list), Ok(Named::List(list.clone())));
+        assert_eq!(tell(&song), Ok(Named::File(song.clone())));
+        // A playlist that is not there is nothing, and so is one with nothing in it.
+        assert_eq!(
+            tell(&scratch.path().join("gone.m3u8")),
+            Err("there is no such file".into())
+        );
+        assert_eq!(tell(&scratch.file("empty.m3u8")), Err("it is empty".into()));
+        // A file can be named the long way round, as an address of the machine itself.
+        let spaced = scratch.written("album/two words.mp3");
+        let address = format!("file://{}", spaced.display()).replace(' ', "%20");
+        assert_eq!(tell(Path::new(&address)), Ok(Named::File(spaced)));
+        // Any other address is no file.
+        assert_eq!(
+            tell(Path::new("https://example.com/song.mp3")),
+            Err("it is an address, and edm plays files".into())
+        );
+        assert_eq!(
+            tell(Path::new("file://elsewhere/music/song.mp3")),
+            Err("it names a file on another machine".into())
+        );
+    }
+
+    #[test]
+    fn a_path_that_is_named_comes_out_whole_whatever_it_looks_like() {
+        // Names that a program could take for something other than a path: an option, and
+        // addresses in the notations of ffmpeg. Whole, each is a path and nothing else.
+        for odd in ["-i", "concat:a.mp3|b.mp3", "pipe:0", "Re: Stacks.mp3"] {
+            match tell(Path::new(odd)) {
+                Err(reason) => assert_eq!(reason, "there is no such file", "{odd}"),
+                Ok(found) => panic!("{odd} was found: {found:?}"),
+            }
+        }
+        let scratch = Scratch::new();
+        let colon = scratch.written("Re: Stacks.mp3");
+        assert_eq!(tell(&colon), Ok(Named::File(colon)));
+    }
+
+    #[test]
+    fn an_address_says_what_kind_it_is_and_a_colon_alone_makes_none() {
+        assert_eq!(
+            address("https://example.com/a.mp3"),
+            Some(Address::Other("https"))
+        );
+        assert_eq!(address("RTSP://camera/1"), Some(Address::Other("RTSP")));
+        assert_eq!(
+            address("x-odd+kind.2://there"),
+            Some(Address::Other("x-odd+kind.2"))
+        );
+        for path in [
+            "Re: Stacks.mp3",
+            "/music/a.mp3",
+            "a.mp3",
+            "://nothing before it",
+            "2pac://starts with a digit",
+            "two words://x",
+            "concat:a|b",
+            "",
+        ] {
+            assert_eq!(address(path), None, "{path}");
+        }
+        let file = |path: &str| Some(Address::File(PathBuf::from(path)));
+        assert_eq!(address("file:///music/a.mp3"), file("/music/a.mp3"));
+        assert_eq!(address("file:/music/a.mp3"), file("/music/a.mp3"));
+        assert_eq!(
+            address("file://localhost/music/a.mp3"),
+            file("/music/a.mp3")
+        );
+        assert_eq!(
+            address("file:///music/caf%C3%A9%20au%20lait.mp3"),
+            file("/music/café au lait.mp3")
+        );
+        assert_eq!(
+            address("file://elsewhere/a.mp3"),
+            Some(Address::Other("file"))
+        );
+        assert_eq!(address("file://"), Some(Address::Other("file")));
+        // A file whose name begins that way, in the folder the program was started in.
+        assert_eq!(address("file:notes.mp3"), None);
+    }
+
+    #[test]
+    fn a_byte_that_an_address_spells_out_is_put_back() {
+        assert_eq!(unescaped("a%20b"), b"a b");
+        assert_eq!(unescaped("%2Fa%2f"), b"/a/");
+        assert_eq!(unescaped("caf%E9"), b"caf\xE9");
+        // What is no such spelling is left as it is.
+        for plain in ["100%", "50%!", "%", "%4", "%zz", "a%2", "", "plain"] {
+            assert_eq!(unescaped(plain), plain.as_bytes(), "{plain}");
+        }
+        assert_eq!(unescaped("%%41"), b"%A");
     }
 
     #[test]
@@ -827,6 +1349,9 @@ mod tests {
                     album/01 relative.mp3\r\n\
                     ../other/up.ogg\n\
                     http://radio.example/stream.mp3\n\
+                    file:///music/two%20words.mp3\n\
+                    file://elsewhere/music/far.mp3\n\
+                    Re: Stacks.mp3\n\
                     # a remark\n\
                     last without a line break.mp3";
         let read = parse_list(text.as_bytes(), Path::new("/lists"));
@@ -836,10 +1361,14 @@ mod tests {
                 PathBuf::from("/music/104 Voodoo People.flac"),
                 PathBuf::from("/lists/album/01 relative.mp3"),
                 PathBuf::from("/lists/../other/up.ogg"),
+                // A file that another program wrote down as an address of this machine.
+                PathBuf::from("/music/two words.mp3"),
+                // A colon in the name of a file makes no address of it.
+                PathBuf::from("/lists/Re: Stacks.mp3"),
                 PathBuf::from("/lists/last without a line break.mp3"),
             ]
         );
-        assert_eq!(read.left_out, 1);
+        assert_eq!(read.left_out, 2);
         assert_eq!(parse_list(b"", Path::new("/lists")), ListRead::default());
         assert_eq!(
             parse_list(b"\n\r\n#EXTM3U\n", Path::new("/lists")),
@@ -980,19 +1509,26 @@ mod tests {
         let scratch = Scratch::new();
         let list = scratch.file("lists/mix.m3u8");
         fs::write(&list, "/m/a.mp3\nhttp://radio.example/\nb.mp3\n").unwrap();
-        let song = scratch.file("song.mp3");
-        let (files, said) = expand(&[song.clone(), list, scratch.path().join("gone.m3u8")]);
+        let song = scratch.written("song.mp3");
+        let gone = scratch.path().join("gone.m3u8");
+        let gathered = expand(&[song.clone(), list, gone.clone()], &all_is_sound);
+        // What a playlist names is taken as it stands there, whether it is there or not:
+        // the disk it is on may only be away.
         assert_eq!(
-            files,
+            gathered.tracks,
             [
                 song,
                 PathBuf::from("/m/a.mp3"),
                 scratch.path().join("lists/b.mp3"),
-                // A playlist that is not there is taken for a file, and fails as one.
-                scratch.path().join("gone.m3u8"),
             ]
         );
-        assert_eq!(said, ["1 line that names no file was left out"]);
+        assert_eq!(
+            gathered.said,
+            [
+                format!("{}: there is no such file", gone.display()),
+                "1 line that names no file was left out".to_string(),
+            ]
+        );
         assert_eq!(left_out_note(0), None);
         assert_eq!(
             left_out_note(3).as_deref(),
@@ -1052,10 +1588,11 @@ mod tests {
 
     #[test]
     fn every_path_comes_out_whole() {
-        let (files, said) = expand(&[PathBuf::from("some/song.mp3")]);
-        assert!(files[0].is_absolute(), "{files:?}");
-        assert!(files[0].ends_with("some/song.mp3"));
-        assert!(said.is_empty());
-        assert_eq!(expand(&[]), (Vec::new(), Vec::new()));
+        // The tests are run in the folder of the program's source.
+        let gathered = expand(&[PathBuf::from("src/main.rs")], &all_is_sound);
+        assert!(gathered.tracks[0].is_absolute(), "{gathered:?}");
+        assert!(gathered.tracks[0].ends_with("src/main.rs"));
+        assert!(gathered.said.is_empty());
+        assert_eq!(expand(&[], &all_is_sound), Gathered::default());
     }
 }

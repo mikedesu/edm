@@ -1,6 +1,7 @@
 //! Media input: stream facts from `ffprobe`, raw frames and samples from `ffmpeg` child
 //! processes.
 
+use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
@@ -63,6 +64,25 @@ pub struct MediaInfo {
     pub duration: Option<f64>,
     /// Artist and title from the tags of the file, when it has them.
     pub title: Option<String>,
+    /// Why the file is nothing to play, where `ffprobe` read it and it is no media all the
+    /// same: a picture, text, a list of other files, or junk under the name of music.
+    pub not_media: Option<&'static str>,
+}
+
+impl MediaInfo {
+    /// Why there is no sound in the file to play, if there is none.
+    pub fn no_sound(&self) -> Option<&'static str> {
+        self.not_media
+            .or((!self.has_audio).then_some("there is no sound in it"))
+    }
+
+    /// Why there is nothing in the file to play, neither sound nor a moving picture, if
+    /// there is nothing.
+    pub fn nothing_to_play(&self) -> Option<&'static str> {
+        let neither = self.video.is_none() && !self.has_audio;
+        self.not_media
+            .or(neither.then_some("there is no video or sound in it"))
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -77,7 +97,8 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
         path,
         "v:0",
         "stream=width,height,sample_aspect_ratio,r_frame_rate,avg_frame_rate\
-         :stream_disposition=attached_pic:format=duration:format_tags=title,artist",
+         :stream_disposition=attached_pic:format=format_name,probe_score,duration\
+         :format_tags=title,artist",
         false,
     )?;
     // Ogg files keep their tags on the stream rather than on the file.
@@ -98,11 +119,20 @@ pub fn probe_sound(path: &Path) -> Result<MediaInfo> {
     let found = ffprobe(
         path,
         "a:0",
-        "stream=codec_type:stream_tags=title,artist:format=duration:format_tags=title,artist",
+        "stream=codec_type:stream_tags=title,artist:format=format_name,probe_score,duration\
+         :format_tags=title,artist",
         true,
     )?;
     let (stream, file) = split_sections(&found);
     Ok(parse_probe(&file, &stream))
+}
+
+/// Why the file at `path` has no sound to play, if it has none. This reads the file.
+pub fn no_sound_in(path: &Path) -> Option<String> {
+    match probe_sound(path) {
+        Ok(info) => info.no_sound().map(str::to_string),
+        Err(e) => Some(e.to_string()),
+    }
 }
 
 /// Split what ffprobe printed with its section marks into what it said of the streams and
@@ -153,14 +183,94 @@ fn parse_probe(video: &str, audio: &str) -> MediaInfo {
         }
         (_, title) => title,
     };
+    let has_audio = field(audio, "codec_type").as_deref() == Some("audio");
+    let duration = field(video, "duration")
+        .and_then(|duration| duration.parse::<f64>().ok())
+        .filter(|duration| duration.is_finite() && *duration > 0.0);
+    let format = field(video, "format_name").unwrap_or_default();
+    let score = field(video, "probe_score").and_then(|score| score.parse::<u32>().ok());
+    // Sound that nothing in the file speaks for, and that has no length either, is junk
+    // under the name of music: ffprobe goes by the name where the content says nothing.
+    let by_name_alone = has_audio && duration.is_none() && score.is_some_and(|s| s <= NAME_ONLY);
+    let not_media = not_media(&format).or(by_name_alone.then_some(JUNK));
     MediaInfo {
-        video: parse_video(&|name| field(video, name)),
-        has_audio: field(audio, "codec_type").as_deref() == Some("audio"),
-        duration: field(video, "duration")
-            .and_then(|duration| duration.parse::<f64>().ok())
-            .filter(|duration| duration.is_finite() && *duration > 0.0),
+        // What ffprobe makes out as a picture in a file of text or in a still is no film.
+        video: match not_media {
+            Some(_) => None,
+            None => parse_video(&|name| field(video, name)),
+        },
+        has_audio,
+        duration,
         title,
+        not_media,
     }
+}
+
+/// The most that `ffprobe` gives a file, of a hundred, when nothing in it says what it is
+/// and only the ending of its name does.
+const NAME_ONLY: u32 = 1;
+
+/// What is said of a file that is music by its name and by nothing else.
+const JUNK: &str = "only its name says that it is music";
+
+/// The kinds of file, as `ffprobe` names them, that hold one picture that does not move.
+/// The ones whose names end in `_pipe` are pictures too: there are dozens of those.
+const STILLS: &[&str] = &["image2", "ico"];
+
+/// The kinds of file that hold words: what is said in a film, the words of a song, and
+/// plain text drawn as a terminal would draw it. `ffprobe` makes a stream of each.
+const WORDS: &[&str] = &[
+    "tty",
+    "ffmetadata",
+    "srt",
+    "ass",
+    "webvtt",
+    "lrc",
+    "microdvd",
+    "subviewer",
+    "subviewer1",
+    "sami",
+    "realtext",
+    "vplayer",
+    "mpl2",
+    "pjs",
+    "stl",
+    "jacosub",
+    "mpsub",
+    "aqtitle",
+    "scc",
+];
+
+/// The kinds of file that hold a drawing made of letters, as the bulletin boards of old
+/// had them. `ffprobe` takes a file for one by nothing but the ending of its name, `.bin`
+/// among them, and makes a picture of whatever bytes it holds.
+const DRAWN: &[&str] = &["bin", "xbin", "adf", "idf"];
+
+/// The kinds of file that hold no media themselves and name other files or addresses to
+/// take it from.
+const LISTS: &[&str] = &["hls", "concat", "sdp", "dash", "imf"];
+
+/// What is said of a file in which there is nothing that `ffmpeg` could play.
+const NO_MEDIA: &str = "ffmpeg finds no sound or video in it";
+
+/// Why a file of the kind `ffprobe` calls `format` is nothing to play, if it is of a kind
+/// that never is. `format` can name several kinds with commas between, where one way of
+/// reading does for all of them.
+fn not_media(format: &str) -> Option<&'static str> {
+    let mut kinds = format.split(',').map(str::trim);
+    kinds.find_map(|kind| {
+        if STILLS.contains(&kind) || kind.ends_with("_pipe") {
+            Some("it is a picture")
+        } else if WORDS.contains(&kind) {
+            Some("it is text")
+        } else if DRAWN.contains(&kind) {
+            Some(NO_MEDIA)
+        } else if LISTS.contains(&kind) {
+            Some("it is a list of other files")
+        } else {
+            None
+        }
+    })
 }
 
 /// The video stream that `field` describes, unless there is none or it is a still picture
@@ -193,7 +303,8 @@ fn parse_video(field: &dyn Fn(&str) -> Option<String>) -> Option<VideoInfo> {
 
 /// Run ffprobe on `path` and return the `key=value` lines it prints for `entries` of the
 /// streams picked by `streams`. With `sections`, the lines of each stream and of the file
-/// come between marks that tell them apart.
+/// come between marks that tell them apart. Where it fails, the error says why in a few
+/// words, without the name of the file.
 fn ffprobe(path: &Path, streams: &str, entries: &str, sections: bool) -> Result<String> {
     let format = if sections {
         "default"
@@ -215,12 +326,84 @@ fn ffprobe(path: &Path, streams: &str, entries: &str, sections: bool) -> Result<
         .output()
         .map_err(|e| format!("cannot run ffprobe ({e}); is ffmpeg installed?"))?;
     if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr)
-            .trim()
-            .to_string()
-            .into());
+        let printed = String::from_utf8_lossy(&output.stderr);
+        return Err(why_unread(&why_unprobed(&printed, path), path).into());
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// What ffprobe had against the file at `path`, out of everything it printed. Its last line
+/// is its verdict, after whatever the decoders had to say on the way, and starts with the
+/// name of the file, which whoever shows this has said already.
+fn why_unprobed(printed: &str, path: &Path) -> String {
+    let verdict = printed
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("ffprobe could not read it");
+    let name = format!("{}: ", path.display());
+    let verdict = verdict.strip_prefix(&name).unwrap_or(verdict);
+    // ffprobe starts its reasons with a capital letter, and this goes on in mid-sentence.
+    let mut letters = verdict.chars();
+    match letters.next() {
+        Some(first) if !verdict.starts_with("ffprobe") => {
+            first.to_lowercase().chain(letters).collect()
+        }
+        _ => verdict.to_string(),
+    }
+}
+
+/// The verdicts of ffprobe that come to this: it read the file, and what is in it is no
+/// kind of media that it knows. The words differ with what it took the file for by its name.
+const NOT_KNOWN: &[&str] = &[
+    "invalid data found when processing input",
+    "invalid argument",
+    "end of file",
+    "operation not permitted",
+];
+
+/// What to say of the file at `path` where ffprobe's `verdict` on it was that it could not
+/// be read. Mostly that means the file is no media at all, and ffprobe's own words for
+/// that tell nobody much: a look at how the file begins tells more.
+fn why_unread(verdict: &str, path: &Path) -> String {
+    if !NOT_KNOWN.contains(&verdict) {
+        return verdict.to_string();
+    }
+    let mut start = [0u8; GLANCE];
+    let read = File::open(path).and_then(|mut file| {
+        let mut held = 0;
+        // A read may give less than there is, and the end of the file is what stops this.
+        loop {
+            match file.read(&mut start[held..])? {
+                0 => break Ok(held),
+                count => held += count,
+            }
+            if held == start.len() {
+                break Ok(held);
+            }
+        }
+    });
+    match read {
+        Ok(0) => "it is empty".into(),
+        Ok(held) if is_text(&start[..held]) => "it is text".into(),
+        _ => NO_MEDIA.into(),
+    }
+}
+
+/// How many bytes from the start of a file are looked at to tell whether it is text.
+const GLANCE: usize = 4096;
+
+/// Whether `start`, the first bytes of a file, are text: letters in UTF-8, with line
+/// breaks and tabs between them and nothing else.
+fn is_text(start: &[u8]) -> bool {
+    let plain = |byte: &u8| !byte.is_ascii_control() || b"\t\n\r\x0c".contains(byte);
+    let letters = match std::str::from_utf8(start) {
+        Ok(_) => true,
+        // A letter of several bytes may be cut off where the look at the file ends.
+        Err(e) => e.error_len().is_none() && start.len() - e.valid_up_to() < 4,
+    };
+    letters && start.iter().all(plain)
 }
 
 /// A picture as plain pixels: row after row from the top, three bytes to a pixel, for red,
@@ -723,8 +906,240 @@ mod tests {
                 video: None,
                 has_audio: false,
                 duration: None,
-                title: None
+                title: None,
+                not_media: None,
             }
+        );
+        assert_eq!(info.no_sound(), Some("there is no sound in it"));
+        assert_eq!(
+            info.nothing_to_play(),
+            Some("there is no video or sound in it")
+        );
+    }
+
+    #[test]
+    fn a_picture_that_does_not_move_is_no_film() {
+        // What ffprobe prints of a PNG, of a JPEG and of an SVG: a stream of video each.
+        for format in ["png_pipe", "jpeg_pipe", "image2", "ico"] {
+            let still = format!(
+                "width=640\nheight=480\nsample_aspect_ratio=1:1\nr_frame_rate=25/1\n\
+                 avg_frame_rate=25/1\nDISPOSITION:attached_pic=0\nformat_name={format}\n\
+                 probe_score=99\nduration=N/A\n"
+            );
+            let info = parse_probe(&still, "");
+            assert_eq!(info.video, None, "{format}");
+            assert_eq!(info.not_media, Some("it is a picture"), "{format}");
+            assert_eq!(info.nothing_to_play(), Some("it is a picture"));
+            assert_eq!(info.no_sound(), Some("it is a picture"));
+        }
+        // A picture that moves is one, and so is a film in a file of several kinds at once.
+        for format in ["gif", "apng", "matroska,webm", "mov,mp4,m4a,3gp,3g2,mj2"] {
+            let moving = format!(
+                "width=640\nheight=480\nr_frame_rate=25/1\nformat_name={format}\n\
+                 probe_score=100\nduration=1.000000\n"
+            );
+            let info = parse_probe(&moving, "");
+            assert!(info.video.is_some(), "{format}");
+            assert_eq!(info.nothing_to_play(), None, "{format}");
+            assert_eq!(info.no_sound(), Some("there is no sound in it"));
+        }
+    }
+
+    #[test]
+    fn text_and_lists_of_other_files_are_nothing_to_play() {
+        // Text that ffprobe draws as a terminal would: it makes a stream of video of it.
+        let drawn = "width=640\nheight=400\nr_frame_rate=25/1\nformat_name=tty\n\
+                     probe_score=50\nduration=N/A\n";
+        let info = parse_probe(drawn, "");
+        assert_eq!(info.video, None);
+        assert_eq!(info.nothing_to_play(), Some("it is text"));
+        for words in ["srt", "lrc", "ass", "webvtt", "ffmetadata"] {
+            let info = parse_probe(&format!("format_name={words}\nprobe_score=50\n"), "");
+            assert_eq!(info.not_media, Some("it is text"), "{words}");
+        }
+        // A drawing in letters, which is what ffprobe takes any file called `.bin` for.
+        let drawn = "width=640\nheight=400\nr_frame_rate=25/1\nformat_name=bin\n\
+                     probe_score=50\nduration=N/A\n";
+        let info = parse_probe(drawn, "");
+        assert_eq!(info.video, None);
+        assert_eq!(info.nothing_to_play(), Some(NO_MEDIA));
+        // A file that names other files to take the sound from, whatever it says is in
+        // those.
+        for list in ["hls", "concat", "sdp", "dash"] {
+            let info = parse_probe(
+                &format!("format_name={list}\nprobe_score=100\nduration=10.000000\n"),
+                AUDIO,
+            );
+            assert_eq!(
+                info.no_sound(),
+                Some("it is a list of other files"),
+                "{list}"
+            );
+            assert_eq!(info.nothing_to_play(), Some("it is a list of other files"));
+        }
+        assert_eq!(not_media("mp3"), None);
+        assert_eq!(not_media(""), None);
+        assert_eq!(not_media("pipe"), None);
+    }
+
+    #[test]
+    fn sound_that_only_the_name_of_a_file_speaks_for_is_junk() {
+        // What ffprobe prints of random bytes in a file whose name ends in `.mp3`.
+        let junk = "format_name=mp3\nprobe_score=1\nduration=N/A\n";
+        let info = parse_probe(junk, AUDIO);
+        assert!(info.has_audio);
+        assert_eq!(info.no_sound(), Some(JUNK));
+        assert_eq!(info.nothing_to_play(), Some(JUNK));
+        // A length is something the file says of itself, and so is anything that makes
+        // ffprobe surer than a name does.
+        let short = "format_name=mp3\nprobe_score=1\nduration=0.078000\n";
+        assert_eq!(parse_probe(short, AUDIO).no_sound(), None);
+        let endless = "format_name=mp3\nprobe_score=25\nduration=N/A\n";
+        assert_eq!(parse_probe(endless, AUDIO).no_sound(), None);
+        // With no word of how sure it was, nothing is held against the file.
+        assert_eq!(parse_probe("format_name=mp3\n", AUDIO).no_sound(), None);
+    }
+
+    #[test]
+    fn of_all_ffprobe_prints_its_verdict_is_kept() {
+        let path = Path::new("/m/loose/broken.mp3");
+        let printed = "[mp3 @ 0x564a9f52adc0] Failed to read frame size: Could not seek to \
+                       1041.\n/m/loose/broken.mp3: Invalid argument\n";
+        assert_eq!(why_unprobed(printed, path), "invalid argument");
+        assert_eq!(
+            why_unprobed(
+                "/m/loose/broken.mp3: Invalid data found when processing input",
+                path
+            ),
+            "invalid data found when processing input"
+        );
+        // Something that is not about this file at all is passed on as it is.
+        assert_eq!(
+            why_unprobed("cannot run ffprobe (not found); is ffmpeg installed?", path),
+            "cannot run ffprobe (not found); is ffmpeg installed?"
+        );
+        assert_eq!(why_unprobed("\n", path), "ffprobe could not read it");
+    }
+
+    #[test]
+    fn text_is_told_by_how_a_file_begins() {
+        assert!(is_text(b"# Roadmap\n\nWhere this is going.\r\n\ttabbed\n"));
+        assert!(is_text("caf\u{e9} \u{266b} \u{1f3b5}".as_bytes()));
+        assert!(is_text(b""));
+        // A letter of several bytes that the look at the file cut off.
+        let cut = "na\u{ef}ve \u{266b}".as_bytes();
+        assert!(is_text(&cut[..cut.len() - 1]));
+        assert!(is_text(&cut[..cut.len() - 2]));
+        // What a file of sound begins with, and other things that are no letters.
+        assert!(!is_text(b"ID3\x04\x00\x00\x00\x00\x00\x23"));
+        assert!(!is_text(b"\xff\xfb\x90\x64"));
+        assert!(!is_text(b"\x7fELF\x02\x01\x01"));
+        assert!(!is_text(b"text with a \x00 in it"));
+        assert!(!is_text(b"\xff\xfeU\x00T\x00F\x00-\x001\x006\x00"));
+        assert!(!is_text(b"an escape \x1b[31m sequence"));
+    }
+
+    #[test]
+    fn a_file_that_ffprobe_could_not_read_is_said_to_be_what_it_is() {
+        use crate::library::testing::Scratch;
+        let scratch = Scratch::new();
+        let words = scratch.written("words.mp3");
+        let empty = scratch.file("empty.mp3");
+        let bytes = scratch.path().join("bytes.bin");
+        std::fs::write(&bytes, [0u8, 159, 146, 150, 0, 1, 2, 3]).unwrap();
+        for verdict in NOT_KNOWN {
+            assert_eq!(why_unread(verdict, &words), "it is text");
+            assert_eq!(why_unread(verdict, &empty), "it is empty");
+            assert_eq!(why_unread(verdict, &bytes), NO_MEDIA);
+            // A file that has gone since ffprobe looked at it.
+            assert_eq!(why_unread(verdict, &scratch.path().join("gone")), NO_MEDIA);
+        }
+        // Any other verdict is passed on as it is, and the file is not looked at.
+        assert_eq!(
+            why_unread("input/output error", &words),
+            "input/output error"
+        );
+        assert_eq!(
+            why_unread(
+                "cannot run ffprobe (not found); is ffmpeg installed?",
+                &words
+            ),
+            "cannot run ffprobe (not found); is ffmpeg installed?"
+        );
+    }
+
+    #[test]
+    fn a_look_into_a_file_tells_sound_from_everything_else() {
+        use crate::library::testing::Scratch;
+        let scratch = Scratch::new();
+        let song = testing::flac(&scratch.path().join("song.flac"), None);
+        assert_eq!(no_sound_in(&song), None);
+        // Sound under a name that says nothing of it, and under one that says something
+        // else.
+        let unnamed = scratch.path().join("song");
+        std::fs::copy(&song, &unnamed).unwrap();
+        assert_eq!(no_sound_in(&unnamed), None);
+        let misnamed = scratch.path().join("song.txt");
+        std::fs::copy(&song, &misnamed).unwrap();
+        assert_eq!(no_sound_in(&misnamed), None);
+
+        let picture = scratch.path().join("cover.png");
+        testing::picture_file(&picture, &patchwork(8, 8));
+        assert_eq!(no_sound_in(&picture).as_deref(), Some("it is a picture"));
+        // A picture under the name of music is a picture still.
+        let disguised = scratch.path().join("cover.mp3");
+        std::fs::copy(&picture, &disguised).unwrap();
+        assert_eq!(no_sound_in(&disguised).as_deref(), Some("it is a picture"));
+
+        let words = scratch.written("notes.txt");
+        assert_eq!(no_sound_in(&words).as_deref(), Some("it is text"));
+        let words = scratch.written("notes.mp3");
+        assert_eq!(no_sound_in(&words).as_deref(), Some("it is text"));
+
+        // Bytes that are nothing at all, under a name that says nothing.
+        let bytes = scratch.path().join("bytes");
+        std::fs::write(&bytes, [0xAAu8; 65536]).unwrap();
+        assert_eq!(no_sound_in(&bytes).as_deref(), Some(NO_MEDIA));
+        // And bytes that are no more than noise, under the name of music, and under a
+        // name that ffprobe takes for a drawing in letters whatever is in the file.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let noise: Vec<u8> = (0..200_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect();
+        let junk = scratch.path().join("junk.mp3");
+        std::fs::write(&junk, &noise).unwrap();
+        assert!(
+            no_sound_in(&junk).is_some(),
+            "junk under the name of music was let in"
+        );
+        let drawn = scratch.path().join("firmware.bin");
+        std::fs::write(&drawn, &noise).unwrap();
+        assert!(no_sound_in(&drawn).is_some());
+        match probe(&drawn) {
+            Ok(info) => {
+                assert_eq!(info.video, None, "bytes were taken for a film");
+                assert!(info.nothing_to_play().is_some());
+            }
+            // Another ffprobe may have no name for it at all.
+            Err(e) => assert_eq!(e.to_string(), NO_MEDIA),
+        }
+
+        // The same holds of a film: a picture and text are none, and neither is junk.
+        let info = probe(&picture).unwrap();
+        assert_eq!(info.nothing_to_play(), Some("it is a picture"));
+        assert_eq!(info.video, None);
+        assert_eq!(probe(&song).unwrap().nothing_to_play(), None);
+        assert_eq!(probe(&words).unwrap_err().to_string(), "it is text");
+        assert_eq!(
+            probe(&scratch.path().join("gone.mkv"))
+                .unwrap_err()
+                .to_string(),
+            "no such file or directory"
         );
     }
 
