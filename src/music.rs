@@ -1530,17 +1530,23 @@ impl Player {
     ///
     /// A track on the net is another matter: its stream has most likely run out, or the
     /// site would not hand it over. It is started again with a stream asked for anew, and
-    /// only when that gives nothing either is the track given up.
+    /// only when that gives nothing either is the track given up. Started further in, one
+    /// more stream is tried, and if that has nothing there either, the track is over at
+    /// that place: its sound is shorter than the site says the video is.
     fn give_up_on_playing(&mut self) {
-        if self.again(self.deck.began_at) {
-            return;
+        let at = self.deck.began_at;
+        let loaded = self.deck.loaded.as_ref();
+        if let Some(far) = loaded.and_then(|loaded| loaded.far.as_ref()) {
+            let fresh = far.again > 0;
+            return if at > 0.0 && fresh {
+                self.go_on()
+            } else if !self.again(at) {
+                self.lost_track("its stream gives no sound")
+            };
         }
         let Some(loaded) = &self.deck.loaded else {
             return self.go_on();
         };
-        if loaded.far.is_some() {
-            return self.lost_track("its stream gives no sound");
-        }
         if self.deck.began_at == 0.0 {
             let path = loaded.path.clone();
             let reason = Failure::NoSound.to_string();
@@ -3402,6 +3408,45 @@ mod tests {
     }
 
     #[test]
+    fn a_track_on_the_net_stands_where_it_was_started_until_its_first_sound_is_heard() {
+        let mut player = player_of(&[RICK, "/m/b.mp3"], net::testing::answering(site));
+        player.play(0);
+        // Nothing of it has reached the sound device: where its sound is has still to be
+        // asked. The clock runs meanwhile, with nothing to keep it, and is not gone by.
+        player.deck.audio.pretend_begun(false);
+        player.deck.clock.seek(7.0);
+        assert!(player.deck.waiting());
+        assert_eq!(player.deck.position(), 0.0);
+        assert!(player.deck.bar("").waiting);
+        // Held, it stands there too, and is marked as held.
+        player.toggle();
+        assert!(player.deck.waiting() && player.deck.bar("").paused);
+        player.toggle();
+        // The same after it has gone to another place, until there is sound from there.
+        player.deck.audio.pretend_begun(true);
+        assert!(!player.deck.waiting());
+        assert!(player.deck.position() >= 7.0);
+        player.deck.seek_to(90.0);
+        player.deck.audio.pretend_begun(false);
+        player.deck.clock.seek(95.0);
+        assert!(player.deck.waiting());
+        assert_eq!(player.deck.position(), 90.0);
+        player.deck.audio.pretend_begun(true);
+        assert!(!player.deck.bar("").waiting);
+        assert!(player.deck.position() >= 95.0);
+
+        // A file is never waited for in that way: its first sound is there in no time.
+        player.play(1);
+        player.deck.audio.pretend_begun(false);
+        player.deck.clock.seek(3.0);
+        assert!(!player.deck.waiting());
+        assert!(player.deck.position() >= 3.0);
+        // And with nothing loaded there is nothing to wait for.
+        player.stop();
+        assert!(!player.deck.waiting());
+    }
+
+    #[test]
     fn what_a_playlist_said_of_a_track_stands_until_the_site_says_otherwise() {
         let mut player = player_of(&[ZOO, RICK], net::testing::answering(site));
         player.note_said(vec![
@@ -3595,16 +3640,51 @@ mod tests {
 
     #[test]
     fn a_stream_that_gives_out_after_a_seek_is_taken_up_at_the_same_place() {
-        let mut player = player_of(&[RICK], net::testing::answering(site));
+        let mut player = player_of(&[RICK, "/m/b.mp3"], net::testing::answering(site));
         player.play(0);
         ask_the_site(&player);
         player.settle();
         player.deck.seek_to(120.0);
         assert_eq!(player.deck.began_at, 120.0);
+        // The stream it had gives nothing there: it has run out, as likely as not, since
+        // it was asked for. One that is asked for anew is tried.
         player.give_up_on_playing();
         assert_eq!(loaded(&player), Some("Never Gonna Give You Up"));
         assert_eq!(player.deck.began_at, 120.0);
         assert_eq!(far(&player).again, 1);
+        // That one has nothing there either: then there is no sound that far into the
+        // video. The track is over, and nothing is held against it.
+        player.give_up_on_playing();
+        assert_eq!(loaded(&player), Some("B"));
+        assert_eq!(player.tags.bad(Path::new(RICK)), None);
+        assert_eq!(player.lost, 0);
+        assert_eq!(player.skipped, 0);
+    }
+
+    #[test]
+    fn a_track_whose_sound_is_shorter_than_the_site_says_is_over_where_the_sound_ends() {
+        let mut player = player_of(&[RICK, "/m/b.mp3"], net::testing::answering(site));
+        player.play(0);
+        ask_the_site(&player);
+        player.settle();
+        // The sound ends at 3:00 of what the site says are 3:33. It looks cut off, and
+        // is started again there, with a stream asked for anew.
+        player.deck.clock.seek(180.0);
+        player.ended();
+        assert_eq!(loaded(&player), Some("Never Gonna Give You Up"));
+        assert_eq!(far(&player).again, 1);
+        // There is nothing more of it, and the next file plays. The site is not asked
+        // again, and the track is as good as it was.
+        ask_the_site(&player);
+        let rick = net::address_of(Path::new(RICK)).unwrap();
+        assert!(player.net.ready(&rick));
+        player.give_up_on_playing();
+        assert_eq!(loaded(&player), Some("B"));
+        assert!(
+            player.net.ready(&rick),
+            "its stream was thrown away once more"
+        );
+        assert_eq!(player.tags.bad(Path::new(RICK)), None);
     }
 
     #[test]

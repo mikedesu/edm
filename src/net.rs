@@ -644,7 +644,11 @@ impl Net {
     /// how long that holds good.
     fn ask_about(&self, address: &Address) -> Result<(Facts, Stream, Duration), String> {
         let mut arguments = self.arguments();
-        arguments.extend(["--no-playlist", "-f", FORMAT, "--print", TRACK, "--"].map(String::from));
+        // The video alone, though its address may name a playlist too, and all of what
+        // there is to know of it, whatever a setting of the user's own says of playlists.
+        let track = ["--no-playlist", "--no-flat-playlist", "-f", FORMAT];
+        arguments.extend(track.map(String::from));
+        arguments.extend(["--print", TRACK, "--"].map(String::from));
         arguments.push(address.text().to_string());
         let mut answer = None;
         (self.ask)(&arguments, ASK_LIMIT, &mut |line| {
@@ -664,9 +668,15 @@ impl Net {
 
     /// What `yt-dlp` is told every time, whatever it is asked.
     fn arguments(&self) -> Vec<String> {
-        let mut arguments: Vec<String> = ["--no-warnings", "--socket-timeout", SOCKET_WAIT]
-            .map(String::from)
-            .into();
+        // Nothing is to be fetched but the answer: `--print` says so by itself, unless a
+        // setting of the user's own says that everything printed is fetched as well.
+        let always = [
+            "--simulate",
+            "--no-warnings",
+            "--socket-timeout",
+            SOCKET_WAIT,
+        ];
+        let mut arguments: Vec<String> = always.map(String::from).into();
         if self.keep_to_v4() {
             arguments.push("--force-ipv4".into());
         }
@@ -1543,11 +1553,13 @@ mod tests {
         net.facts(&other("aaaaaaaaaaa")).expect("facts");
         let told = told.lock().unwrap();
         let wanted: Vec<String> = [
+            "--simulate",
             "--no-warnings",
             "--socket-timeout",
             "15",
             "--force-ipv4",
             "--no-playlist",
+            "--no-flat-playlist",
             "-f",
             FORMAT,
             "--print",
@@ -1810,8 +1822,10 @@ mod tests {
         for _ in 0..50 {
             net.warm(&zoo());
         }
-        // One has set out to ask, however often it was said.
+        // One has set out to ask, however often it was said: the net is held by this
+        // test and by that one, and by nobody else.
         assert_eq!(net.lock().ahead.len(), 1);
+        assert_eq!(Arc::strong_count(&net), 2);
         answer.send(Ok(track("Me at the zoo", 19))).unwrap();
         wait_for("the answer", || net.ready(&zoo()));
         wait_for("the asker to be done", || net.lock().ahead.is_empty());
@@ -1932,6 +1946,7 @@ mod tests {
         );
         assert!(tracks.iter().all(|track| track.address.kind == Kind::Track));
         let wanted: Vec<String> = [
+            "--simulate",
             "--no-warnings",
             "--socket-timeout",
             "15",
