@@ -472,6 +472,12 @@ fn parse_cover(found: &str) -> Option<u32> {
 /// side is longer than `side` pixels. `stream` names the stream of the file that holds it,
 /// as [`probe_cover`] gives it. With `None` the file is a picture itself.
 pub fn read_picture(path: &Path, stream: Option<u32>, side: u32) -> Result<Picture> {
+    read_picture_from(&Input::file(path), stream, side)
+}
+
+/// Read a picture out of `input`, as [`read_picture`] reads one out of a file. A picture on
+/// the net is read this way: the one that stands for a video at its site.
+pub fn read_picture_from(input: &Input, stream: Option<u32>, side: u32) -> Result<Picture> {
     let map = stream.map_or("0:v:0".to_string(), |stream| format!("0:{stream}"));
     // A picture is never made bigger here, and keeps its shape. Each pixel of the smaller
     // one is the average of those it stands for, which is what keeps a cover of three
@@ -480,7 +486,7 @@ pub fn read_picture(path: &Path, stream: Option<u32>, side: u32) -> Result<Pictu
         "scale=w='min({side},iw)':h='min({side},ih)'\
          :force_original_aspect_ratio=decrease:flags=area"
     );
-    let mut command = ffmpeg_reading(&Input::file(path), 0.0);
+    let mut command = ffmpeg_reading(input, 0.0);
     command.args(["-map", &map, "-frames:v", "1", "-an", "-sn", "-vf", &filter]);
     // The plainest form ffmpeg can write a picture in says how big it is, and then gives
     // the pixels as they are.

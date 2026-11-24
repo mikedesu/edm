@@ -160,6 +160,19 @@ impl Address {
             Site::YouTube => None,
         }
     }
+
+    /// The address of a small picture of the track, if the site has one for the asking:
+    /// what stands for it in a list of videos.
+    pub fn picture(&self) -> Option<String> {
+        match (self.site, self.kind) {
+            // Of the sizes YouTube keeps, this is the one that every video has and that
+            // has no black bars above and below.
+            (Site::YouTube, Kind::Track) => {
+                Some(format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", self.id))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Whether the place of a track in a playlist holds an address and no path. A path in a
@@ -1086,6 +1099,10 @@ mod tests {
         let found = address(video).unwrap().unwrap();
         assert_eq!(found.as_path(), PathBuf::from(video));
         assert_eq!(found.short(), "youtube.com/watch?v=jNQXAC9IVRw");
+        assert_eq!(
+            found.picture().as_deref(),
+            Some("https://i.ytimg.com/vi/jNQXAC9IVRw/mqdefault.jpg")
+        );
         // What it is written as here reads back as itself.
         assert_eq!(address_of(&found.as_path()), Some(found));
     }
@@ -1104,6 +1121,7 @@ mod tests {
             let found = address(written).expect(written).expect(written);
             assert_eq!(found.text(), list, "{written}");
             assert_eq!((found.site, found.kind), (Site::YouTube, Kind::List));
+            assert_eq!(found.picture(), None);
         }
     }
 
@@ -1181,6 +1199,7 @@ mod tests {
                 found.trouble().as_deref(),
                 Some("edm cannot play from Spotify yet")
             );
+            assert_eq!(found.picture(), None);
         }
         for (written, what) in [
             ("spotify:album:1DFixLWuPkv3KT3TnV35m3", "album"),

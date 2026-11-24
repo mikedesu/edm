@@ -3,6 +3,9 @@
 //!
 //! Finding a picture and reading it takes `ffprobe` and `ffmpeg` a tenth of a second or so.
 //! So that is done on a thread of its own, and the playlist does not wait for it.
+//!
+//! A track on the net has no picture inside it and none beside it. Its cover is the picture
+//! that stands for it at its site, and that one is fetched from there.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -14,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use crate::layout::Layout;
 use crate::media::{self, Picture};
+use crate::net;
 use crate::term::Rgb8;
 
 /// The longest side of a cover as it is kept, in pixels. A terminal shows fewer: a full
@@ -114,6 +118,13 @@ fn beside(path: &Path) -> Option<PathBuf> {
 /// Find the picture of the file of music at `path` and read it: the one inside the file if
 /// it holds one, else the one beside it. `None` if there is none, or none that can be read.
 fn read(path: &Path) -> Option<Picture> {
+    // A track on the net: the picture that stands for it at its site, if the site has
+    // one for the asking. It is small as pictures go, and `ffmpeg` fetches and reads it.
+    if net::is_address(path) {
+        let picture = net::address_of(path)?.picture()?;
+        let there = media::Input::stream(&picture, &[])?;
+        return media::read_picture_from(&there, None, SIDE).ok();
+    }
     if let Ok(Some(stream)) = media::probe_cover(path)
         && let Ok(picture) = media::read_picture(path, Some(stream), SIDE)
     {
@@ -650,6 +661,21 @@ mod tests {
         covers.want(None, None, later);
         assert_eq!(showing(&covers, later), None);
         assert!(covers.known.is_empty());
+    }
+
+    #[test]
+    fn a_track_on_the_net_is_not_looked_for_on_disk_and_only_a_video_has_a_picture() {
+        // None of these has a picture at its site for the asking: a playlist, an address
+        // of Spotify, and an address in a playlist that names nothing. Nothing is
+        // fetched for them, and nothing is looked for in the folder the program is in.
+        for place in [
+            "https://www.youtube.com/playlist?list=PLOtNYlNIGer0jmWpFtTWqMkfP56iuZg1w",
+            "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT",
+            "https://www.youtube.com/feed/library",
+            "https://example.com/cover.jpg",
+        ] {
+            assert_eq!(read(Path::new(place)), None, "{place}");
+        }
     }
 
     #[test]
