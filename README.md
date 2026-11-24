@@ -1,9 +1,10 @@
 # edm
 
 edm is the evildojo media player. It plays music from a playlist, with visuals that move
-to the sound, and it plays video, all of it in a terminal. Pictures are drawn as truecolour
-Unicode block glyphs through [notcurses](https://github.com/dankamongmen/notcurses). Sound
-is decoded by [FFmpeg](https://ffmpeg.org) and played by the program itself.
+to the sound, and it plays video, all of it in a terminal. The music can be files on disk
+or videos of YouTube. Pictures are drawn as truecolour Unicode block glyphs through
+[notcurses](https://github.com/dankamongmen/notcurses). Sound is decoded by
+[FFmpeg](https://ffmpeg.org) and played by the program itself.
 
 ![The visual bars3d, with the bar that says what is playing](docs/bars3d.png)
 
@@ -17,6 +18,9 @@ see [where it has been tried](#where-it-has-been-tried).
   `.m3u8` or `.m3u` file for the files it names. More music is added from a browser of
   folders. Files are moved, removed and filtered, and a playlist is saved and opened
   again.
+- **From YouTube**, by the address of a video or of a playlist, on the command line or
+  typed into the player. The sound of the video is played like any file of the playlist,
+  with its title, its length, a place in it to go to, and its picture behind the list.
 - **The cover of the album** lies behind the playlist while a file of it plays: the
   picture inside the file, or one beside it. It is dimmed, and the list is read over it.
 - **Thirteen visuals** fill the terminal, drawn from the sound as it plays: its waveform,
@@ -27,6 +31,8 @@ see [where it has been tried](#where-it-has-been-tried).
   list or sets the volume, a click on the bar goes to that place in the file, and a file
   is dragged to another place in the playlist.
 - **Video** plays with its sound, in step with it.
+- **What is no sound or video is turned away**, and edm says why: text, a picture, a pipe,
+  an address it does not play from.
 
 ![The playlist, with the cover of an album behind it](docs/playlist.png)
 
@@ -52,6 +58,9 @@ To run:
   draws with the densest kind that notcurses finds the terminal to have.
 - `ffmpeg` and `ffprobe` where the shell finds them.
 - notcurses 3.0.11 or newer.
+- [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) where the shell finds it, to play from
+  YouTube. Without it everything else works as it does. YouTube changes often and `yt-dlp`
+  follows it, so a `yt-dlp` that is months old may no longer find anything.
 
 To build, as well:
 
@@ -108,6 +117,8 @@ edm ~/Music/an-album        # a folder: all the music in it and in the folders i
 edm one.flac two.mp3        # some files
 edm                         # an empty playlist: `a` adds music from the folders on disk
 edm evening.m3u8            # a playlist, opened under its own name
+edm 'https://www.youtube.com/watch?v=jNQXAC9IVRw'    # a video of YouTube: its sound
+edm 'https://www.youtube.com/playlist?list=...'      # a playlist of YouTube
 edm -e plasma an-album      # open on a visual in place of the playlist
 edm --auto 30 an-album      # a visual, and another one every 30 seconds
 edm --no-cover an-album     # the playlist with no cover behind it
@@ -125,6 +136,7 @@ edm film.mkv                # a video
 | `-` `+` | volume down and up |
 | `enter` | play the file under the cursor |
 | `a` | add music from the folders on disk |
+| `u` | add a video or a playlist of YouTube by its address |
 | `d` | remove the file under the cursor |
 | `J` `K` | move it down, up |
 | `/` | show only the files with what is typed in title or path |
@@ -139,13 +151,88 @@ A playlist is not kept unless it is saved. Saved ones are `.m3u8` files in
 While a video plays there are three keys: `q` quits, `space` stops and starts it, and `s`
 shows the frame rate.
 
+### From YouTube
+
+An address of YouTube names a video or a playlist. Quote it on the command line: it has a
+`?` in it, which a shell takes for its own.
+
+```sh
+edm 'https://www.youtube.com/watch?v=jNQXAC9IVRw'
+edm 'https://youtu.be/jNQXAC9IVRw' an-album          # among files, in the order named
+edm 'https://www.youtube.com/playlist?list=PLOtNYlNIGer0jmWpFtTWqMkfP56iuZg1w'
+```
+
+In the player, `u` asks for an address, and the bottom line says what the address leads
+to while it is typed, or why it will not do. A terminal puts in what was copied elsewhere
+as if it were typed. Several addresses can go in at once, with spaces between them.
+
+A video goes into the playlist as its address, and its sound is played. An address that
+names a video and the playlist it was found in is the video. A playlist comes in at the
+end of the list as YouTube lists it, a hundred or so videos at a time, each under the
+title and the length the playlist gives. A saved playlist holds the addresses, each with
+its title, as other players write that too.
+
+What to expect:
+
+- `yt-dlp` is asked where the sound of a video is, which takes four to nine seconds on
+  the machine this was written on. Until the first of the sound is heard, the video is
+  marked `…` where a file that plays is marked `▶`. The video that comes next is asked
+  about ahead of time: it starts as a file does, and follows with no gap.
+- Nothing is kept on disk. The sound is read from YouTube as it plays, ten seconds ahead.
+- Going to another place in a video takes a second or two for a video that many are
+  watching, and up to nine for one that few are: YouTube has to fetch that part itself.
+  With the mouse, the sound goes to where the button is let go, and nowhere on the way.
+- A video that is sent as it happens plays from where it is now. It takes ten seconds or
+  more to begin, has no length and no other place in it to go to.
+- A video that cannot be had says why on its line, in the words of `yt-dlp`, and the
+  next one plays: it is private, it was taken down, YouTube wants to be signed in to.
+  Enter on it tries it again. Three in a row stop the playing, where going on would ask
+  YouTube about every video that is left. If the net was down, nothing is held against
+  any video: each is tried again when its turn comes.
+- `yt-dlp` reads its own settings, in `~/.config/yt-dlp/config`. That is the place for
+  what it needs to be told about a machine: a proxy, or the browser to take cookies from
+  for videos that want to be signed in to.
+
+On a machine that has an address of IPv6 and no way out for it, `yt-dlp` tries that way
+first for every connection, and a video takes fifteen seconds or more to begin. edm finds
+out once whether IPv6 gets through to YouTube, and tells `yt-dlp` to keep to IPv4 where it
+does not.
+
+### What is turned away
+
+What is named on the command line is looked at before it is let in:
+
+- What is not there, may not be read, or is empty.
+- What is no file: a pipe, a socket, a device.
+- A file with no sound or video in it. A picture, text and a list of other files are
+  each said to be what they are. A file whose name says that it is music is let in as it
+  is, and is found out when its tags are read: then it stays in the list, with the reason
+  on its line, and is passed over.
+- An address of anything that is not a video or a playlist of YouTube. An address of
+  Spotify is known for what it is, and cannot be played yet.
+
+```
+$ edm notes.txt cover.png 'https://example.com/song.mp3'
+edm: notes.txt: it is text
+edm: cover.png: it is a picture
+edm: https://example.com/song.mp3: edm plays from YouTube, and from nowhere else on the net
+```
+
+With nothing left to play, edm ends there with status 1. With something left, it plays
+that, and says what was turned away on the bottom line and again when it ends.
+
+A file is handed to `ffmpeg` by its whole path, from the root down, so that no name is
+read as an option or as an address in a notation of `ffmpeg`'s own: `concat:a.mp3|b.mp3`
+is a file of that name, which is not there.
+
 ### The cover
 
 While a file plays, the cover of its album lies behind the playlist, in the corner at the
 bottom right. It is the picture inside the file, if the file holds one. Else it is a
 picture in the same folder: one that is named as the file is, or one named `cover`,
 `folder`, `front`, `album` or `albumart`, whatever the capitals, as a JPEG, a PNG, a WebP,
-a GIF or a BMP. A file with neither has no cover, and nothing is fetched from the net.
+a GIF or a BMP. A file with neither has no cover. For a video of YouTube it is the picture
+that stands for the video there, and that is the one picture that is fetched from the net.
 
 A cover is dimmed, a bright one further than a dark one, and comes up out of the dark at
 its left edge, where the titles run into it. Behind a title it is half as bright again. A
@@ -168,7 +255,8 @@ held. `--no-mouse` leaves it there for good.
 ## Where it has been tried
 
 On one machine: Debian 12 on x86-64, in terminator, both inside tmux 3.3a and outside it,
-with notcurses 3.0.17, FFmpeg 5.1.9, PulseAudio behind ALSA, and Rust 1.99. With Rust 1.88
+with notcurses 3.0.17, FFmpeg 5.1.9, PulseAudio behind ALSA, yt-dlp 2026.10.26 and Rust
+1.99. With Rust 1.88
 it was built and its tests were run, and no more than that. Nothing else has been tried:
 no other system and no other terminal.
 
@@ -207,6 +295,12 @@ six or eight dots to a cell.
   it begins.
 - Keep settings. There is no file of them: what is to be other than usual is said on the
   command line each time.
+- Play from Spotify. Its addresses are read and told for what they are, a track or a
+  list, and that is as far as it goes.
+- Play from any site but YouTube, or a file or a station by its address on the web.
+- Show a video of YouTube. Its sound is played, as music of the playlist.
+- Go into a playlist of YouTube that a playlist file names. Such a line is left out, and
+  counted. A video in a playlist file is taken.
 
 About the join of one file and the next:
 
@@ -228,7 +322,8 @@ A picture is a buffer of plain pixels until the last step, where `src/term.rs` t
 into glyphs. That is the only file that knows about notcurses, and video, visuals and
 covers all go through it. The sound is decoded by `ffmpeg`, as a child process that writes raw
 samples to a pipe, and played through [cpal](https://github.com/RustAudio/cpal). The place
-the sound device has got to is the clock that everything else is timed by.
+the sound device has got to is the clock that everything else is timed by. For a video of
+YouTube, `yt-dlp` names a stream, and that same `ffmpeg` reads it from the net.
 
 | File | What is in it |
 | --- | --- |
@@ -236,14 +331,16 @@ the sound device has got to is the clock that everything else is timed by.
 | `src/music.rs` | the music player: playlist, sound, visuals, keys and mouse |
 | `src/audio.rs` | sound decoded and played, and one file joined to the next |
 | `src/clock.rs` | the media clock |
-| `src/media.rs` | `ffprobe` and `ffmpeg` as child processes |
+| `src/media.rs` | `ffprobe` and `ffmpeg` as child processes, and what counts as media |
+| `src/net.rs` | music from the net: which addresses are known, and `yt-dlp` asked about them |
+| `src/json.rs` | just enough of JSON to read what `yt-dlp` prints |
 | `src/analysis.rs`, `src/fft.rs` | what the sound is doing: waveform, spectrum, levels, beats |
 | `src/effects.rs`, `src/effects/` | the visuals, a file each |
 | `src/canvas.rs` | the picture a visual draws on, and its colours |
 | `src/layout.rs` | where a picture goes on the grid of cells |
 | `src/term.rs` | the terminal: cells, glyphs, keys, mouse |
 | `src/playlist.rs` | the files to play and their order |
-| `src/library.rs` | music as it lies on disk: folders, playlists, where things are kept |
+| `src/library.rs` | music as it lies on disk: folders, playlists, where things are kept, and what a thing named stands for |
 | `src/browser.rs` | the way through the folders to pick music from |
 | `src/tags.rs` | titles and lengths, read in the background |
 | `src/cover.rs` | the cover of an album: where it is found, and how it lies behind the playlist |
@@ -269,9 +366,10 @@ to draw a picture.
 cargo test
 ```
 
-runs some 380 tests in about seven seconds. They need `ffmpeg`. They open no sound device
-and make no sound. `make check` runs them after rustfmt and clippy, and is what a change
-has to pass.
+runs some 470 tests in about seven seconds. They need `ffmpeg`. They open no sound device,
+make no sound, and ask nothing of the net: where `yt-dlp` would be asked, a test answers
+in its place. `make check` runs them after rustfmt and clippy, and is what a change has
+to pass.
 
 ```sh
 cargo test review_ -- --include-ignored
@@ -312,4 +410,5 @@ edm is under the Apache License, Version 2.0. See [`LICENSE`](LICENSE).
 
 To [notcurses](https://github.com/dankamongmen/notcurses), which is what makes a terminal
 worth drawing on. To [FFmpeg](https://ffmpeg.org), which reads the files. To
-[cpal](https://github.com/RustAudio/cpal), which plays the sound.
+[cpal](https://github.com/RustAudio/cpal), which plays the sound. To
+[yt-dlp](https://github.com/yt-dlp/yt-dlp), which finds the sound of a video.
