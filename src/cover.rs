@@ -115,16 +115,47 @@ fn beside(path: &Path) -> Option<PathBuf> {
     best.map(|(_, found)| found)
 }
 
-/// Find the picture of the file of music at `path` and read it: the one inside the file if
-/// it holds one, else the one beside it. `None` if there is none, or none that can be read.
-fn read(path: &Path) -> Option<Picture> {
-    // A track on the net: the picture that stands for it at its site, if the site has
-    // one for the asking. It is small as pictures go, and `ffmpeg` fetches and reads it.
-    if net::is_address(path) {
-        let picture = net::address_of(path)?.picture()?;
-        let there = media::Input::stream(&picture, &[])?;
-        return media::read_picture_from(&there, None, SIDE).ok();
+/// Where the cover of what is at a place in a playlist is to be looked for.
+#[derive(Debug, PartialEq, Eq)]
+enum Whence {
+    /// On disk: inside the file of music, or beside it.
+    Disk,
+    /// On the net, at this address: the picture that stands for a track at its site.
+    Net(String),
+    /// Nowhere. It is something on the net with no picture for the asking, and nothing
+    /// on disk has anything to do with it.
+    Nowhere,
+}
+
+/// Where the cover of what is at `path` is to be looked for. What is on the net is never
+/// looked for on disk: its address is no path, and `ffprobe` would go and fetch it.
+fn whence(path: &Path) -> Whence {
+    if !net::is_address(path) {
+        return Whence::Disk;
     }
+    match net::address_of(path).and_then(|address| address.picture()) {
+        Some(picture) => Whence::Net(picture),
+        None => Whence::Nowhere,
+    }
+}
+
+/// Find the picture of the file of music at `path` and read it: the one inside the file if
+/// it holds one, else the one beside it. For a track on the net it is the picture that
+/// stands for it at its site, which is small as pictures go: `ffmpeg` fetches and reads
+/// it. `None` if there is none, or none that can be read.
+fn read(path: &Path) -> Option<Picture> {
+    match whence(path) {
+        Whence::Nowhere => None,
+        Whence::Net(picture) => {
+            let there = media::Input::stream(&picture, &[])?;
+            media::read_picture_from(&there, None, SIDE).ok()
+        }
+        Whence::Disk => read_from_disk(path),
+    }
+}
+
+/// The picture inside the file of music at `path` if it holds one, else the one beside it.
+fn read_from_disk(path: &Path) -> Option<Picture> {
     if let Ok(Some(stream)) = media::probe_cover(path)
         && let Ok(picture) = media::read_picture(path, Some(stream), SIDE)
     {
@@ -665,15 +696,21 @@ mod tests {
 
     #[test]
     fn a_track_on_the_net_is_not_looked_for_on_disk_and_only_a_video_has_a_picture() {
+        assert_eq!(whence(Path::new("/music/album/song.flac")), Whence::Disk);
+        assert_eq!(
+            whence(Path::new("https://www.youtube.com/watch?v=jNQXAC9IVRw")),
+            Whence::Net("https://i.ytimg.com/vi/jNQXAC9IVRw/mqdefault.jpg".into())
+        );
         // None of these has a picture at its site for the asking: a playlist, an address
         // of Spotify, and an address in a playlist that names nothing. Nothing is
-        // fetched for them, and nothing is looked for in the folder the program is in.
+        // fetched for them, and nothing is looked for on disk.
         for place in [
             "https://www.youtube.com/playlist?list=PLOtNYlNIGer0jmWpFtTWqMkfP56iuZg1w",
             "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT",
             "https://www.youtube.com/feed/library",
             "https://example.com/cover.jpg",
         ] {
+            assert_eq!(whence(Path::new(place)), Whence::Nowhere, "{place}");
             assert_eq!(read(Path::new(place)), None, "{place}");
         }
     }
