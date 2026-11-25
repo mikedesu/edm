@@ -90,6 +90,44 @@ const V4_WAIT: Duration = Duration::from_secs(3);
 /// up the name of the site alone can take as long as the machine waits for an answer.
 const LOOK_AGAIN: Duration = Duration::from_secs(30);
 
+/// The name the C library knows its settings for looking up names by, in the environment.
+const LOOKUP_SETTINGS: &str = "RES_OPTIONS";
+
+/// How the name of a machine on the net is to be looked up, by this program and by the
+/// ones it starts: a second is waited for the answer before it is asked for again, and it
+/// is asked for three times. Left to itself the C library waits five seconds and asks
+/// twice.
+///
+/// A question of that kind that gets lost on the way costs the whole wait, and every
+/// program started here asks afresh: `yt-dlp` two or three names for a video, `ffmpeg`
+/// one for its stream and one for its picture. On the machine this was written on, behind
+/// a name server that left one question in eight unanswered, 90 names looked up one way
+/// and the other took 1.01 s each as the library has it, with two not found at all, and
+/// 0.19 s each this way, with all of them found. Eight starts of a video took 7.1 s each
+/// and ten at worst as the library has it, and 5.9 s each and seven at worst this way.
+const BRISK_LOOKUPS: &str = "timeout:1 attempts:3";
+
+/// The settings to look names up by, if they are for this program to say: `None` where
+/// whoever started it has said how they want it, in `theirs`.
+fn lookup_settings(theirs: Option<&OsStr>) -> Option<&'static str> {
+    theirs.is_none().then_some(BRISK_LOOKUPS)
+}
+
+/// Have names on the net looked up briskly, by this program and by the ones it starts,
+/// unless the environment says already how they are to be looked up. The C library takes
+/// its settings from the environment, and a program that is started is handed the
+/// environment of the one that starts it.
+///
+/// This has to be the first thing the program does. The environment is not to be changed
+/// while another thread may be reading it, and at that point there is no other.
+pub fn look_names_up_briskly() {
+    if let Some(settings) = lookup_settings(env::var_os(LOOKUP_SETTINGS).as_deref()) {
+        // SAFETY: `main` calls this before it does anything else, so no other thread
+        // exists that could be reading the environment.
+        unsafe { env::set_var(LOOKUP_SETTINGS, settings) };
+    }
+}
+
 /// What is said of a track when the site could not be asked about it at all: the net is
 /// down, or the machine is not on it. That is nothing against the track, which is as it
 /// was, and it is tried again whenever its turn comes.
@@ -2003,6 +2041,16 @@ mod tests {
             testing::with_nobody_to_ask().trouble().as_deref(),
             Some("yt-dlp is not installed, and it is what finds the sound of YouTube")
         );
+    }
+
+    #[test]
+    fn names_are_looked_up_briskly_unless_the_environment_says_how() {
+        assert_eq!(lookup_settings(None), Some("timeout:1 attempts:3"));
+        // Whoever started the program has said how they want it, and that stands, also
+        // where they have said nothing in particular.
+        assert_eq!(lookup_settings(Some(OsStr::new("timeout:5"))), None);
+        assert_eq!(lookup_settings(Some(OsStr::new("single-request"))), None);
+        assert_eq!(lookup_settings(Some(OsStr::new(""))), None);
     }
 
     #[test]

@@ -198,6 +198,12 @@ first for every connection, and a video takes fifteen seconds or more to begin. 
 out once whether IPv6 gets through to YouTube, and tells `yt-dlp` to keep to IPv4 where it
 does not.
 
+A name on the net is looked up afresh by every program that is started for a video, and a
+lookup that gets lost on the way costs the five seconds the C library waits before it
+asks again. edm has itself and the programs it starts wait one second and ask three times.
+It does that through `RES_OPTIONS` in their environment, and leaves that alone where it
+is set already.
+
 ### What is turned away
 
 What is named on the command line is looked at before it is let in:

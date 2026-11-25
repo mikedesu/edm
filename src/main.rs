@@ -815,6 +815,8 @@ fn play(options: &Options) -> Result<String> {
 }
 
 fn main() -> ExitCode {
+    // First of all, while this is the only thread there is: it changes the environment.
+    net::look_names_up_briskly();
     term::leave_resizes_to_notcurses();
     let options = match parse_args(env::args().skip(1)) {
         Ok(Asked::Play(options)) => options,
