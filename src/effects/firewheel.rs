@@ -293,7 +293,7 @@ struct Spark {
     tone: usize,
 }
 
-pub struct Corona {
+pub struct Firewheel {
     /// The size and pixel shape everything below was laid out for.
     laid_out: (usize, usize, f32),
     places: Vec<Place>,
@@ -355,7 +355,7 @@ pub struct Corona {
     random: Random,
 }
 
-impl Default for Corona {
+impl Default for Firewheel {
     fn default() -> Self {
         Self {
             laid_out: (0, 0, 0.0),
@@ -391,7 +391,7 @@ impl Default for Corona {
     }
 }
 
-impl Corona {
+impl Firewheel {
     /// Work out where each pixel is, and lay out a grid for a picture of this size, with no
     /// fire on it.
     fn lay_out(&mut self, width: usize, height: usize, aspect: f32) {
@@ -707,9 +707,9 @@ impl Corona {
     }
 }
 
-impl Effect for Corona {
+impl Effect for Firewheel {
     fn name(&self) -> &'static str {
-        "corona"
+        "firewheel"
     }
 
     fn draw(&mut self, canvas: &mut Canvas, scene: &Scene) {
@@ -792,18 +792,18 @@ mod tests {
 
     /// Let the fire burn for some pictures of 201 pixels each way, where it is 100.5
     /// pixels from the middle to the top, and give the last of them.
-    fn burn(corona: &mut Corona, sound: &Analysis, frames: usize, dt: f32) -> Canvas {
-        burn_in(corona, sound, frames, dt, 201)
+    fn burn(firewheel: &mut Firewheel, sound: &Analysis, frames: usize, dt: f32) -> Canvas {
+        burn_in(firewheel, sound, frames, dt, 201)
     }
 
     /// The same in pictures half that size, for where only the grid is looked at: it has
     /// half as many rows and columns, and takes a quarter of the time.
-    fn burn_small(corona: &mut Corona, sound: &Analysis, frames: usize, dt: f32) {
-        burn_in(corona, sound, frames, dt, 101);
+    fn burn_small(firewheel: &mut Firewheel, sound: &Analysis, frames: usize, dt: f32) {
+        burn_in(firewheel, sound, frames, dt, 101);
     }
 
     fn burn_in(
-        corona: &mut Corona,
+        firewheel: &mut Firewheel,
         sound: &Analysis,
         frames: usize,
         dt: f32,
@@ -811,7 +811,7 @@ mod tests {
     ) -> Canvas {
         let mut canvas = Canvas::new(size, size);
         for _ in 0..frames {
-            corona.draw(&mut canvas, &scene(sound, dt));
+            firewheel.draw(&mut canvas, &scene(sound, dt));
         }
         canvas
     }
@@ -819,14 +819,14 @@ mod tests {
     /// How far the flames reach beyond the rim about a place on it, in rows of the grid:
     /// how many rows are hot there, on average over a sixteenth of the way round. The place
     /// is given in turns from the bottom of the disc.
-    fn flames_at(corona: &Corona, round: f32) -> f32 {
-        let around = corona.around;
+    fn flames_at(firewheel: &Firewheel, round: f32) -> f32 {
+        let around = firewheel.around;
         let wide = around / 16;
         let first = (round * around as f32) as usize + around - wide / 2;
         let hot: usize = (first..first + wide)
             .map(|column| {
-                (corona.sunk as usize..corona.rows)
-                    .filter(|row| corona.heat[row * around + column % around] > 0.1)
+                (firewheel.sunk as usize..firewheel.rows)
+                    .filter(|row| firewheel.heat[row * around + column % around] > 0.1)
                     .count()
             })
             .sum();
@@ -835,19 +835,24 @@ mod tests {
 
     /// How far the flames reach at eight places round the disc, the first of them at the
     /// bottom and the fifth at the top.
-    fn flames_round(corona: &Corona) -> Vec<f32> {
+    fn flames_round(firewheel: &Firewheel) -> Vec<f32> {
         (0..8)
-            .map(|eighth| flames_at(corona, eighth as f32 / 8.0))
+            .map(|eighth| flames_at(firewheel, eighth as f32 / 8.0))
             .collect()
     }
 
     /// The same on average over some more pictures of the small size. Flames flicker, and
     /// how far they reach in one picture says little.
-    fn flames_over(corona: &mut Corona, sound: &Analysis, frames: usize, dt: f32) -> Vec<f32> {
+    fn flames_over(
+        firewheel: &mut Firewheel,
+        sound: &Analysis,
+        frames: usize,
+        dt: f32,
+    ) -> Vec<f32> {
         let mut sums = [0.0f32; 8];
         for _ in 0..frames {
-            burn_small(corona, sound, 1, dt);
-            for (sum, rows) in sums.iter_mut().zip(flames_round(corona)) {
+            burn_small(firewheel, sound, 1, dt);
+            for (sum, rows) in sums.iter_mut().zip(flames_round(firewheel)) {
                 *sum += rows;
             }
         }
@@ -886,9 +891,9 @@ mod tests {
         // far the flames reach about the bottom and about the top: at three places each.
         let lengths = |low: f32, high: f32| {
             let sound = steady(|band| if band < bands / 2 { low } else { high });
-            let mut corona = Corona::default();
-            burn_small(&mut corona, &sound, 30, 1.0 / 60.0);
-            let round = flames_over(&mut corona, &sound, 30, 1.0 / 60.0);
+            let mut firewheel = Firewheel::default();
+            burn_small(&mut firewheel, &sound, 30, 1.0 / 60.0);
+            let round = flames_over(&mut firewheel, &sound, 30, 1.0 / 60.0);
             (
                 mean(&[round[7], round[0], round[1]]),
                 mean(&[round[3], round[4], round[5]]),
@@ -913,8 +918,8 @@ mod tests {
     fn low_notes_burn_at_the_bottom_of_the_picture_and_high_ones_at_its_top() {
         let bands = busy_sound().bands.len();
         let sound = steady(|band| if band < bands / 2 { 0.8 } else { 0.0 });
-        let mut corona = Corona::default();
-        let canvas = burn(&mut corona, &sound, 60, 1.0 / 60.0);
+        let mut firewheel = Firewheel::default();
+        let canvas = burn(&mut firewheel, &sound, 60, 1.0 / 60.0);
         // The light in a square of the picture, forty pixels each way, about a pixel.
         let light_about = |middle: (usize, usize)| -> f32 {
             (middle.1 - 20..middle.1 + 20)
@@ -934,18 +939,18 @@ mod tests {
     #[test]
     fn a_cell_of_the_grid_is_a_place_in_the_picture() {
         let sound = steady(|_| 0.0);
-        let mut corona = Corona::default();
+        let mut firewheel = Firewheel::default();
         // No time passes in any of this, so nothing burns and what is put in the grid by
         // hand stays as it is.
-        burn(&mut corona, &sound, 1, 0.0);
-        let around = corona.around;
+        burn(&mut firewheel, &sound, 1, 0.0);
+        let around = firewheel.around;
         // Heat in a stretch of one row: twenty rows beyond those under the disc, and a
         // sixteenth of the way round, about the place a quarter turn from the bottom.
-        let row = corona.sunk as usize + 20;
+        let row = firewheel.sunk as usize + 20;
         for column in around / 4 - around / 32..around / 4 + around / 32 {
-            corona.heat[row * around + column] = 1.0;
+            firewheel.heat[row * around + column] = 1.0;
         }
-        let canvas = burn(&mut corona, &sound, 1, 0.0);
+        let canvas = burn(&mut firewheel, &sound, 1, 0.0);
         // That is to the right of the middle, fifty pixels out: thirty to the edge of the
         // disc, and twenty more.
         assert!(light_at(&canvas, 150, 100) > 1.0, "nothing to the right");
@@ -961,10 +966,10 @@ mod tests {
 
         // The innermost rows are out of sight under the disc: heat in the third of them
         // shows nowhere.
-        assert!((corona.sunk - SUNK * 100.5).abs() < 1e-3 && corona.sunk > 5.0);
-        corona.heat.fill(0.0);
-        corona.heat[2 * around..3 * around].fill(1.0);
-        let canvas = burn(&mut corona, &sound, 1, 0.0);
+        assert!((firewheel.sunk - SUNK * 100.5).abs() < 1e-3 && firewheel.sunk > 5.0);
+        firewheel.heat.fill(0.0);
+        firewheel.heat[2 * around..3 * around].fill(1.0);
+        let canvas = burn(&mut firewheel, &sound, 1, 0.0);
         for y in 0..201 {
             for x in 0..201 {
                 let out = (x as f32 - 100.0).hypot(y as f32 - 100.0);
@@ -989,9 +994,9 @@ mod tests {
             }
         }
         let mut sound = steady(|_| 0.0);
-        let mut corona = Corona::default();
+        let mut firewheel = Firewheel::default();
         let mut canvas = Canvas::new(401, 151);
-        corona.draw(&mut canvas, &narrow(&sound, 0.0));
+        firewheel.draw(&mut canvas, &narrow(&sound, 0.0));
         // The edge of the disc, past the ring of the waveform: downward, and to the right.
         let lit = |canvas: &Canvas, x: usize, y: usize| light_at(canvas, x, y) > 0.3;
         let down = (17..75).find(|&step| lit(&canvas, 200, 75 + step));
@@ -1001,9 +1006,9 @@ mod tests {
         // A flame straight under the disc, one column of the grid wide, thirty rows out.
         // The column is where the two ends of the grid meet, and a pixel here is narrower
         // than it, so the pixel on either side of the middle has its share of the flame.
-        let around = corona.around;
-        corona.heat[(corona.sunk as usize + 30) * around] = 1.0;
-        corona.draw(&mut canvas, &narrow(&sound, 0.0));
+        let around = firewheel.around;
+        firewheel.heat[(firewheel.sunk as usize + 30) * around] = 1.0;
+        firewheel.draw(&mut canvas, &narrow(&sound, 0.0));
         let (left, middle, right) = (
             light_at(&canvas, 199, 128),
             light_at(&canvas, 200, 128),
@@ -1023,12 +1028,12 @@ mod tests {
         // Sparks start outside the disc and fly outward, as it looks on screen.
         sound = steady(|_| 0.8);
         for _ in 0..30 {
-            corona.draw(&mut canvas, &narrow(&sound, 1.0 / 60.0));
+            firewheel.draw(&mut canvas, &narrow(&sound, 1.0 / 60.0));
         }
         (sound.beat, sound.beats) = (1.0, sound.beats + 1);
-        corona.draw(&mut canvas, &narrow(&sound, 1.0 / 60.0));
-        assert!(corona.sparks.len() >= 10);
-        for spark in &corona.sparks {
+        firewheel.draw(&mut canvas, &narrow(&sound, 1.0 / 60.0));
+        assert!(firewheel.sparks.len() >= 10);
+        for spark in &firewheel.sparks {
             let (off_x, off_y) = ((spark.x - 200.0) * 0.5, spark.y - 75.0);
             let (across, down) = (spark.across * 0.5, spark.down);
             // The beat has swollen the disc to 25.7 pixels high from its middle.
@@ -1046,56 +1051,56 @@ mod tests {
 
     #[test]
     fn heat_is_read_between_cells_round_the_join_and_out_of_the_bed() {
-        let mut corona = Corona::default();
-        corona.lay_out(201, 201, 1.0);
-        let (around, rows) = (corona.around, corona.rows);
+        let mut firewheel = Firewheel::default();
+        firewheel.lay_out(201, 201, 1.0);
+        let (around, rows) = (firewheel.around, firewheel.rows);
         // Every cell holds a number of its own: its column, and a thousand for each row.
         // The bed holds others.
         for row in 0..rows {
             for column in 0..around {
-                corona.before[row * around + column] = column as f32 + 1000.0 * row as f32;
+                firewheel.before[row * around + column] = column as f32 + 1000.0 * row as f32;
             }
         }
-        for (column, fuel) in corona.fuel.iter_mut().enumerate() {
+        for (column, fuel) in firewheel.fuel.iter_mut().enumerate() {
             *fuel = -1000.0 - column as f32;
         }
         let last = (around - 1) as f32;
-        assert_eq!(corona.heat_before(3.0, 2.0), 2003.0);
-        assert_eq!(corona.heat_before(3.25, 2.5), 2503.25);
+        assert_eq!(firewheel.heat_before(3.0, 2.0), 2003.0);
+        assert_eq!(firewheel.heat_before(3.25, 2.5), 2503.25);
         // After the last column comes the first, and before the first the last.
-        assert_eq!(corona.heat_before(last + 0.5, 0.0), last / 2.0);
-        assert_eq!(corona.heat_before(-0.5, 0.0), last / 2.0);
-        assert_eq!(corona.heat_before(around as f32 + 2.0, 1.0), 1002.0);
-        assert_eq!(corona.heat_before(-2.0, 1.0), 1000.0 + last - 1.0);
+        assert_eq!(firewheel.heat_before(last + 0.5, 0.0), last / 2.0);
+        assert_eq!(firewheel.heat_before(-0.5, 0.0), last / 2.0);
+        assert_eq!(firewheel.heat_before(around as f32 + 2.0, 1.0), 1002.0);
+        assert_eq!(firewheel.heat_before(-2.0, 1.0), 1000.0 + last - 1.0);
         // Under the innermost row lies the bed.
-        assert_eq!(corona.heat_before(5.0, -1.0), -1005.0);
-        assert_eq!(corona.heat_before(5.0, -7.5), -1005.0);
-        assert_eq!(corona.heat_before(5.0, -0.5), -500.0);
+        assert_eq!(firewheel.heat_before(5.0, -1.0), -1005.0);
+        assert_eq!(firewheel.heat_before(5.0, -7.5), -1005.0);
+        assert_eq!(firewheel.heat_before(5.0, -0.5), -500.0);
         // Beyond the outermost there is nothing.
-        assert_eq!(corona.heat_before(5.0, rows as f32 + 3.0), 0.0);
+        assert_eq!(firewheel.heat_before(5.0, rows as f32 + 3.0), 0.0);
         assert_eq!(
-            corona.heat_before(5.0, rows as f32 - 0.5),
+            firewheel.heat_before(5.0, rows as f32 - 0.5),
             (1000.0 * (rows - 1) as f32 + 5.0) / 2.0
         );
     }
 
     #[test]
     fn heat_spreads_as_far_sideways_in_any_row_and_none_is_made_or_lost() {
-        let mut corona = Corona::default();
-        corona.lay_out(201, 201, 1.0);
-        let (around, rows) = (corona.around, corona.rows);
+        let mut firewheel = Firewheel::default();
+        firewheel.lay_out(201, 201, 1.0);
+        let (around, rows) = (firewheel.around, firewheel.rows);
         // A spike of heat where the two ends of a row meet: in a row a third of the way
         // out, and in one near the far end, where a column is twice as wide.
         let spiked = [rows / 3, rows - 2];
         for row in spiked {
-            corona.before[row * around] = 1.0;
+            firewheel.before[row * around] = 1.0;
         }
         // Half a second.
         for _ in 0..30 {
-            corona.spread(1.0 / 60.0);
+            firewheel.spread(1.0 / 60.0);
         }
         for row in spiked {
-            let cells = &corona.before[row * around..(row + 1) * around];
+            let cells = &firewheel.before[row * around..(row + 1) * around];
             let total: f32 = cells.iter().sum();
             assert!((total - 1.0).abs() < 1e-4, "{total} of the heat is left");
             // It went both ways round alike.
@@ -1107,38 +1112,38 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(column, heat)| {
-                    let away = column.min(around - column) as f32 * corona.wide[row];
+                    let away = column.min(around - column) as f32 * firewheel.wide[row];
                     heat * away * away
                 })
                 .sum();
-            let (got, due) = (mean_square.sqrt(), SPREAD * corona.reach * 0.5f32.sqrt());
+            let (got, due) = (mean_square.sqrt(), SPREAD * firewheel.reach * 0.5f32.sqrt());
             assert!(
                 (got / due - 1.0).abs() < 0.02,
                 "{got} pixels in row {row}, and {due} were due"
             );
         }
-        assert!(corona.wide[rows - 2] > 1.5 * corona.wide[rows / 3]);
+        assert!(firewheel.wide[rows - 2] > 1.5 * firewheel.wide[rows / 3]);
     }
 
     #[test]
     fn the_fire_loses_more_heat_where_the_air_is_rough() {
         let sound = steady(|_| 0.0);
-        let mut corona = Corona::default();
-        burn(&mut corona, &sound, 1, 0.0);
+        let mut firewheel = Firewheel::default();
+        burn(&mut firewheel, &sound, 1, 0.0);
         // As hot everywhere, so that it makes no difference where a cell takes its heat
         // from. Then one picture's worth of time.
-        corona.heat.fill(1.0);
-        burn(&mut corona, &sound, 1, 1.0 / 60.0);
+        firewheel.heat.fill(1.0);
+        burn(&mut firewheel, &sound, 1, 1.0 / 60.0);
         // A row that is clear of the bed and of the cold far out.
-        let (around, row) = (corona.around, corona.rows / 3);
-        let cells = &corona.heat[row * around..(row + 1) * around];
+        let (around, row) = (firewheel.around, firewheel.rows / 3);
+        let cells = &firewheel.heat[row * around..(row + 1) * around];
         let least = cells.iter().copied().fold(f32::MAX, f32::min);
         let most = cells.iter().copied().fold(f32::MIN, f32::max);
         // What a flame loses in that time where the cooling is neither more nor less than
         // `COOL` says. In the calmest air it loses `CALM` of that, and in the roughest
         // `ROUGH` more.
         let usual = COOL / 60.0;
-        let (calmest, between) = (corona.thin[row] - most, most - least);
+        let (calmest, between) = (firewheel.thin[row] - most, most - least);
         assert!(
             (calmest / (usual * CALM) - 1.0).abs() < 0.2,
             "{calmest} lost in the calmest air, where {} was due",
@@ -1151,10 +1156,10 @@ mod tests {
         );
         // The air is no rougher on one side of the place where the two ends of the grid
         // meet than on the other: in no row is the step in heat there the steepest.
-        for row in corona.rows / 4..corona.rows / 2 {
+        for row in firewheel.rows / 4..firewheel.rows / 2 {
             let step = |column: usize| {
                 let next = (column + 1) % around;
-                (corona.heat[row * around + column] - corona.heat[row * around + next]).abs()
+                (firewheel.heat[row * around + column] - firewheel.heat[row * around + next]).abs()
             };
             let within = (0..around - 1).map(step).fold(0.0f32, f32::max);
             assert!(
@@ -1168,24 +1173,24 @@ mod tests {
     #[test]
     fn the_air_pushes_the_flames_sideways_one_way_here_and_the_other_there() {
         let sound = steady(|_| 0.0);
-        let mut corona = Corona::default();
-        burn(&mut corona, &sound, 1, 0.0);
-        let (around, rows) = (corona.around, corona.rows);
+        let mut firewheel = Firewheel::default();
+        burn(&mut firewheel, &sound, 1, 0.0);
+        let (around, rows) = (firewheel.around, firewheel.rows);
         // Sixteen straight flames: columns of the grid that are hot from end to end.
         let flames: Vec<usize> = (0..16).map(|flame| flame * around / 16 + 7).collect();
         for &column in &flames {
             for row in 0..rows {
-                corona.heat[row * around + column] = 10.0;
+                firewheel.heat[row * around + column] = 10.0;
             }
         }
-        burn(&mut corona, &sound, 1, 1.0 / 60.0);
+        burn(&mut firewheel, &sound, 1, 1.0 / 60.0);
         // How far the middle of each flame's heat is from where it was, in columns, in a
         // row of the grid.
         let moved_in = |row: usize| -> Vec<f32> {
             (flames.iter())
                 .map(|&column| {
                     let about = column - 6..column + 7;
-                    let heat = |at: usize| corona.heat[row * around + at];
+                    let heat = |at: usize| firewheel.heat[row * around + at];
                     let total: f32 = about.clone().map(heat).sum();
                     let turned: f32 = (about.clone())
                         .map(|at| heat(at) * (at as f32 - column as f32))
@@ -1196,8 +1201,8 @@ mod tests {
         };
         // Just outside the rim the air pushes with little more than a quarter of its
         // strength.
-        let row = corona.sunk as usize + 3;
-        let furthest = SWAY * (SWAY_LOW + 0.05) * corona.reach / 60.0 / corona.wide[row];
+        let row = firewheel.sunk as usize + 3;
+        let furthest = SWAY * (SWAY_LOW + 0.05) * firewheel.reach / 60.0 / firewheel.wide[row];
         let moved = moved_in(row);
         assert!(
             moved.iter().all(|columns| columns.abs() < furthest),
@@ -1207,7 +1212,7 @@ mod tests {
         // Half way out it pushes with nearly all of it.
         let row = rows / 2;
         let moved = moved_in(row);
-        let furthest = SWAY * corona.reach / 60.0 / corona.wide[row];
+        let furthest = SWAY * firewheel.reach / 60.0 / firewheel.wide[row];
         assert!((0.8..2.0).contains(&furthest), "{furthest} columns at most");
         assert!(
             moved.iter().all(|columns| columns.abs() < furthest + 0.01),
@@ -1226,17 +1231,17 @@ mod tests {
         // A flame in the last column of the grid is pushed as one in the first is, all
         // but: they stand side by side.
         let pushed = |column: usize| -> Vec<f32> {
-            let mut corona = Corona::default();
-            burn(&mut corona, &sound, 1, 0.0);
+            let mut firewheel = Firewheel::default();
+            burn(&mut firewheel, &sound, 1, 0.0);
             for row in 0..rows {
-                corona.heat[row * around + column] = 10.0;
+                firewheel.heat[row * around + column] = 10.0;
             }
-            burn(&mut corona, &sound, 1, 1.0 / 60.0);
+            burn(&mut firewheel, &sound, 1, 1.0 / 60.0);
             (rows / 4..rows * 2 / 3)
                 .map(|row| {
                     // Seven columns either side of the flame, round the join.
                     let about = (0..15).map(|step| (column + around + step - 7) % around);
-                    let heat = |at: usize| corona.heat[row * around + at];
+                    let heat = |at: usize| firewheel.heat[row * around + at];
                     let total: f32 = about.clone().map(heat).sum();
                     let turned: f32 = (about.enumerate())
                         .map(|(step, at)| heat(at) * (step as f32 - 7.0))
@@ -1284,19 +1289,22 @@ mod tests {
         // As loud as a sound can be, with a beat that never ends.
         let mut sound = steady(|_| 1.0);
         (sound.bass, sound.beat) = (1.0, 1.0);
-        let mut corona = Corona::default();
+        let mut firewheel = Firewheel::default();
         // A picture so wide that the whole of the grid is in it. In a narrower one the
         // grid ends at the corners, out of sight, and a flame may well get there.
         let mut canvas = Canvas::new(221, 101);
         for _ in 0..120 {
-            corona.draw(&mut canvas, &scene(&sound, 1.0 / 60.0));
+            firewheel.draw(&mut canvas, &scene(&sound, 1.0 / 60.0));
         }
-        let (around, rows) = (corona.around, corona.rows);
-        assert_eq!(rows, (corona.sunk + FAR * corona.reach).ceil() as usize + 2);
+        let (around, rows) = (firewheel.around, firewheel.rows);
+        assert_eq!(
+            rows,
+            (firewheel.sunk + FAR * firewheel.reach).ceil() as usize + 2
+        );
         let outermost = (0..rows)
             .rev()
             .find(|row| {
-                corona.heat[row * around..(row + 1) * around]
+                firewheel.heat[row * around..(row + 1) * around]
                     .iter()
                     .any(|&heat| heat > 0.0)
             })
@@ -1315,9 +1323,9 @@ mod tests {
         let reach_with = |bass: f32, beat: f32| {
             let mut sound = steady(|_| 0.6);
             (sound.bass, sound.beat) = (bass, beat);
-            let mut corona = Corona::default();
-            burn_small(&mut corona, &sound, 30, 1.0 / 60.0);
-            mean(&flames_over(&mut corona, &sound, 40, 1.0 / 60.0))
+            let mut firewheel = Firewheel::default();
+            burn_small(&mut firewheel, &sound, 30, 1.0 / 60.0);
+            mean(&flames_over(&mut firewheel, &sound, 40, 1.0 / 60.0))
         };
         let (plain, with_bass, with_beat) = (
             reach_with(0.0, 0.0),
@@ -1341,7 +1349,7 @@ mod tests {
         let picture = |bass: f32| {
             let mut sound = steady(|_| 0.0);
             sound.bass = bass;
-            burn(&mut Corona::default(), &sound, 1, 0.0)
+            burn(&mut Firewheel::default(), &sound, 1, 0.0)
         };
         let (quiet, loud) = (picture(0.0), picture(1.0));
         // Just outside the disc, which the bass makes 35 pixels from the middle to its
@@ -1363,7 +1371,7 @@ mod tests {
         // A beat makes that edge brighter, wherever the beat has put it.
         let mut sound = steady(|_| 0.0);
         sound.beat = 1.0;
-        let kicked = burn(&mut Corona::default(), &sound, 1, 0.0);
+        let kicked = burn(&mut Firewheel::default(), &sound, 1, 0.0);
         let brightest = |canvas: &Canvas| {
             (126..140)
                 .map(|x| light_at(canvas, x, 100))
@@ -1379,15 +1387,17 @@ mod tests {
 
     #[test]
     fn the_fire_takes_a_moment_to_catch_up_with_a_sudden_sound() {
-        let mut corona = Corona::default();
-        let fuel = |corona: &Corona| corona.fuel.iter().sum::<f32>() / corona.fuel.len() as f32;
-        burn_small(&mut corona, &steady(|_| 0.0), 30, 1.0 / 60.0);
-        let embers = fuel(&corona);
+        let mut firewheel = Firewheel::default();
+        let fuel = |firewheel: &Firewheel| {
+            firewheel.fuel.iter().sum::<f32>() / firewheel.fuel.len() as f32
+        };
+        burn_small(&mut firewheel, &steady(|_| 0.0), 30, 1.0 / 60.0);
+        let embers = fuel(&firewheel);
         let loud = steady(|_| 1.0);
-        burn_small(&mut corona, &loud, 1, 1.0 / 60.0);
-        let at_once = fuel(&corona);
-        burn_small(&mut corona, &loud, 59, 1.0 / 60.0);
-        let in_the_end = fuel(&corona);
+        burn_small(&mut firewheel, &loud, 1, 1.0 / 60.0);
+        let at_once = fuel(&firewheel);
+        burn_small(&mut firewheel, &loud, 59, 1.0 / 60.0);
+        let in_the_end = fuel(&firewheel);
         assert!((0.15..0.35).contains(&embers), "{embers} with no sound");
         assert!(
             (0.8..1.2).contains(&in_the_end),
@@ -1405,9 +1415,9 @@ mod tests {
     #[test]
     fn fuel_and_speed_are_uneven_round_the_disc_and_the_fuel_flickers() {
         let sound = steady(|_| 0.7);
-        let mut corona = Corona::default();
-        burn(&mut corona, &sound, 60, 1.0 / 60.0);
-        let around = corona.around;
+        let mut firewheel = Firewheel::default();
+        burn(&mut firewheel, &sound, 60, 1.0 / 60.0);
+        let around = firewheel.around;
         let ends = |values: &[f32]| {
             values
                 .iter()
@@ -1415,16 +1425,16 @@ mod tests {
                     (least.min(value), most.max(value))
                 })
         };
-        let (slowest, fastest) = ends(&corona.lift);
+        let (slowest, fastest) = ends(&firewheel.lift);
         assert!(slowest < 0.85 && fastest > 1.15, "{slowest} to {fastest}");
         assert!(slowest >= 0.999 - LIFT_UNEVEN && fastest <= 1.001 + LIFT_UNEVEN);
-        let (least, most) = ends(&corona.fuel);
+        let (least, most) = ends(&firewheel.fuel);
         assert!(
             least > 0.0 && most > 2.0 * least,
             "fuel from {least} to {most}"
         );
         // Neither has a step where the two ends of the grid meet.
-        for values in [&corona.lift, &corona.fuel] {
+        for values in [&firewheel.lift, &firewheel.fuel] {
             let step = |column: usize| (values[column] - values[(column + 1) % around]).abs();
             let within = (0..around - 1).map(step).fold(0.0f32, f32::max);
             assert!(
@@ -1434,9 +1444,9 @@ mod tests {
             );
         }
         // A tenth of a second on, the fuel under many a place is another.
-        let before = corona.fuel.clone();
-        burn(&mut corona, &sound, 6, 1.0 / 60.0);
-        let changed = (corona.fuel.iter().zip(&before))
+        let before = firewheel.fuel.clone();
+        burn(&mut firewheel, &sound, 6, 1.0 / 60.0);
+        let changed = (firewheel.fuel.iter().zip(&before))
             .filter(|(now, then)| (*now - *then).abs() > 0.05)
             .count();
         assert!(
@@ -1451,9 +1461,9 @@ mod tests {
         let after = |mid: f32, bass: f32| {
             let mut sound = steady(|_| 0.5);
             (sound.mid, sound.bass) = (mid, bass);
-            let mut corona = Corona::default();
-            burn_in(&mut corona, &sound, 60, 1.0 / 60.0, 41);
-            (corona.spun, corona.risen)
+            let mut firewheel = Firewheel::default();
+            burn_in(&mut firewheel, &sound, 60, 1.0 / 60.0, 41);
+            (firewheel.spun, firewheel.risen)
         };
         let (spun, risen) = after(0.0, 0.0);
         assert!((spun - SPIN).abs() < 1e-4, "the notes went {spun} turns");
@@ -1476,12 +1486,12 @@ mod tests {
     #[test]
     fn a_fire_whose_wheel_is_a_third_of_the_way_round_burns_green() {
         let sound = steady(|_| 0.9);
-        let mut corona = Corona::default();
-        let red = burn(&mut corona, &sound, 60, 1.0 / 60.0);
+        let mut firewheel = Firewheel::default();
+        let red = burn(&mut firewheel, &sound, 60, 1.0 / 60.0);
         // The wheel put where it would be some time on, in every row at once.
-        (corona.turned, corona.shown) = (1.0 / 3.0, 1.0 / 3.0);
-        corona.turns.fill(1.0 / 3.0);
-        let green = burn(&mut corona, &sound, 1, 0.0);
+        (firewheel.turned, firewheel.shown) = (1.0 / 3.0, 1.0 / 3.0);
+        firewheel.turns.fill(1.0 / 3.0);
+        let green = burn(&mut firewheel, &sound, 1, 0.0);
         // A ring of the picture just outside the disc, where the fire is hot: orange
         // before, and after it what orange is a third of a turn on.
         let (was, is) = (
@@ -1502,9 +1512,9 @@ mod tests {
         // the way round the wheel, and what the beat that throws it has kicked them on.
         let mut beat = steady(|_| 0.9);
         (beat.beat, beat.beats) = (1.0, sound.beats + 1);
-        burn(&mut corona, &beat, 1, 1.0 / 60.0);
-        assert!(corona.sparks.len() >= 10);
-        for spark in &corona.sparks {
+        burn(&mut firewheel, &beat, 1, 1.0 / 60.0);
+        assert!(firewheel.sparks.len() >= 10);
+        for spark in &firewheel.sparks {
             let step = spark.tone / SHADES;
             assert!(
                 (HUES / 3..HUES / 3 + HUES / 16).contains(&step),
@@ -1515,19 +1525,19 @@ mod tests {
 
     #[test]
     fn the_fire_burns_all_round_the_disc_and_dies_down_to_low_flames_in_silence() {
-        let mut corona = Corona::default();
+        let mut firewheel = Firewheel::default();
         let sound = steady(|_| 0.9);
-        burn_small(&mut corona, &sound, 30, 1.0 / 60.0);
-        let loud = flames_over(&mut corona, &sound, 30, 1.0 / 60.0);
+        burn_small(&mut firewheel, &sound, 30, 1.0 / 60.0);
+        let loud = flames_over(&mut firewheel, &sound, 30, 1.0 / 60.0);
         // No two places burn alike, but all of them burn.
         assert!(
             mean(&loud) > 15.0 && loud.iter().all(|&rows| rows > 6.0),
             "{loud:?}"
         );
         let sound = steady(|_| 0.0);
-        burn_small(&mut corona, &sound, 60, 1.0 / 60.0);
+        burn_small(&mut firewheel, &sound, 60, 1.0 / 60.0);
         // What is left is low and uneven: here a flame, there next to none.
-        let quiet = flames_over(&mut corona, &sound, 30, 1.0 / 60.0);
+        let quiet = flames_over(&mut firewheel, &sound, 30, 1.0 / 60.0);
         assert!(
             (0.7..5.0).contains(&mean(&quiet)) && quiet.iter().all(|&rows| rows < 8.0),
             "{quiet:?} rows burn in silence"
@@ -1537,8 +1547,8 @@ mod tests {
     #[test]
     fn the_fire_is_hottest_at_the_rim_and_bright_there() {
         let sound = steady(|_| 0.9);
-        let mut corona = Corona::default();
-        let canvas = burn(&mut corona, &sound, 60, 1.0 / 60.0);
+        let mut firewheel = Firewheel::default();
+        let canvas = burn(&mut firewheel, &sound, 60, 1.0 / 60.0);
         // The disc reaches 30 pixels from the middle. A ring of pixels just outside it, and
         // two further out.
         let (rim, further, far) = (
@@ -1561,9 +1571,14 @@ mod tests {
         let sound = steady(|_| 0.7);
         // On average over a second, once it has burnt for half of one.
         let reach_at = |rate: usize| {
-            let mut corona = Corona::default();
-            burn_small(&mut corona, &sound, rate / 2, 1.0 / rate as f32);
-            mean(&flames_over(&mut corona, &sound, rate, 1.0 / rate as f32))
+            let mut firewheel = Firewheel::default();
+            burn_small(&mut firewheel, &sound, rate / 2, 1.0 / rate as f32);
+            mean(&flames_over(
+                &mut firewheel,
+                &sound,
+                rate,
+                1.0 / rate as f32,
+            ))
         };
         let (slow, usual, fast) = (reach_at(24), reach_at(60), reach_at(144));
         assert!(
@@ -1575,18 +1590,18 @@ mod tests {
     #[test]
     fn the_fire_stands_still_while_no_time_passes() {
         let sound = steady(|band| 0.3 + 0.006 * band as f32);
-        let mut corona = Corona::default();
-        let before = burn(&mut corona, &sound, 60, 1.0 / 60.0);
+        let mut firewheel = Firewheel::default();
+        let before = burn(&mut firewheel, &sound, 60, 1.0 / 60.0);
         // A player that is paused draws the picture again as it stands.
-        let after = burn(&mut corona, &sound, 5, 0.0);
+        let after = burn(&mut firewheel, &sound, 5, 0.0);
         assert_eq!(before.pixels(), after.pixels());
     }
 
     #[test]
     fn the_disc_swells_with_the_bass_and_the_fire_goes_out_with_it() {
         let mut sound = steady(|_| 0.8);
-        let mut corona = Corona::default();
-        burn(&mut corona, &sound, 60, 1.0 / 60.0);
+        let mut firewheel = Firewheel::default();
+        burn(&mut firewheel, &sound, 60, 1.0 / 60.0);
         // No more time passes, so the fire is the same in both pictures. Along the row
         // through the middle, to the right: where the edge of the disc is, past the ring
         // of the waveform, and the last pixel that a flame lights brightly.
@@ -1598,9 +1613,9 @@ mod tests {
                 tip.expect("no flame") - 100,
             )
         };
-        let (edge, tip) = measure(&burn(&mut corona, &sound, 1, 0.0));
+        let (edge, tip) = measure(&burn(&mut firewheel, &sound, 1, 0.0));
         sound.bass = 1.0;
-        let (swollen_edge, swollen_tip) = measure(&burn(&mut corona, &sound, 1, 0.0));
+        let (swollen_edge, swollen_tip) = measure(&burn(&mut firewheel, &sound, 1, 0.0));
         // The disc is 30 pixels from the middle to its edge, and full bass adds five.
         assert!((29..=31).contains(&edge), "the edge is {edge} pixels out");
         assert!(
@@ -1610,7 +1625,7 @@ mod tests {
         assert!(tip > edge + 10, "the flame ends {tip} pixels out");
         // A full beat adds four pixels.
         (sound.bass, sound.beat) = (0.0, 1.0);
-        let (kicked_edge, _) = measure(&burn(&mut corona, &sound, 1, 0.0));
+        let (kicked_edge, _) = measure(&burn(&mut firewheel, &sound, 1, 0.0));
         assert!(
             (33..=35).contains(&kicked_edge),
             "with a beat the edge is {kicked_edge} pixels out"
@@ -1626,8 +1641,8 @@ mod tests {
     #[test]
     fn the_waveform_is_a_ring_inside_the_disc() {
         let mut sound = steady(|_| 0.0);
-        let mut corona = Corona::default();
-        let canvas = burn(&mut corona, &sound, 1, 0.0);
+        let mut firewheel = Firewheel::default();
+        let canvas = burn(&mut firewheel, &sound, 1, 0.0);
         // A flat wave is a circle at 0.6 of the disc: 18 pixels out.
         let ring_at =
             |canvas: &Canvas| (5..26).find(|&step| light_at(canvas, 100 + step, 100) > 0.5);
@@ -1639,7 +1654,7 @@ mod tests {
         // A wave pushes it out.
         sound.left.fill(0.8);
         sound.right.fill(0.8);
-        let canvas = burn(&mut corona, &sound, 1, 0.0);
+        let canvas = burn(&mut firewheel, &sound, 1, 0.0);
         assert!(
             ring_at(&canvas).is_some_and(|out| out >= 23),
             "{:?}",
@@ -1650,99 +1665,110 @@ mod tests {
     #[test]
     fn a_picture_of_another_size_is_laid_out_afresh_and_the_wheel_stays_where_it_is() {
         let sound = steady(|_| 0.9);
-        let mut corona = Corona::default();
-        burn(&mut corona, &sound, 30, 1.0 / 60.0);
-        assert_eq!((corona.places.len(), corona.reach), (201 * 201, 100.5));
+        let mut firewheel = Firewheel::default();
+        burn(&mut firewheel, &sound, 30, 1.0 / 60.0);
+        assert_eq!(
+            (firewheel.places.len(), firewheel.reach),
+            (201 * 201, 100.5)
+        );
         // No more of the grid is kept than can be seen. The corners of a square picture
         // are 141 pixels from its middle, which is 111 from the rim of the disc, and
         // there are eight rows under the disc and two to spare.
-        assert_eq!(corona.rows, 122);
-        (corona.turned, corona.shown) = (0.4, 0.4);
+        assert_eq!(firewheel.rows, 122);
+        (firewheel.turned, firewheel.shown) = (0.4, 0.4);
         let mut sound = sound;
         (sound.beat, sound.beats) = (1.0, sound.beats + 1);
-        burn(&mut corona, &sound, 1, 1.0 / 60.0);
-        assert!(!corona.sparks.is_empty());
+        burn(&mut firewheel, &sound, 1, 1.0 / 60.0);
+        assert!(!firewheel.sparks.is_empty());
 
         // The terminal is resized. The sparks were where they were in the old picture,
         // and are not kept.
         sound.beat = 0.0;
         let mut canvas = Canvas::new(120, 51);
-        corona.draw(&mut canvas, &scene(&sound, 1.0 / 60.0));
-        assert!(corona.sparks.is_empty(), "{} sparks", corona.sparks.len());
-        assert_eq!((corona.places.len(), corona.reach), (120 * 51, 25.5));
-        assert_eq!(corona.heat.len(), corona.around * corona.rows);
-        assert_eq!(corona.turns.len(), corona.rows);
+        firewheel.draw(&mut canvas, &scene(&sound, 1.0 / 60.0));
+        assert!(
+            firewheel.sparks.is_empty(),
+            "{} sparks",
+            firewheel.sparks.len()
+        );
+        assert_eq!((firewheel.places.len(), firewheel.reach), (120 * 51, 25.5));
+        assert_eq!(firewheel.heat.len(), firewheel.around * firewheel.rows);
+        assert_eq!(firewheel.turns.len(), firewheel.rows);
         // The fire starts again from nothing, in the colours it had.
         assert!(
-            corona
+            firewheel
                 .turns
                 .iter()
                 .all(|turned| (turned - 0.4).abs() < 0.05),
             "{:?}",
-            corona.turns
+            firewheel.turns
         );
         // The same size in pixels of another shape is another picture as well: with
         // narrower pixels the corner is not as far from the middle.
-        let corner = corona.places[0].out;
+        let corner = firewheel.places[0].out;
         let narrow = Scene {
             dt: 1.0 / 60.0,
             sound: &sound,
             pixel_aspect: 0.5,
         };
-        corona.draw(&mut canvas, &narrow);
+        firewheel.draw(&mut canvas, &narrow);
         assert!(
-            corona.places[0].out < 0.7 * corner,
+            firewheel.places[0].out < 0.7 * corner,
             "{} and {corner}",
-            corona.places[0].out
+            firewheel.places[0].out
         );
 
         // A picture that is higher than wide is measured by its width, so that as much of
         // the fire fits into it as into one that is wider than high.
         for (width, height) in [(101, 301), (301, 101)] {
-            corona.draw(&mut Canvas::new(width, height), &scene(&sound, 0.0));
-            assert_eq!(corona.reach, 50.5, "{width} by {height}");
+            firewheel.draw(&mut Canvas::new(width, height), &scene(&sound, 0.0));
+            assert_eq!(firewheel.reach, 50.5, "{width} by {height}");
         }
         // It is the width as it looks on screen that counts: 301 pixels half as wide as
         // they are high come to 150.5.
-        corona.draw(&mut Canvas::new(301, 201), &narrow);
-        assert_eq!(corona.reach, 75.25);
+        firewheel.draw(&mut Canvas::new(301, 201), &narrow);
+        assert_eq!(firewheel.reach, 75.25);
     }
 
     #[test]
     fn a_spark_burns_out_though_it_is_still_in_the_picture() {
         let mut sound = steady(|_| 0.8);
-        let mut corona = Corona::default();
+        let mut firewheel = Firewheel::default();
         // A picture so wide that a spark thrown to the side does not get out of it.
         let mut canvas = Canvas::new(401, 101);
         for _ in 0..30 {
-            corona.draw(&mut canvas, &scene(&sound, 1.0 / 60.0));
+            firewheel.draw(&mut canvas, &scene(&sound, 1.0 / 60.0));
         }
         (sound.beat, sound.beats) = (1.0, sound.beats + 1);
-        corona.draw(&mut canvas, &scene(&sound, 1.0 / 60.0));
+        firewheel.draw(&mut canvas, &scene(&sound, 1.0 / 60.0));
         sound.beat = 0.0;
         // The shortest-lived are gone in under half a second, and the rest are where
         // they got to: none of them near an edge to either side.
         for _ in 0..40 {
-            corona.draw(&mut canvas, &scene(&sound, 1.0 / 60.0));
+            firewheel.draw(&mut canvas, &scene(&sound, 1.0 / 60.0));
         }
-        let thrown_sideways = |corona: &Corona| {
-            let all = corona.sparks.iter();
+        let thrown_sideways = |firewheel: &Firewheel| {
+            let all = firewheel.sparks.iter();
             all.filter(|spark| (20.0..80.0).contains(&spark.y)).count()
         };
         assert!(
-            thrown_sideways(&corona) >= 3,
+            thrown_sideways(&firewheel) >= 3,
             "{} left",
-            corona.sparks.len()
+            firewheel.sparks.len()
         );
         assert!(
-            (corona.sparks.iter()).all(|spark| (50.0..350.0).contains(&spark.x)),
+            (firewheel.sparks.iter()).all(|spark| (50.0..350.0).contains(&spark.x)),
             "a spark got to the side of the picture"
         );
         // The longest-lived glows for `SPARK_LIFE` seconds.
         for _ in 0..30 {
-            corona.draw(&mut canvas, &scene(&sound, 1.0 / 60.0));
+            firewheel.draw(&mut canvas, &scene(&sound, 1.0 / 60.0));
         }
-        assert!(corona.sparks.is_empty(), "{} left", corona.sparks.len());
+        assert!(
+            firewheel.sparks.is_empty(),
+            "{} left",
+            firewheel.sparks.len()
+        );
     }
 
     #[test]
@@ -1768,18 +1794,18 @@ mod tests {
 
     #[test]
     fn the_fire_has_no_seam_where_the_two_ends_of_the_grid_meet() {
-        let mut corona = Corona::default();
+        let mut firewheel = Firewheel::default();
         let sound = steady(|band| 0.3 + 0.6 * (band as f32 * 0.4).sin().abs());
-        burn_small(&mut corona, &sound, 60, 1.0 / 60.0);
-        let around = corona.around;
+        burn_small(&mut firewheel, &sound, 60, 1.0 / 60.0);
+        let around = firewheel.around;
         // The step in heat from a column to the next one round, wherever it is steepest:
         // anywhere in the grid, and from the last column on to the first.
         let step = |row: usize, column: usize| {
             let next = (column + 1) % around;
-            (corona.heat[row * around + column] - corona.heat[row * around + next]).abs()
+            (firewheel.heat[row * around + column] - firewheel.heat[row * around + next]).abs()
         };
         let steepest = |columns: std::ops::Range<usize>| {
-            (0..corona.rows)
+            (0..firewheel.rows)
                 .flat_map(|row| columns.clone().map(move |column| (row, column)))
                 .map(|(row, column)| step(row, column))
                 .fold(0.0f32, f32::max)
@@ -1888,7 +1914,7 @@ mod tests {
     fn turned_by(mid: f32, beats: usize) -> f32 {
         let mut sound = steady(|_| 0.5);
         sound.mid = mid;
-        let mut corona = Corona::default();
+        let mut firewheel = Firewheel::default();
         let mut canvas = Canvas::new(60, 60);
         for frame in 0..120 {
             if beats > 0 && frame % (120 / beats) == 5 {
@@ -1896,9 +1922,9 @@ mod tests {
             } else {
                 sound.beat *= 0.9;
             }
-            corona.draw(&mut canvas, &scene(&sound, 1.0 / 60.0));
+            firewheel.draw(&mut canvas, &scene(&sound, 1.0 / 60.0));
         }
-        corona.turned
+        firewheel.turned
     }
 
     #[test]
@@ -1922,17 +1948,17 @@ mod tests {
     #[test]
     fn a_beat_kicks_the_colours_at_the_disc_and_the_kick_runs_outward() {
         let mut sound = steady(|_| 0.5);
-        let mut corona = Corona::default();
-        burn(&mut corona, &sound, 60, 1.0 / 60.0);
-        let rows = corona.rows;
+        let mut firewheel = Firewheel::default();
+        burn(&mut firewheel, &sound, 60, 1.0 / 60.0);
+        let rows = firewheel.rows;
         // How far ahead of the wheel the colours of a row are, in turns.
-        let ahead = |corona: &Corona, row: usize| corona.turns[row] - corona.turned;
+        let ahead = |firewheel: &Firewheel, row: usize| firewheel.turns[row] - firewheel.turned;
         // Before the beat every row has all but the same colours: the wheel turns slowly.
-        assert!((0..rows).all(|row| ahead(&corona, row).abs() < 0.01));
+        assert!((0..rows).all(|row| ahead(&firewheel, row).abs() < 0.01));
 
         (sound.beat, sound.beats) = (1.0, sound.beats + 1);
-        burn(&mut corona, &sound, 4, 1.0 / 60.0);
-        let (inner, outer) = (ahead(&corona, 0), ahead(&corona, rows - 1));
+        burn(&mut firewheel, &sound, 4, 1.0 / 60.0);
+        let (inner, outer) = (ahead(&firewheel, 0), ahead(&firewheel, rows - 1));
         assert!(inner > 0.6 * KICK, "the disc is {inner} turns ahead");
         assert!(inner < KICK, "the kick came all at once: {inner}");
         // The flames at the far end set out before the beat.
@@ -1940,15 +1966,15 @@ mod tests {
 
         // The pulse of the beat is over, and what it kicked flies on.
         sound.beat = 0.0;
-        burn(&mut corona, &sound, 10, 1.0 / 60.0);
+        burn(&mut firewheel, &sound, 10, 1.0 / 60.0);
         let furthest_ahead = (0..rows)
-            .max_by(|&a, &b| corona.turns[a].total_cmp(&corona.turns[b]))
+            .max_by(|&a, &b| firewheel.turns[a].total_cmp(&firewheel.turns[b]))
             .expect("rows");
         assert!(
             (20..rows - 1).contains(&furthest_ahead),
             "the kick is at row {furthest_ahead} of {rows}"
         );
-        let inner = ahead(&corona, 0);
+        let inner = ahead(&firewheel, 0);
         assert!(inner < 0.1 * KICK, "the disc is still {inner} turns ahead");
     }
 
@@ -1956,29 +1982,33 @@ mod tests {
     fn the_wheel_goes_all_the_way_round_and_its_numbers_stay_small() {
         let mut sound = steady(|_| 0.5);
         sound.mid = 1.0;
-        let mut corona = Corona::default();
+        let mut firewheel = Firewheel::default();
         let mut canvas = Canvas::new(60, 60);
         let (mut rounds, mut before) = (0, 0.0);
         // A beat with every picture, to get round quickly.
         for _ in 0..400 {
             (sound.beat, sound.beats) = (1.0, sound.beats + 1);
-            corona.draw(&mut canvas, &scene(&sound, 1.0 / 60.0));
-            if corona.turned < before {
+            firewheel.draw(&mut canvas, &scene(&sound, 1.0 / 60.0));
+            if firewheel.turned < before {
                 rounds += 1;
             }
-            before = corona.turned;
-            assert!((0.0..1.0).contains(&corona.turned), "{}", corona.turned);
+            before = firewheel.turned;
+            assert!(
+                (0.0..1.0).contains(&firewheel.turned),
+                "{}",
+                firewheel.turned
+            );
             // A turn that is taken off the wheel is taken off every row with it: from one
             // row to the next the colours never jump.
             assert!(
-                corona
+                firewheel
                     .turns
                     .windows(2)
                     .all(|pair| (pair[0] - pair[1]).abs() < 0.1),
                 "{:?}",
-                corona.turns
+                firewheel.turns
             );
-            assert!((corona.turns[0] - corona.shown).abs() < 0.1);
+            assert!((firewheel.turns[0] - firewheel.shown).abs() < 0.1);
         }
         assert!(rounds >= 5, "the wheel went round {rounds} times");
     }
@@ -1986,18 +2016,18 @@ mod tests {
     #[test]
     fn a_beat_throws_sparks_outward_and_they_burn_out() {
         let mut sound = steady(|_| 0.8);
-        let mut corona = Corona::default();
-        burn(&mut corona, &sound, 30, 1.0 / 60.0);
+        let mut firewheel = Firewheel::default();
+        burn(&mut firewheel, &sound, 30, 1.0 / 60.0);
         assert!(
-            corona.sparks.is_empty(),
+            firewheel.sparks.is_empty(),
             "sparks with no beat and no treble"
         );
 
         (sound.beat, sound.beats) = (1.0, sound.beats + 1);
-        burn(&mut corona, &sound, 1, 1.0 / 60.0);
-        let thrown = corona.sparks.len();
+        burn(&mut firewheel, &sound, 1, 1.0 / 60.0);
+        let thrown = firewheel.sparks.len();
         assert!(thrown >= 10, "{thrown} sparks from a full beat");
-        for spark in &corona.sparks {
+        for spark in &firewheel.sparks {
             // It is outside the disc, which the beat has swollen to 34 pixels from the
             // middle to its edge, and flies away from the middle. It has flown for one
             // picture, a pixel and a half at the least.
@@ -2006,14 +2036,14 @@ mod tests {
             assert!(off_x * spark.across + off_y * spark.down > 0.0);
         }
         // The beat is counted once, however long its pulse lasts.
-        let then: Vec<(f32, f32, f32, f32)> = (corona.sparks.iter())
+        let then: Vec<(f32, f32, f32, f32)> = (firewheel.sparks.iter())
             .map(|spark| (spark.x, spark.y, spark.across, spark.down))
             .collect();
-        burn(&mut corona, &sound, 6, 1.0 / 60.0);
-        assert_eq!(corona.sparks.len(), thrown);
+        burn(&mut firewheel, &sound, 6, 1.0 / 60.0);
+        assert_eq!(firewheel.sparks.len(), thrown);
         // In that tenth of a second each spark went the way it was going, a little less
         // far than at the speed it had, since it slows. And its glow is going.
-        for (spark, was) in corona.sparks.iter().zip(&then) {
+        for (spark, was) in firewheel.sparks.iter().zip(&then) {
             for (moved, speed) in [(spark.x - was.0, was.2), (spark.y - was.1, was.3)] {
                 let (least, most) = (0.85 * speed * 0.1, 1.001 * speed * 0.1);
                 assert!(
@@ -2033,8 +2063,8 @@ mod tests {
 
         // The longest-lived glows for `SPARK_LIFE` seconds: 66 pictures.
         sound.beat = 0.0;
-        burn(&mut corona, &sound, 62, 1.0 / 60.0);
-        assert!(corona.sparks.is_empty(), "sparks that never go out");
+        burn(&mut firewheel, &sound, 62, 1.0 / 60.0);
+        assert!(firewheel.sparks.is_empty(), "sparks that never go out");
     }
 
     #[test]
@@ -2042,12 +2072,16 @@ mod tests {
         let bands = busy_sound().bands.len();
         // Loud low notes, which burn under the disc, and nothing over it but embers.
         let mut sound = steady(|band| if band < bands / 2 { 0.9 } else { 0.0 });
-        let mut corona = Corona::default();
-        burn(&mut corona, &sound, 60, 1.0 / 60.0);
+        let mut firewheel = Firewheel::default();
+        burn(&mut firewheel, &sound, 60, 1.0 / 60.0);
         (sound.beat, sound.beats) = (1.0, sound.beats + 1);
-        burn(&mut corona, &sound, 1, 1.0 / 60.0);
-        let below = corona.sparks.iter().filter(|spark| spark.y > 100.0).count();
-        let above = corona.sparks.len() - below;
+        burn(&mut firewheel, &sound, 1, 1.0 / 60.0);
+        let below = firewheel
+            .sparks
+            .iter()
+            .filter(|spark| spark.y > 100.0)
+            .count();
+        let above = firewheel.sparks.len() - below;
         assert!(
             below > 10 && below > 2 * above,
             "{below} sparks under the disc, {above} over it"
@@ -2059,14 +2093,14 @@ mod tests {
         // The sparks a full beat throws in a picture of this size.
         let thrown_in = |width: usize, height: usize| {
             let mut sound = steady(|_| 0.8);
-            let mut corona = Corona::default();
+            let mut firewheel = Firewheel::default();
             let mut canvas = Canvas::new(width, height);
             for _ in 0..30 {
-                corona.draw(&mut canvas, &scene(&sound, 1.0 / 60.0));
+                firewheel.draw(&mut canvas, &scene(&sound, 1.0 / 60.0));
             }
             (sound.beat, sound.beats) = (1.0, sound.beats + 1);
-            corona.draw(&mut canvas, &scene(&sound, 1.0 / 60.0));
-            corona.sparks.len() as f32
+            firewheel.draw(&mut canvas, &scene(&sound, 1.0 / 60.0));
+            firewheel.sparks.len() as f32
         };
         let (tall, wide) = (thrown_in(101, 301), thrown_in(301, 101));
         assert!(wide >= 10.0, "{wide} sparks in the wide picture");
@@ -2086,8 +2120,8 @@ mod tests {
     fn treble_keeps_a_few_sparks_flying() {
         let mut sound = steady(|_| 0.8);
         sound.treble = 1.0;
-        let mut corona = Corona::default();
-        burn(&mut corona, &sound, 60, 1.0 / 60.0);
-        assert!((3..MOST_SPARKS).contains(&corona.sparks.len()));
+        let mut firewheel = Firewheel::default();
+        burn(&mut firewheel, &sound, 60, 1.0 / 60.0);
+        assert!((3..MOST_SPARKS).contains(&firewheel.sparks.len()));
     }
 }

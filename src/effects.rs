@@ -4,9 +4,9 @@
 mod bars;
 mod bars3d;
 mod burst;
-mod corona;
 mod fall;
 mod fire;
+mod firewheel;
 mod plasma;
 mod ridges;
 mod ring;
@@ -56,7 +56,7 @@ pub fn all() -> Vec<Box<dyn Effect>> {
         Box::new(ridges::Ridges::default()),
         Box::new(burst::Burst::default()),
         Box::new(ring::Ring::default()),
-        Box::new(corona::Corona::default()),
+        Box::new(firewheel::Firewheel::default()),
     ]
 }
 
