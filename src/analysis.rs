@@ -1,6 +1,6 @@
 //! What the sound is doing right now, in numbers an effect can draw: the waveform, how loud
 //! each band of the spectrum is, the levels of bass, middle and treble, how intense the music
-//! is, and beats.
+//! is and how hard, and beats.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -68,6 +68,38 @@ const INTENSITY_FALL_DB: f32 = 0.3;
 /// Time the intensity takes to fall most of the way back after a strong moment, in seconds.
 const INTENSITY_RELEASE: f32 = 0.25;
 
+/// How hard the music is, as against calm, is how bright it is, where things happen in it.
+/// How bright, is the share of the strength of the sound that lies in the treble: this
+/// share and more is as bright as it is counted. A handful of pieces of music, calm ones and
+/// hard ones, were told apart by that better than by anything else that was tried.
+const BRIGHT_SHARE: f32 = 0.2;
+
+/// Something happens when the sound is suddenly louder than a look before, the way a beat
+/// is found, with eight stretches of the spectrum in the place of the bass. These are their
+/// edges in hertz: an octave each, but for the lowest, which is two, since the short
+/// transform cannot tell less than that apart down there.
+const ONSET_EDGES_HZ: [f32; 9] = [
+    30.0, 120.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16_000.0,
+];
+
+/// Only the stretches that rise by more than `ONSET_RISE_DB` decibels count, and their
+/// rises, shared out over all the stretches, have to come to more than `ONSET_MEAN_DB`.
+/// After that nothing counts as happening for `ONSET_GAP` seconds. The steady hiss of a
+/// noise does not come to that much, and a drum does. In a recording of steady noise,
+/// twice as much was seen to happen where every rise counted, however slight.
+const ONSET_RISE_DB: f32 = 3.0;
+const ONSET_MEAN_DB: f32 = 3.0;
+const ONSET_GAP: f32 = 0.05;
+
+/// This many things happening each second, and more, is as busy as it is counted. Where
+/// less happens the music is the calmer for it, and where nothing does, as in a steady
+/// noise, it is calm however bright it is.
+const BUSY_RATE: f32 = 2.0;
+
+/// Seconds that the brightness and the count of what happens look back over, most of the
+/// way. How hard a piece of music is does not change from one moment to the next.
+const HARD_MEMORY: f32 = 3.0;
+
 /// A beat is bass that has at least this share of the power of the strongest bass in the last
 /// `BEAT_MEMORY` seconds, having risen to at least `BEAT_RISE` times its lowest point in the
 /// last `BEAT_RISE_TIME` seconds. The first asks for a hit about as hard as the others of late,
@@ -109,6 +141,11 @@ pub struct Analysis {
     /// at once and falls back smoothly: it swells with every hit of a drum, and a quiet
     /// passage after a loud one keeps it low.
     pub intensity: f32,
+    /// How hard the music is, from 0 for a calm piece to 1 for a hard one, whatever its
+    /// intensity. A hard piece is bright and things happen in it. One with little treble in
+    /// it is calm, and so is one in which nothing happens, like a steady noise. It is
+    /// taken over the last few seconds and changes slowly.
+    pub hardness: f32,
     /// The strength of the last beat, fading to 0 after it. A beat as hard as any of late is
     /// 1, a softer one less.
     pub beat: f32,
@@ -128,6 +165,7 @@ impl Analysis {
             mid: 0.0,
             treble: 0.0,
             intensity: 0.0,
+            hardness: 0.0,
             beat: 0.0,
             beats: 0,
         }
@@ -182,6 +220,20 @@ pub struct Analyzer {
     weights: Vec<f32>,
     /// The strength of the sound at its strongest of late.
     strongest: f32,
+    /// The bin of the spectrum transform at which the treble begins.
+    treble_from: usize,
+    /// The strength of the sound of late, and of its treble alone: both as they have been
+    /// on average over the last `HARD_MEMORY` seconds or so.
+    strength_of_late: f32,
+    treble_of_late: f32,
+    /// The stretches of the short transform that things are seen to happen in, in bins, and
+    /// how loud each was at the last look, in decibels.
+    stretches: Vec<Range<f32>>,
+    stretch_levels: Vec<f32>,
+    /// Seconds since something last happened, and how many things have happened each
+    /// second of late.
+    since_onset: f32,
+    onset_rate: f32,
     /// The largest sample of late.
     wave_peak: f32,
     /// Seconds each peak marker still hangs.
@@ -296,6 +348,10 @@ impl Analyzer {
                 }
             })
             .collect();
+        let stretches: Vec<Range<f32>> = ONSET_EDGES_HZ
+            .windows(2)
+            .map(|edges| bin_of(edges[0], BEAT_SIZE)..bin_of(edges[1], BEAT_SIZE))
+            .collect();
         let first_above = |hz: f32| (0..BANDS).find(|&index| band_edge_hz(index) >= hz);
         let bass_end = first_above(BASS_HZ).unwrap_or(BANDS);
         let treble_start = first_above(TREBLE_HZ).unwrap_or(BANDS);
@@ -309,6 +365,14 @@ impl Analyzer {
             reference_db: REFERENCE_FLOOR_DB,
             weights,
             strongest: 0.0,
+            treble_from: bin_of(TREBLE_HZ, SPECTRUM_SIZE).ceil() as usize,
+            strength_of_late: 0.0,
+            treble_of_late: 0.0,
+            // No stretch can rise above this, so the first look finds nothing happening.
+            stretch_levels: vec![f32::INFINITY; stretches.len()],
+            stretches,
+            since_onset: 0.0,
+            onset_rate: 0.0,
             wave_peak: 0.0,
             peak_hold: vec![0.0; BANDS],
             bass_history: VecDeque::new(),
@@ -331,6 +395,9 @@ impl Analyzer {
         self.out.beats = beats;
         self.reference_db = REFERENCE_FLOOR_DB;
         self.strongest = 0.0;
+        (self.strength_of_late, self.treble_of_late) = (0.0, 0.0);
+        self.stretch_levels.fill(f32::INFINITY);
+        (self.since_onset, self.onset_rate) = (0.0, 0.0);
         self.wave_peak = 0.0;
         self.peak_hold.fill(0.0);
         self.bass_history.clear();
@@ -352,6 +419,7 @@ impl Analyzer {
         self.take_bands(dt);
         self.beat.power_of(frames, &mut self.power);
         self.take_beat(dt);
+        self.take_hardness(dt);
         &self.out
     }
 
@@ -430,6 +498,46 @@ impl Analyzer {
             .max(10f32.powf(REFERENCE_FLOOR_DB / 10.0));
         let intensity = strength / self.strongest;
         self.out.intensity = fall_towards(self.out.intensity, intensity, dt, INTENSITY_RELEASE);
+
+        // How bright the sound is goes by its strength of late and that of its treble.
+        let treble: f32 = (self.power.iter().zip(&self.weights))
+            .skip(self.treble_from)
+            .map(|(power, weight)| power * weight)
+            .sum();
+        let taken = 1.0 - (-dt / HARD_MEMORY).exp();
+        self.strength_of_late += (strength - self.strength_of_late) * taken;
+        self.treble_of_late += (treble - self.treble_of_late) * taken;
+    }
+
+    /// Look in the short spectrum in `self.power` for something happening, and say how hard
+    /// the music is: how bright, where things happen.
+    fn take_hardness(&mut self, dt: f32) {
+        // A stretch is not heard under the range a band is shown over, so what goes on
+        // down there is not seen to happen.
+        let floor = self.strongest * 10f32.powf(-RANGE_DB / 10.0);
+        let mut risen = 0.0;
+        for (stretch, before) in self.stretches.iter().zip(&mut self.stretch_levels) {
+            let level = 10.0 * power_in(&self.power, stretch).max(floor).log10();
+            if level - *before > ONSET_RISE_DB {
+                risen += level - *before;
+            }
+            *before = level;
+        }
+        self.since_onset += dt;
+        self.onset_rate *= (-dt / HARD_MEMORY).exp();
+        let sudden = risen / self.stretches.len() as f32 > ONSET_MEAN_DB;
+        if sudden && self.since_onset >= ONSET_GAP {
+            self.since_onset = 0.0;
+            self.onset_rate += 1.0 / HARD_MEMORY;
+        }
+
+        let busy = (self.onset_rate / BUSY_RATE).min(1.0);
+        let bright = if self.strength_of_late > 0.0 {
+            (self.treble_of_late / self.strength_of_late / BRIGHT_SHARE).min(1.0)
+        } else {
+            0.0
+        };
+        self.out.hardness = bright * busy;
     }
 
     /// Look for a beat in the bass of the short spectrum in `self.power`.
@@ -489,11 +597,16 @@ mod tests {
 
     /// Show `signal` to `analyzer` the way a player would: sixty looks a second, each at the
     /// sound up to that moment. `each` sees the analysis after every look.
-    fn play(analyzer: &mut Analyzer, signal: &[f32], mut each: impl FnMut(&Analysis)) {
-        let looks = (signal.len() as f32 / RATE as f32 * FPS) as usize;
+    fn play(analyzer: &mut Analyzer, signal: &[f32], each: impl FnMut(&Analysis)) {
+        play_at(FPS, analyzer, signal, each);
+    }
+
+    /// The same at any number of looks a second.
+    fn play_at(fps: f32, analyzer: &mut Analyzer, signal: &[f32], mut each: impl FnMut(&Analysis)) {
+        let looks = (signal.len() as f32 / RATE as f32 * fps) as usize;
         let mut stereo = vec![0.0; analyzer.input_len()];
         for look in 1..=looks {
-            let end = (look as f32 / FPS * RATE as f32) as usize;
+            let end = (look as f32 / fps * RATE as f32) as usize;
             let frames = stereo.len() / CHANNELS;
             for (index, frame) in stereo.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
                 let sample = (end + index)
@@ -501,7 +614,7 @@ mod tests {
                     .map_or(0.0, |position| signal[position]);
                 *frame = [sample, sample];
             }
-            each(analyzer.update(&stereo, 1.0 / FPS));
+            each(analyzer.update(&stereo, 1.0 / fps));
         }
     }
 
@@ -547,7 +660,7 @@ mod tests {
             (analysis.bass, analysis.mid, analysis.treble),
             (0.0, 0.0, 0.0)
         );
-        assert_eq!(analysis.intensity, 0.0);
+        assert_eq!((analysis.intensity, analysis.hardness), (0.0, 0.0));
         assert_eq!((analysis.beat, analysis.beats), (0.0, 0));
     }
 
@@ -707,6 +820,24 @@ mod tests {
         assert_eq!(analyzer.out.beats, beats);
         assert_eq!(analyzer.reference_db, REFERENCE_FLOOR_DB);
         assert_eq!((analyzer.out.intensity, analyzer.strongest), (0.0, 0.0));
+        assert_eq!((analyzer.out.hardness, analyzer.onset_rate), (0.0, 0.0));
+        assert_eq!(
+            (analyzer.strength_of_late, analyzer.treble_of_late),
+            (0.0, 0.0)
+        );
+        // The first look after it finds nothing happening, whatever the sound and however
+        // long it is since the look before.
+        first_look(&mut analyzer);
+        assert_eq!(analyzer.onset_rate, 0.0);
+    }
+
+    /// Show an analyzer a loud, high tone, a quarter of a second after its last look.
+    fn first_look(analyzer: &mut Analyzer) {
+        let frames = analyzer.input_len() / CHANNELS;
+        let stereo: Vec<f32> = (tone(8000.0, 0.5, 0.2)[..frames].iter())
+            .flat_map(|&sample| [sample, sample])
+            .collect();
+        analyzer.update(&stereo, 0.25);
     }
 
     #[test]
@@ -821,6 +952,216 @@ mod tests {
         signal.extend(tone(15.0, 0.5, 1.0));
         let below = after(&signal).out.intensity;
         assert!(below < 0.05, "{below}");
+    }
+
+    /// Hiss: noise with as much in it at one pitch as at another, from -1 to 1. It is the
+    /// same every time.
+    fn hiss(seconds: f32) -> Vec<f32> {
+        let mut bits = 0x2545_F491u32;
+        (0..(seconds * RATE as f32) as usize)
+            .map(|_| {
+                bits ^= bits << 13;
+                bits ^= bits >> 17;
+                bits ^= bits << 5;
+                (bits >> 8) as f32 / (1 << 23) as f32 - 1.0
+            })
+            .collect()
+    }
+
+    /// Bursts of hiss that die away, one every `period` seconds: a bright sound, in which
+    /// something happens each time.
+    fn bursts(period: f32, seconds: f32) -> Vec<f32> {
+        (hiss(seconds).iter().enumerate())
+            .map(|(n, sample)| {
+                let time = n as f32 / RATE as f32;
+                0.5 * sample * (-(time % period) / 0.03).exp()
+            })
+            .collect()
+    }
+
+    /// Two signals laid one over the other.
+    fn both(one: &[f32], other: &[f32]) -> Vec<f32> {
+        one.iter().zip(other).map(|(a, b)| a + b).collect()
+    }
+
+    #[test]
+    fn music_that_is_bright_and_busy_is_hard() {
+        // The first look of all finds nothing happening: there is no look before it for
+        // the sound to be louder than.
+        let mut fresh = Analyzer::new(RATE);
+        first_look(&mut fresh);
+        assert_eq!((fresh.onset_rate, fresh.out.hardness), (0.0, 0.0));
+
+        // Harder than hard there is not: eight bursts a second of nothing but hiss.
+        let hardest = after(&bursts(0.125, 4.0)).out.hardness;
+        assert!((0.9..=1.0).contains(&hardest), "{hardest}");
+
+        let analyzer = after(&bursts(0.25, 4.0));
+        assert!(analyzer.out.hardness > 0.9, "{}", analyzer.out.hardness);
+        // Four things happen each second. The count looks back three seconds, most of the
+        // way, and after four it has got to 2.7.
+        assert!(
+            (2.3..3.1).contains(&analyzer.onset_rate),
+            "{} a second",
+            analyzer.onset_rate
+        );
+    }
+
+    #[test]
+    fn a_sound_in_which_nothing_happens_is_calm_however_bright_it_is() {
+        // A high tone. Its beginning is the one thing that happens in it.
+        let whistle = after(&tone(8000.0, 0.5, 4.0));
+        assert!(whistle.out.hardness < 0.1, "{}", whistle.out.hardness);
+        assert!(whistle.onset_rate < 0.2, "{}", whistle.onset_rate);
+        // A steady hiss, which is brighter than any music. Its level never stands still,
+        // one look to the next, but in no stretch of the spectrum does it rise by much.
+        let steady: Vec<f32> = hiss(4.0).iter().map(|sample| 0.3 * sample).collect();
+        let steady = after(&steady);
+        assert!(steady.out.hardness < 0.1, "{}", steady.out.hardness);
+        assert!(steady.onset_rate < 0.2, "{}", steady.onset_rate);
+        assert!(steady.treble_of_late > 0.8 * steady.strength_of_late);
+    }
+
+    #[test]
+    fn music_with_no_treble_in_it_is_calm_however_busy_it_is() {
+        // Drums and nothing else: four hits a second, all of them counted.
+        let analyzer = after(&drums(0.25, 4.0));
+        assert!(analyzer.out.hardness < 0.05, "{}", analyzer.out.hardness);
+        assert!(
+            (2.3..3.1).contains(&analyzer.onset_rate),
+            "{} a second",
+            analyzer.onset_rate
+        );
+    }
+
+    #[test]
+    fn the_more_of_the_sound_is_treble_the_harder_it_is() {
+        let bright = bursts(0.25, 4.0);
+        // The same bursts over a tone that is no treble. With the tone at this height about
+        // a tenth of the strength of the whole is treble, which is half of what counts as
+        // all the way bright. With the tone twice as high it has four times the power.
+        let under = |height: f32| after(&both(&bright, &tone(1000.0, height, 4.0)));
+        let (half, less) = (under(0.32), under(0.64));
+        assert!(
+            (0.3..0.7).contains(&half.out.hardness),
+            "{}",
+            half.out.hardness
+        );
+        let ratio = half.out.hardness / less.out.hardness;
+        assert!(
+            (2.5..5.0).contains(&ratio),
+            "{} and {}",
+            half.out.hardness,
+            less.out.hardness
+        );
+        // The bursts are heard through the tone: as much happens as without it.
+        assert!((2.3..3.1).contains(&less.onset_rate), "{}", less.onset_rate);
+    }
+
+    #[test]
+    fn the_less_happens_the_calmer_the_music_is() {
+        // A burst every two seconds, where two a second count as busy. The count is taken
+        // just before the next one is due, when it is at its lowest: a sixth of busy.
+        let slow = after(&bursts(2.0, 11.98));
+        assert!(
+            (0.1..0.3).contains(&slow.out.hardness),
+            "{}",
+            slow.out.hardness
+        );
+        // One a second is nearer to busy, and two a second are there.
+        let (faster, busy) = (after(&bursts(1.0, 11.98)), after(&bursts(0.5, 11.98)));
+        assert!(
+            faster.out.hardness > 1.5 * slow.out.hardness && faster.out.hardness < 0.8,
+            "{}",
+            faster.out.hardness
+        );
+        assert!(busy.out.hardness > 0.85, "{}", busy.out.hardness);
+    }
+
+    #[test]
+    fn what_is_far_under_the_sound_is_not_seen_to_happen() {
+        // Quiet bursts, a fiftieth as high as the ones before. By themselves they are all
+        // there is, and every one of them is something happening.
+        let quiet: Vec<f32> = (bursts(0.25, 4.0).iter())
+            .map(|sample| sample * 0.02)
+            .collect();
+        let alone = after(&quiet);
+        assert!(
+            (2.3..3.1).contains(&alone.onset_rate),
+            "{} a second",
+            alone.onset_rate
+        );
+        // Under a loud tone they are below the range that a band is shown over, and nothing
+        // is seen to happen.
+        let under = after(&both(&quiet, &tone(1000.0, 0.64, 4.0)));
+        assert!(under.onset_rate < 0.2, "{} a second", under.onset_rate);
+    }
+
+    /// Eight tones, one in each of the stretches that things are seen to happen in. Twice a
+    /// second, just after a look, they get louder for a quarter of a second: four of them
+    /// by `some` decibels and the four between them by `others`.
+    fn swells(some: f32, others: f32, seconds: f32) -> Vec<f32> {
+        let pitches = [60.0, 180.0, 375.0, 750.0, 1500.0, 3000.0, 6000.0, 12_000.0];
+        (0..(seconds * RATE as f32) as usize)
+            .map(|n| {
+                let time = n as f32 / RATE as f32;
+                let swollen = (0.001..0.251).contains(&(time % 0.5));
+                (pitches.iter().enumerate())
+                    .map(|(index, hz)| {
+                        let up = if index % 2 == 0 { some } else { others };
+                        let height = if swollen { 10f32.powf(up / 20.0) } else { 1.0 };
+                        0.05 * height * (std::f32::consts::TAU * hz * time).sin()
+                    })
+                    .sum()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_swell_that_is_slight_in_half_of_the_spectrum_is_not_something_happening() {
+        // All eight stretches rise by four and a half decibels: that is something.
+        let all = after(&swells(4.5, 4.5, 4.0));
+        assert!(all.onset_rate > 1.0, "{} a second", all.onset_rate);
+        // Four of them rise by as much and four by less than counts. Shared out over
+        // the eight, what counts is too little.
+        let half = after(&swells(4.5, 2.9, 4.0));
+        assert!(half.onset_rate < 0.05, "{} a second", half.onset_rate);
+        // And nothing happens where all of them rise by less than counts, though taken
+        // together that is more than in the case before.
+        let slight = after(&swells(2.9, 2.9, 4.0));
+        assert!(slight.onset_rate < 0.05, "{} a second", slight.onset_rate);
+    }
+
+    #[test]
+    fn how_hard_the_music_is_does_not_change_from_one_moment_to_the_next() {
+        // Four seconds of bright bursts, and then a moment of a low tone and no more.
+        let mut signal = bursts(0.25, 4.0);
+        let hard = after(&signal).out.hardness;
+        signal.extend(tone(100.0, 0.5, 0.2));
+        let a_moment_on = after(&signal).out.hardness;
+        assert!(
+            a_moment_on > 0.7 * hard,
+            "{hard}, and {a_moment_on} a fifth of a second into a low tone"
+        );
+        // Six seconds of it are another matter.
+        signal.extend(tone(100.0, 0.5, 6.0));
+        let later = after(&signal).out.hardness;
+        assert!(later < 0.1, "{later} six seconds on");
+    }
+
+    #[test]
+    fn as_much_is_seen_to_happen_at_any_number_of_looks_a_second() {
+        let signal = bursts(0.25, 4.0);
+        let rate_at = |fps: f32| {
+            let mut analyzer = Analyzer::new(RATE);
+            play_at(fps, &mut analyzer, &signal, |_| {});
+            analyzer.onset_rate
+        };
+        let (slow, usual, fast) = (rate_at(30.0), rate_at(60.0), rate_at(120.0));
+        assert!(
+            (slow / usual - 1.0).abs() < 0.15 && (fast / usual - 1.0).abs() < 0.15,
+            "{slow} a second at 30 looks, {usual} at 60, {fast} at 120"
+        );
     }
 
     #[test]
