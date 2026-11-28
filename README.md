@@ -24,7 +24,8 @@ see [where it has been tried](#where-it-has-been-tried).
 - **The cover of the album** lies behind the playlist while a file of it plays: the
   picture inside the file, or one beside it. It is dimmed, and the list is read over it.
 - **Fourteen visuals** fill the terminal, drawn from the sound as it plays: its waveform,
-  96 bands of its spectrum, and its beats. They change at a key, or by themselves.
+  96 bands of its spectrum, how intense it is, and its beats. They change at a key, or by
+  themselves.
 - **No gap between files.** One file runs into the next with no silence put between them
   by the player. For WAV and FLAC the join is exact to the sample.
 - **The mouse** does what the keys do: a click plays a file, the wheel moves through a
@@ -340,7 +341,7 @@ YouTube, `yt-dlp` names a stream, and that same `ffmpeg` reads it from the net.
 | `src/media.rs` | `ffprobe` and `ffmpeg` as child processes, and what counts as media |
 | `src/net.rs` | music from the net: which addresses are known, and `yt-dlp` asked about them |
 | `src/json.rs` | just enough of JSON to read what `yt-dlp` prints |
-| `src/analysis.rs`, `src/fft.rs` | what the sound is doing: waveform, spectrum, levels, beats |
+| `src/analysis.rs`, `src/fft.rs` | what the sound is doing: waveform, spectrum, levels, intensity, beats |
 | `src/effects.rs`, `src/effects/` | the visuals, a file each |
 | `src/canvas.rs` | the picture a visual draws on, and its colours |
 | `src/layout.rs` | where a picture goes on the grid of cells |

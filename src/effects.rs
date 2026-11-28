@@ -162,6 +162,7 @@ pub(crate) mod testing {
             bass: 0.8,
             mid: 0.5,
             treble: 0.4,
+            intensity: 0.9,
             beat: 1.0,
             beats: 3,
         }
@@ -246,6 +247,7 @@ pub(crate) mod testing {
             bass: 0.0,
             mid: 0.0,
             treble: 0.0,
+            intensity: 0.0,
             beat: 0.0,
             beats: 0,
         };

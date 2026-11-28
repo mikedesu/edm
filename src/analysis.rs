@@ -1,5 +1,6 @@
 //! What the sound is doing right now, in numbers an effect can draw: the waveform, how loud
-//! each band of the spectrum is, the levels of bass, middle and treble, and beats.
+//! each band of the spectrum is, the levels of bass, middle and treble, how intense the music
+//! is, and beats.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -58,6 +59,15 @@ const LEVEL_RELEASE: f32 = 0.12;
 const WAVE_RELEASE: f32 = 4.0;
 const WAVE_FLOOR: f32 = 0.05;
 
+/// How intense the music is, is how strong the sound is against the strongest it has been of
+/// late, much as a beat is measured against the hardest of late. The memory of the strongest
+/// moment fades by this many decibels a second, so a passage ten decibels quieter than the
+/// one before it counts as a quiet one for half a minute, and is then the measure itself.
+const INTENSITY_FALL_DB: f32 = 0.3;
+
+/// Time the intensity takes to fall most of the way back after a strong moment, in seconds.
+const INTENSITY_RELEASE: f32 = 0.25;
+
 /// A beat is bass that has at least this share of the power of the strongest bass in the last
 /// `BEAT_MEMORY` seconds, having risen to at least `BEAT_RISE` times its lowest point in the
 /// last `BEAT_RISE_TIME` seconds. The first asks for a hit about as hard as the others of late,
@@ -93,6 +103,12 @@ pub struct Analysis {
     pub bass: f32,
     pub mid: f32,
     pub treble: f32,
+    /// How intense the music is, from 0 for silence to 1 for as strong as it has been at any
+    /// time of late. It is the power of the sound that is measured, as for the strength of a
+    /// beat, so a sound with half the power, which is three decibels down, is 0.5. It rises
+    /// at once and falls back smoothly: it swells with every hit of a drum, and a quiet
+    /// passage after a loud one keeps it low.
+    pub intensity: f32,
     /// The strength of the last beat, fading to 0 after it. A beat as hard as any of late is
     /// 1, a softer one less.
     pub beat: f32,
@@ -111,6 +127,7 @@ impl Analysis {
             bass: 0.0,
             mid: 0.0,
             treble: 0.0,
+            intensity: 0.0,
             beat: 0.0,
             beats: 0,
         }
@@ -159,6 +176,12 @@ pub struct Analyzer {
     beat_bins: Range<f32>,
     /// The loudest band of late, in decibels.
     reference_db: f32,
+    /// What the power in each bin of the spectrum transform counts for in the strength of
+    /// the sound: nothing outside the range of the bands, and inside it what the tilt of
+    /// music makes of its pitch.
+    weights: Vec<f32>,
+    /// The strength of the sound at its strongest of late.
+    strongest: f32,
     /// The largest sample of late.
     wave_peak: f32,
     /// Seconds each peak marker still hangs.
@@ -263,6 +286,16 @@ impl Analyzer {
                 }
             })
             .collect();
+        let weights = (0..SPECTRUM_SIZE / 2)
+            .map(|bin| {
+                let hz = bin as f32 * rate / SPECTRUM_SIZE as f32;
+                if (LOW_HZ..=HIGH_HZ).contains(&hz) {
+                    10f32.powf(TILT_DB * (hz / 1000.0).log2() / 10.0)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
         let first_above = |hz: f32| (0..BANDS).find(|&index| band_edge_hz(index) >= hz);
         let bass_end = first_above(BASS_HZ).unwrap_or(BANDS);
         let treble_start = first_above(TREBLE_HZ).unwrap_or(BANDS);
@@ -274,6 +307,8 @@ impl Analyzer {
             ranges: [0..bass_end, bass_end..treble_start, treble_start..BANDS],
             beat_bins: bin_of(LOW_HZ, BEAT_SIZE)..bin_of(BASS_HZ, BEAT_SIZE),
             reference_db: REFERENCE_FLOOR_DB,
+            weights,
+            strongest: 0.0,
             wave_peak: 0.0,
             peak_hold: vec![0.0; BANDS],
             bass_history: VecDeque::new(),
@@ -295,6 +330,7 @@ impl Analyzer {
         // The count keeps going, so that nobody mistakes the reset for a beat.
         self.out.beats = beats;
         self.reference_db = REFERENCE_FLOOR_DB;
+        self.strongest = 0.0;
         self.wave_peak = 0.0;
         self.peak_hold.fill(0.0);
         self.bass_history.clear();
@@ -332,7 +368,8 @@ impl Analyzer {
         }
     }
 
-    /// Turn the spectrum in `self.power` into band levels, peak markers and the three levels.
+    /// Turn the spectrum in `self.power` into band levels, peak markers, the three levels and
+    /// the intensity.
     fn take_bands(&mut self, dt: f32) {
         let loudness: Vec<f32> = self
             .bands
@@ -374,6 +411,25 @@ impl Analyzer {
         self.out.bass = fall_towards(self.out.bass, level_of(bass), dt, LEVEL_RELEASE);
         self.out.mid = fall_towards(self.out.mid, level_of(mid), dt, LEVEL_RELEASE);
         self.out.treble = fall_towards(self.out.treble, level_of(treble), dt, LEVEL_RELEASE);
+        self.take_intensity(dt);
+    }
+
+    /// Turn the spectrum in `self.power` into the intensity: the strength of the sound now
+    /// against the strongest it has been of late.
+    fn take_intensity(&mut self, dt: f32) {
+        // The power of the sound over the range of the bands, each pitch counting for what
+        // the tilt makes of it, as in the bands.
+        let strength: f32 = (self.power.iter().zip(&self.weights))
+            .map(|(power, weight)| power * weight)
+            .sum();
+        // The strongest of late fades, and is never taken for less than the floor of the
+        // bands: what is all but silence is not intense, however long it lasts.
+        let faded = self.strongest * 10f32.powf(-INTENSITY_FALL_DB * dt / 10.0);
+        self.strongest = faded
+            .max(strength)
+            .max(10f32.powf(REFERENCE_FLOOR_DB / 10.0));
+        let intensity = strength / self.strongest;
+        self.out.intensity = fall_towards(self.out.intensity, intensity, dt, INTENSITY_RELEASE);
     }
 
     /// Look for a beat in the bass of the short spectrum in `self.power`.
@@ -491,6 +547,7 @@ mod tests {
             (analysis.bass, analysis.mid, analysis.treble),
             (0.0, 0.0, 0.0)
         );
+        assert_eq!(analysis.intensity, 0.0);
         assert_eq!((analysis.beat, analysis.beats), (0.0, 0));
     }
 
@@ -644,10 +701,126 @@ mod tests {
         let mut analyzer = after(&drums(0.5, 2.0));
         let beats = analyzer.out.beats;
         assert!(beats > 0);
+        assert!(analyzer.strongest > 0.0);
         analyzer.reset();
         assert!(analyzer.out.bands.iter().all(|&band| band == 0.0));
         assert_eq!(analyzer.out.beats, beats);
         assert_eq!(analyzer.reference_db, REFERENCE_FLOOR_DB);
+        assert_eq!((analyzer.out.intensity, analyzer.strongest), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_steady_sound_is_as_intense_as_it_gets_however_loud_it_is() {
+        assert!(after(&tone(1000.0, 0.5, 0.5)).out.intensity > 0.99);
+        assert!(after(&tone(1000.0, 0.02, 0.5)).out.intensity > 0.99);
+        assert!(after(&tone(60.0, 1.0, 0.5)).out.intensity > 0.99);
+        // But what is all but silence is not intense, however long it lasts: at sixty
+        // decibels under full it is twenty under the floor, which is a hundredth of the
+        // power.
+        let faint = after(&tone(1000.0, 0.001, 0.5)).out.intensity;
+        assert!((faint - 0.01).abs() < 0.003, "{faint}");
+    }
+
+    #[test]
+    fn a_sound_with_half_the_power_of_the_one_before_it_is_half_as_intense() {
+        // Half the power is the height of the wave over the root of two.
+        for (share, height) in [(0.5, 0.5 / 2f32.sqrt()), (0.1, 0.5 / 10f32.sqrt())] {
+            let mut signal = tone(1000.0, 0.5, 1.0);
+            signal.extend(tone(1000.0, height, 2.0));
+            let intensity = after(&signal).out.intensity;
+            // In the two seconds since, the memory of the louder sound has faded by 0.6
+            // decibels, which makes what follows it 15 % more intense.
+            let due = share * 10f32.powf(2.0 * INTENSITY_FALL_DB / 10.0);
+            assert!(
+                (intensity / due - 1.0).abs() < 0.05,
+                "{intensity} for {share} of the power, where {due} was due"
+            );
+        }
+    }
+
+    #[test]
+    fn a_quiet_passage_counts_as_quiet_for_a_while_and_is_then_the_measure_itself() {
+        let mut analyzer = after(&tone(1000.0, 0.5, 0.5));
+        // From here on a tenth of the power, which is ten decibels down. The analyzer is
+        // shown the same stretch of it again and again, a quarter of a second at a time.
+        let quiet = tone(1000.0, 0.5 / 10f32.sqrt(), 0.2);
+        let frames = analyzer.input_len() / CHANNELS;
+        let stereo: Vec<f32> = quiet[quiet.len() - frames..]
+            .iter()
+            .flat_map(|&sample| [sample, sample])
+            .collect();
+        let seen: Vec<f32> = (0..160)
+            .map(|_| analyzer.update(&stereo, 0.25).intensity)
+            .collect();
+        // Two seconds on it is a tenth as intense, all but.
+        assert!((seen[7] - 0.115).abs() < 0.01, "{}", seen[7]);
+        // Ten seconds on the memory has faded by three decibels: it is twice that.
+        assert!((seen[39] - 0.2).abs() < 0.01, "{}", seen[39]);
+        // After 33 seconds nothing louder is remembered, and it is as intense as it gets.
+        assert!(
+            seen[127] < 0.99 && seen[139] > 0.99,
+            "{} {}",
+            seen[127],
+            seen[139]
+        );
+        // Once it has fallen to where the quiet passage is, it only ever rises.
+        assert!(seen[8..].windows(2).all(|pair| pair[1] >= pair[0]));
+        assert!(seen.iter().all(|&intensity| intensity <= 1.0));
+    }
+
+    #[test]
+    fn a_drum_hit_makes_the_intensity_jump_and_it_falls_back_smoothly() {
+        let mut analyzer = Analyzer::new(RATE);
+        let mut seen = Vec::new();
+        play(&mut analyzer, &drums(0.5, 3.0), |analysis| {
+            seen.push(analysis.intensity)
+        });
+        // The hits come at a quarter of a second and every half second after: the third
+        // of them at look 75.
+        let peak = seen[75..85].iter().copied().fold(0.0f32, f32::max);
+        assert!(
+            peak > 0.9,
+            "a hit as hard as the one before it comes to {peak}"
+        );
+        // Just before the next one, the thump has long died away, and the intensity is
+        // most of the way down.
+        assert!((0.05..0.4).contains(&seen[103]), "{}", seen[103]);
+        // It never drops: from one look to the next it keeps the share that the time it
+        // takes to fall back allows.
+        let kept = (-1.0 / FPS / INTENSITY_RELEASE).exp();
+        for pair in seen.windows(2) {
+            assert!(
+                pair[1] >= pair[0] * kept - 1e-4,
+                "{} then {}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert!(seen.iter().all(|intensity| (0.0..=1.0).contains(intensity)));
+    }
+
+    #[test]
+    fn a_low_note_counts_for_less_in_the_intensity_than_a_high_one_as_in_the_bands() {
+        // The tilt gives a decibel for every octave: from 60 Hz up to 8 kHz that is seven
+        // octaves, and a fifth of the power.
+        let mut signal = tone(8000.0, 0.5, 0.5);
+        signal.extend(tone(60.0, 0.5, 1.0));
+        let intensity = after(&signal).out.intensity;
+        let octaves = (8000.0f32 / 60.0).log2();
+        let due = 10f32.powf(-(TILT_DB * octaves - INTENSITY_FALL_DB) / 10.0);
+        assert!(
+            (intensity / due - 1.0).abs() < 0.1,
+            "{intensity}, where {due} was due"
+        );
+        // And what is outside the range of the bands counts for next to nothing: a tone
+        // above them is as good as silence.
+        let above = after(&tone(20_000.0, 0.5, 0.5)).out.intensity;
+        assert!(above < 0.1, "{above}");
+        // Nor does a rumble under them, of which a tone is the measure here.
+        let mut signal = tone(1000.0, 0.5, 0.5);
+        signal.extend(tone(15.0, 0.5, 1.0));
+        let below = after(&signal).out.intensity;
+        assert!(below < 0.05, "{below}");
     }
 
     #[test]
