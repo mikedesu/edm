@@ -97,7 +97,7 @@ fn bars_of(sound: &Analysis) -> [(f32, f32); BARS] {
 
 /// The wave at a point of the way up one side of the disc, from 0 at the bottom to 1 at the
 /// top. Both sides show the same stretch of it, so that its ring closes.
-fn wave_at(sound: &Analysis, up: f32) -> f32 {
+pub(super) fn wave_at(sound: &Analysis, up: f32) -> f32 {
     let span = WAVE_LEN / 2;
     let position = up.clamp(0.0, 1.0) * (span - 1) as f32;
     let before = (position as usize).min(span - 2);

@@ -23,7 +23,7 @@ see [where it has been tried](#where-it-has-been-tried).
   with its title, its length, a place in it to go to, and its picture behind the list.
 - **The cover of the album** lies behind the playlist while a file of it plays: the
   picture inside the file, or one beside it. It is dimmed, and the list is read over it.
-- **Thirteen visuals** fill the terminal, drawn from the sound as it plays: its waveform,
+- **Fourteen visuals** fill the terminal, drawn from the sound as it plays: its waveform,
   96 bands of its spectrum, and its beats. They change at a key, or by themselves.
 - **No gap between files.** One file runs into the next with no silence put between them
   by the player. For WAV and FLAC the join is exact to the sample.
@@ -36,9 +36,9 @@ see [where it has been tried](#where-it-has-been-tried).
 
 ![The playlist, with the cover of an album behind it](docs/playlist.png)
 
-All thirteen visuals, each under the name it is asked for by:
+All fourteen visuals, each under the name it is asked for by:
 
-![The thirteen visuals](docs/visuals.png)
+![The fourteen visuals](docs/visuals.png)
 
 A video:
 
@@ -372,7 +372,7 @@ to draw a picture.
 cargo test
 ```
 
-runs some 470 tests in about seven seconds. They need `ffmpeg`. They open no sound device,
+runs some 510 tests in about nine seconds. They need `ffmpeg`. They open no sound device,
 make no sound, and ask nothing of the net: where `yt-dlp` would be asked, a test answers
 in its place. `make check` runs them after rustfmt and clippy, and is what a change has
 to pass.

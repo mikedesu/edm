@@ -76,7 +76,7 @@ Options:
                         Naming a set uses it even where it was not detected
   -e, --effect <NAME>   Show this visual from the start in place of the playlist:
                         bars, vortex, scope, fall, fire, smoke, bars3d, whirlpool,
-                        plasma, tunnel, ridges, burst or ring
+                        plasma, tunnel, ridges, burst, ring or corona
   -a, --auto <SECS>     Show a visual from the start in place of the playlist, and
                         change it by itself every SECS seconds
       --fps <N>         Draw at most N pictures per second

@@ -6,7 +6,7 @@ use super::{Effect, NOISE_PERIOD, Random, Scene, keep, noise};
 use crate::canvas::{Canvas, Gradient, Rgb, scale};
 
 /// The colour of heat, from cold to as hot as it gets.
-const GLOW: Gradient = Gradient(&[
+pub(super) const GLOW: Gradient = Gradient(&[
     (0.00, [0.00, 0.00, 0.00]),
     (0.08, [0.14, 0.01, 0.00]),
     (0.25, [0.60, 0.05, 0.00]),
@@ -17,7 +17,7 @@ const GLOW: Gradient = Gradient(&[
 ]);
 
 /// The heat that has the last of the colours above.
-const HOTTEST: f32 = 1.30;
+pub(super) const HOTTEST: f32 = 1.30;
 
 /// How fast the flames rise, in heights of the picture each second: at rest, and what full
 /// bass and a full beat add.
@@ -114,7 +114,7 @@ const SPARK_LIFE: f32 = 1.1;
 const SPARK_SLOWS: f32 = 1.5;
 
 /// Noise keeps to the middle of its range. This spreads it over the whole of it.
-fn stretched(noise: f32) -> f32 {
+pub(super) fn stretched(noise: f32) -> f32 {
     ((noise - 0.25) * 2.0).clamp(0.0, 1.0)
 }
 
