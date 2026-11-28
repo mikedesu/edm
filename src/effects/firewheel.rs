@@ -5,10 +5,11 @@
 //! the waveform as a ring of its own, and the fire goes out and in with it. Beats and treble
 //! throw sparks out of it.
 //!
-//! The colours are those of the fire, turned round the colour wheel, and how far they are
-//! turned moves with the music: the middle of the sound turns them steadily, and every beat
-//! kicks them on. A colour starts out at the disc and is carried outward with the flames, so
-//! a beat shows as a ring of another colour that runs out through the fire.
+//! The colours are those of the fire, turned round the colour wheel, and it is the music
+//! that turns the wheel: as fast as the music is intense, and in silence not at all. Every
+//! beat kicks the colours on for a moment as well. A colour starts out at the disc and is
+//! carried outward with the flames, so a beat shows as a ring of another colour that runs
+//! out through the fire.
 //!
 //! The fire is worked out as the one along the bottom of the picture is, on a grid that is
 //! bent round the disc: a column of the grid is a direction outward from the middle, and a
@@ -133,14 +134,13 @@ const CATCH_CHANGE: f32 = 0.6;
 /// The air is worked out at every so many columns and blended between them.
 const AIR_STEP: usize = 4;
 
-/// How fast the colours turn round the colour wheel, in turns each second: at rest, and what
-/// full middle adds.
-const TURN: f32 = 0.01;
-const TURN_MID: f32 = 0.04;
+/// How fast the colours turn round the colour wheel when the music is as intense as it has
+/// been of late, in turns each second. They turn as fast as the music is intense: half as
+/// fast where it is half as intense, and not at all in silence.
+const TURN: f32 = 0.12;
 
-/// What a full beat does to the colours, in turns of the wheel: how far it turns them on for
-/// good, and how far it kicks them for as long as its pulse lasts.
-const STEP: f32 = 0.02;
+/// How far a full beat kicks the colours on, in turns of the wheel, for as long as its pulse
+/// lasts. They fall back as it fades: a kick does not turn the wheel.
 const KICK: f32 = 0.12;
 
 /// Seconds the colours at the disc take to follow a kick most of the way. A kick that came
@@ -587,11 +587,8 @@ impl Firewheel {
 
     /// Turn the colour wheel on for `dt` seconds, and carry the colours of every row
     /// outward by `rise` rows, as the flames that have them were carried.
-    fn turn_colours(&mut self, sound: &Analysis, dt: f32, fresh: bool, rise: f32) {
-        self.turned += dt * (TURN + TURN_MID * sound.mid);
-        if fresh {
-            self.turned += STEP * sound.beat.clamp(0.0, 1.0);
-        }
+    fn turn_colours(&mut self, sound: &Analysis, dt: f32, rise: f32) {
+        self.turned += dt * TURN * sound.intensity.clamp(0.0, 1.0);
         // Once the wheel has gone all the way round, a turn is taken off everywhere, so
         // that none of the numbers grows too big to be exact.
         if self.turned >= 1.0 {
@@ -726,7 +723,7 @@ impl Effect for Firewheel {
         let disc = DISC + DISC_BASS * sound.bass + DISC_BEAT * sound.beat;
 
         let rise = self.burn(sound, dt);
-        self.turn_colours(sound, dt, fresh, rise);
+        self.turn_colours(sound, dt, rise);
         self.show(canvas, sound, disc);
 
         // Sparks: a shower on each beat, and a steady few for the treble.
@@ -777,7 +774,8 @@ mod tests {
         }
     }
 
-    /// A sound with a flat wave that does nothing but hold its bands where they are.
+    /// A sound with a flat wave that does nothing but hold its bands where they are. It is
+    /// not intense, so the colour wheel stands still.
     fn steady(bands: impl Fn(usize) -> f32) -> Analysis {
         let mut sound = busy_sound();
         for (band, level) in sound.bands.iter_mut().enumerate() {
@@ -787,6 +785,7 @@ mod tests {
         sound.left.fill(0.0);
         sound.right.fill(0.0);
         (sound.bass, sound.mid, sound.treble, sound.beat) = (0.0, 0.0, 0.0, 0.0);
+        sound.intensity = 0.0;
         sound
     }
 
@@ -1561,8 +1560,8 @@ mod tests {
             light(rim) > light(further) && light(further) > light(far),
             "{rim:?}, {further:?}, {far:?}"
         );
-        // The wheel has hardly turned yet, so these are the colours of the fire. At the
-        // rim a loud band is orange to yellow: full red, and green well up.
+        // The wheel has not turned, so these are the colours of the fire. At the rim a
+        // loud band is orange to yellow: full red, and green well up.
         assert!(rim[0] > 0.85 && rim[1] > 0.35 && rim[2] < 0.3, "{rim:?}");
     }
 
@@ -1909,11 +1908,11 @@ mod tests {
         assert!(blue[2] > 0.9 && blue[0] > 0.1 && blue[1] > 0.1, "{blue:?}");
     }
 
-    /// Draw two seconds of a sound with this much middle in it and this many beats, and
-    /// say how far the wheel has turned.
-    fn turned_by(mid: f32, beats: usize) -> f32 {
+    /// Draw two seconds of a sound that is this intense and has this many beats, and say
+    /// how far the wheel has turned.
+    fn turned_by(intensity: f32, beats: usize) -> f32 {
         let mut sound = steady(|_| 0.5);
-        sound.mid = mid;
+        sound.intensity = intensity;
         let mut firewheel = Firewheel::default();
         let mut canvas = Canvas::new(60, 60);
         for frame in 0..120 {
@@ -1928,21 +1927,24 @@ mod tests {
     }
 
     #[test]
-    fn the_colours_turn_with_the_music() {
-        let (alone, with_middle, with_beats) =
-            (turned_by(0.0, 0), turned_by(1.0, 0), turned_by(0.0, 4));
+    fn the_wheel_turns_as_fast_as_the_music_is_intense() {
+        let (full, half, silent) = (turned_by(1.0, 0), turned_by(0.5, 0), turned_by(0.0, 0));
         assert!(
-            (alone - 2.0 * TURN).abs() < 1e-4,
-            "{alone} turns in two seconds of no middle and no beat"
+            (full - 2.0 * TURN).abs() < 1e-4,
+            "{full} turns in two seconds of music as intense as it gets"
         );
         assert!(
-            (with_middle - 2.0 * (TURN + TURN_MID)).abs() < 1e-4,
-            "{with_middle} turns with full middle"
+            (half - TURN).abs() < 1e-4,
+            "{half} turns where it is half as intense"
         );
-        assert!(
-            (with_beats - (2.0 * TURN + 4.0 * STEP)).abs() < 1e-4,
-            "{with_beats} turns with four beats"
-        );
+        assert_eq!(silent, 0.0, "the wheel turns in silence");
+        // Beats do not turn it, however many and however hard: they kick the colours, and
+        // the colours fall back.
+        assert_eq!(turned_by(0.0, 4), 0.0);
+        assert!((turned_by(0.5, 4) - half).abs() < 1e-6);
+        // More than as intense as it gets there is not, and less than not at all neither.
+        assert!((turned_by(7.0, 0) - full).abs() < 1e-6);
+        assert_eq!(turned_by(-3.0, 0), 0.0);
     }
 
     #[test]
@@ -1953,8 +1955,8 @@ mod tests {
         let rows = firewheel.rows;
         // How far ahead of the wheel the colours of a row are, in turns.
         let ahead = |firewheel: &Firewheel, row: usize| firewheel.turns[row] - firewheel.turned;
-        // Before the beat every row has all but the same colours: the wheel turns slowly.
-        assert!((0..rows).all(|row| ahead(&firewheel, row).abs() < 0.01));
+        // Before the beat every row has the same colours: the wheel stands still.
+        assert!((0..rows).all(|row| ahead(&firewheel, row) == 0.0));
 
         (sound.beat, sound.beats) = (1.0, sound.beats + 1);
         burn(&mut firewheel, &sound, 4, 1.0 / 60.0);
@@ -1962,7 +1964,7 @@ mod tests {
         assert!(inner > 0.6 * KICK, "the disc is {inner} turns ahead");
         assert!(inner < KICK, "the kick came all at once: {inner}");
         // The flames at the far end set out before the beat.
-        assert!(outer < 0.0, "the far end is {outer} turns ahead already");
+        assert_eq!(outer, 0.0, "the far end is ahead already");
 
         // The pulse of the beat is over, and what it kicked flies on.
         sound.beat = 0.0;
@@ -1981,36 +1983,52 @@ mod tests {
     #[test]
     fn the_wheel_goes_all_the_way_round_and_its_numbers_stay_small() {
         let mut sound = steady(|_| 0.5);
-        sound.mid = 1.0;
+        sound.intensity = 1.0;
         let mut firewheel = Firewheel::default();
         let mut canvas = Canvas::new(60, 60);
-        let (mut rounds, mut before) = (0, 0.0);
-        // A beat with every picture, to get round quickly.
-        for _ in 0..400 {
-            (sound.beat, sound.beats) = (1.0, sound.beats + 1);
+        // The wheel is all but round once, and has been for a while.
+        firewheel.draw(&mut canvas, &scene(&sound, 0.0));
+        (firewheel.turned, firewheel.shown) = (0.99, 0.99);
+        firewheel.turns.fill(0.99);
+        // It goes on round, a sixtieth of a second at a time, with a beat that never ends.
+        sound.beat = 1.0;
+        let mut round = false;
+        for _ in 0..60 {
+            let before = firewheel.turned;
             firewheel.draw(&mut canvas, &scene(&sound, 1.0 / 60.0));
+            round |= firewheel.turned < before;
+            assert!((0.0..1.0).contains(&firewheel.turned));
+            // The turn that is taken off the wheel is taken off what it shows at the disc
+            // and off every row with it. What it shows is never more than the kick ahead,
+            // and from one row to the next the colours do not jump.
+            let ahead = firewheel.shown - firewheel.turned;
+            assert!((0.0..KICK + 1e-4).contains(&ahead), "{ahead} turns ahead");
+            assert!(
+                (firewheel.turns.windows(2)).all(|pair| (pair[0] - pair[1]).abs() < 0.05),
+                "{:?}",
+                firewheel.turns
+            );
+            assert!((firewheel.turns[0] - firewheel.shown).abs() < 0.05);
+        }
+        assert!(round, "the wheel did not get round");
+
+        // And on, a fifth of a second at a time to get round quickly: nine times more.
+        let (mut rounds, mut before) = (0, firewheel.turned);
+        for _ in 0..400 {
+            firewheel.draw(&mut canvas, &scene(&sound, 0.2));
             if firewheel.turned < before {
                 rounds += 1;
             }
             before = firewheel.turned;
-            assert!(
-                (0.0..1.0).contains(&firewheel.turned),
-                "{}",
-                firewheel.turned
-            );
-            // A turn that is taken off the wheel is taken off every row with it: from one
-            // row to the next the colours never jump.
+            assert!((0.0..1.0).contains(&firewheel.turned));
             assert!(
                 firewheel
                     .turns
-                    .windows(2)
-                    .all(|pair| (pair[0] - pair[1]).abs() < 0.1),
-                "{:?}",
-                firewheel.turns
+                    .iter()
+                    .all(|turned| (-1.0..2.0).contains(turned))
             );
-            assert!((firewheel.turns[0] - firewheel.shown).abs() < 0.1);
         }
-        assert!(rounds >= 5, "the wheel went round {rounds} times");
+        assert!(rounds >= 9, "the wheel went round {rounds} times");
     }
 
     #[test]
