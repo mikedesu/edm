@@ -6,10 +6,10 @@
 //! throw sparks out of it.
 //!
 //! The colours are those of the fire, turned round the colour wheel, and it is the music
-//! that turns the wheel: as fast as the music is intense, and in silence not at all. Every
-//! beat kicks the colours on for a moment as well. A colour starts out at the disc and is
-//! carried outward with the flames, so a beat shows as a ring of another colour that runs
-//! out through the fire.
+//! that turns the wheel: as fast as the music is intense and hard, more slowly for a quiet
+//! passage or a calm piece, and in silence not at all. Every beat kicks the colours on for a
+//! moment as well. A colour starts out at the disc and is carried outward with the flames,
+//! so a beat shows as a ring of another colour that runs out through the fire.
 //!
 //! The fire is worked out as the one along the bottom of the picture is, on a grid that is
 //! bent round the disc: a column of the grid is a direction outward from the middle, and a
@@ -135,8 +135,9 @@ const CATCH_CHANGE: f32 = 0.6;
 const AIR_STEP: usize = 4;
 
 /// How fast the colours turn round the colour wheel when the music is as intense as it has
-/// been of late, in turns each second. They turn as fast as the music is intense: half as
-/// fast where it is half as intense, and not at all in silence.
+/// been of late and as hard as music gets, in turns each second. They turn as fast as the
+/// music is both: half as fast where it is half as intense, half as fast again for a piece
+/// half as hard, and not at all in silence.
 const TURN: f32 = 0.12;
 
 /// How far a full beat kicks the colours on, in turns of the wheel, for as long as its pulse
@@ -588,7 +589,8 @@ impl Firewheel {
     /// Turn the colour wheel on for `dt` seconds, and carry the colours of every row
     /// outward by `rise` rows, as the flames that have them were carried.
     fn turn_colours(&mut self, sound: &Analysis, dt: f32, rise: f32) {
-        self.turned += dt * TURN * sound.intensity.clamp(0.0, 1.0);
+        let pace = sound.intensity.clamp(0.0, 1.0) * sound.hardness.clamp(0.0, 1.0);
+        self.turned += dt * TURN * pace;
         // Once the wheel has gone all the way round, a turn is taken off everywhere, so
         // that none of the numbers grows too big to be exact.
         if self.turned >= 1.0 {
@@ -775,7 +777,7 @@ mod tests {
     }
 
     /// A sound with a flat wave that does nothing but hold its bands where they are. It is
-    /// not intense, so the colour wheel stands still.
+    /// neither intense nor hard, so the colour wheel stands still.
     fn steady(bands: impl Fn(usize) -> f32) -> Analysis {
         let mut sound = busy_sound();
         for (band, level) in sound.bands.iter_mut().enumerate() {
@@ -785,7 +787,7 @@ mod tests {
         sound.left.fill(0.0);
         sound.right.fill(0.0);
         (sound.bass, sound.mid, sound.treble, sound.beat) = (0.0, 0.0, 0.0, 0.0);
-        sound.intensity = 0.0;
+        (sound.intensity, sound.hardness) = (0.0, 0.0);
         sound
     }
 
@@ -1908,11 +1910,11 @@ mod tests {
         assert!(blue[2] > 0.9 && blue[0] > 0.1 && blue[1] > 0.1, "{blue:?}");
     }
 
-    /// Draw two seconds of a sound that is this intense and has this many beats, and say
-    /// how far the wheel has turned.
-    fn turned_by(intensity: f32, beats: usize) -> f32 {
+    /// Draw two seconds of a sound that is this intense and this hard and has this many
+    /// beats, and say how far the wheel has turned.
+    fn turned_by(intensity: f32, hardness: f32, beats: usize) -> f32 {
         let mut sound = steady(|_| 0.5);
-        sound.intensity = intensity;
+        (sound.intensity, sound.hardness) = (intensity, hardness);
         let mut firewheel = Firewheel::default();
         let mut canvas = Canvas::new(60, 60);
         for frame in 0..120 {
@@ -1927,24 +1929,35 @@ mod tests {
     }
 
     #[test]
-    fn the_wheel_turns_as_fast_as_the_music_is_intense() {
-        let (full, half, silent) = (turned_by(1.0, 0), turned_by(0.5, 0), turned_by(0.0, 0));
+    fn the_wheel_turns_as_fast_as_the_music_is_intense_and_hard() {
+        let full = turned_by(1.0, 1.0, 0);
         assert!(
             (full - 2.0 * TURN).abs() < 1e-4,
-            "{full} turns in two seconds of music as intense as it gets"
+            "{full} turns in two seconds of music as intense and as hard as it gets"
         );
-        assert!(
-            (half - TURN).abs() < 1e-4,
-            "{half} turns where it is half as intense"
-        );
-        assert_eq!(silent, 0.0, "the wheel turns in silence");
+        // Half as fast for a passage half as intense, and for a piece half as hard, and a
+        // quarter as fast for both.
+        for (intensity, hardness, share) in [(0.5, 1.0, 0.5), (1.0, 0.5, 0.5), (0.5, 0.5, 0.25)] {
+            let turned = turned_by(intensity, hardness, 0);
+            assert!(
+                (turned - share * full).abs() < 1e-4,
+                "{turned} turns at an intensity of {intensity} and a hardness of {hardness}"
+            );
+        }
+        // In silence it stands still, and so it does for a sound that is calm all through,
+        // however strong: a steady noise.
+        assert_eq!(turned_by(0.0, 1.0, 0), 0.0);
+        assert_eq!(turned_by(1.0, 0.0, 0), 0.0);
         // Beats do not turn it, however many and however hard: they kick the colours, and
         // the colours fall back.
-        assert_eq!(turned_by(0.0, 4), 0.0);
-        assert!((turned_by(0.5, 4) - half).abs() < 1e-6);
-        // More than as intense as it gets there is not, and less than not at all neither.
-        assert!((turned_by(7.0, 0) - full).abs() < 1e-6);
-        assert_eq!(turned_by(-3.0, 0), 0.0);
+        assert_eq!(turned_by(0.0, 1.0, 4), 0.0);
+        assert!((turned_by(0.5, 1.0, 4) - 0.5 * full).abs() < 1e-6);
+        // More than all the way there is not, of either, and less than nothing neither.
+        assert!((turned_by(7.0, 1.0, 0) - full).abs() < 1e-6);
+        assert!((turned_by(1.0, 7.0, 0) - full).abs() < 1e-6);
+        assert_eq!(turned_by(-3.0, 1.0, 0), 0.0);
+        assert_eq!(turned_by(1.0, -3.0, 0), 0.0);
+        assert_eq!(turned_by(-3.0, -3.0, 0), 0.0);
     }
 
     #[test]
@@ -1983,7 +1996,7 @@ mod tests {
     #[test]
     fn the_wheel_goes_all_the_way_round_and_its_numbers_stay_small() {
         let mut sound = steady(|_| 0.5);
-        sound.intensity = 1.0;
+        (sound.intensity, sound.hardness) = (1.0, 1.0);
         let mut firewheel = Firewheel::default();
         let mut canvas = Canvas::new(60, 60);
         // The wheel is all but round once, and has been for a while.
