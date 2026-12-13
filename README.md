@@ -70,19 +70,41 @@ To build, as well:
 - libclang, which the bindings to notcurses are made with as part of the build.
 - The headers of ALSA.
 
-On Debian 12 that is:
+`tools/install-deps.sh` installs what of that is missing, on Debian, Ubuntu, Fedora, Arch
+and the distributions made from them. It says first what it will do, and asks:
 
 ```sh
-sudo apt install build-essential pkg-config libclang-dev libasound2-dev ffmpeg
+tools/install-deps.sh
 ```
 
-and notcurses built from its source, since Debian 12 has no package of it. Its
-[INSTALL.md](https://github.com/dankamongmen/notcurses/blob/master/INSTALL.md) says how.
-edm hands notcurses pixels it has made itself, and uses none of what notcurses has for
-reading picture and video files, so a build with `-DUSE_MULTIMEDIA=none` should do. That
-has not been tried: the notcurses edm was built with had everything on. Where a
-distribution has a package of notcurses 3.0.11 or newer, its development package is all
-that is needed.
+Run it as yourself and not under sudo: it asks sudo for the packages alone. With `-n` it
+says what it would do and stops there, and with `-y` it does not ask.
+
+The packages come from the distribution. Two things do not:
+
+- notcurses. The release of notcurses 3.0.17 is fetched from GitHub, held against the
+  checksum written in the script, given a fix of two lines for tmux, built without the
+  parts that edm does not use, and installed into `deps/notcurses` in this folder as
+  static libraries, and nowhere else. That takes a minute or two. `make` finds it there,
+  and the edm it builds has notcurses inside it, so that it needs nothing of `deps/` to
+  run. Without the fix, edm does not start inside a tmux of 3.4 or newer that was built
+  with sixel, as those of Arch and Ubuntu 26.04 are: see
+  [where it has been tried](#where-it-has-been-tried). No notcurses of a distribution has
+  the fix, so none is used.
+- Rust, where there is none, or it is older than 1.88. Then [rustup](https://rustup.rs)
+  installs it for you alone, into `~/.cargo` and `~/.rustup`.
+
+`yt-dlp` it leaves to you, for the reason above. On Fedora the ffmpeg it installs is
+`ffmpeg-free`, where there is no ffmpeg yet. That decodes MP3, AAC, FLAC, Opus and Vorbis,
+but has no decoder of HEVC video, and decodes H.264 only through Cisco's openh264. The
+ffmpeg of RPM Fusion has all of them.
+
+Elsewhere, the lists above are what to install, under the names the system gives them,
+with notcurses built from its source as its
+[INSTALL.md](https://github.com/dankamongmen/notcurses/blob/master/INSTALL.md) says, and
+`tools/notcurses-tmux-da1.patch` put into it first. edm hands notcurses pixels it has made
+itself, and uses none of what notcurses has for reading picture and video files, so a
+build with `-DUSE_MULTIMEDIA=none` is enough: it is the one the script makes.
 
 ## Building
 
@@ -91,8 +113,19 @@ make
 target/release/edm --version
 ```
 
-`make` is `cargo build --release --locked` and no more, and `make help` lists what else
-the `Makefile` has. To install the program for yourself:
+`make` is `cargo build --release --locked`, and `make help` lists what else the `Makefile`
+has. Where the script has built notcurses into `deps/notcurses`, `make` tells pkg-config
+to look there, and tells a clang of 16 or newer to let pass what it would otherwise stop
+at in the headers of notcurses when the bindings are made. Without `make`, cargo has to be
+told the same:
+
+```sh
+PKG_CONFIG_PATH=$PWD/deps/notcurses/lib/pkgconfig \
+BINDGEN_EXTRA_CLANG_ARGS=-Wno-error=implicit-function-declaration \
+  cargo build --release
+```
+
+To install the program for yourself:
 
 ```sh
 make install
@@ -261,11 +294,18 @@ held. `--no-mouse` leaves it there for good.
 
 ## Where it has been tried
 
-On one machine: Debian 12 on x86-64, in terminator, both inside tmux 3.3a and outside it,
-with notcurses 3.0.17, FFmpeg 5.1.9, PulseAudio behind ALSA, yt-dlp 2026.10.26 and Rust
-1.99. With Rust 1.88
-it was built and its tests were run, and no more than that. Nothing else has been tried:
-no other system and no other terminal.
+On one machine, and listened to there: Debian 12 on x86-64, in terminator, both inside
+tmux 3.3a and outside it, with notcurses 3.0.17, FFmpeg 5.1.9, PulseAudio behind ALSA,
+yt-dlp 2026.10.26 and Rust 1.99. With Rust 1.88 it was built and its tests were run, and
+no more than that. No other machine and no other terminal has played it.
+
+Built from nothing with `tools/install-deps.sh` on 2026-12-12, each in a system of its own
+made from the distribution's official image, on x86-64: Debian 12 and 13, Ubuntu 22.04,
+24.04 and 26.04, Fedora 45 and Arch. On each, the script installed what was missing, from
+the packages to Rust 1.100.1 and notcurses 3.0.17, in one to two minutes there. `make
+check` passed, `make install` installed edm, and the installed edm drew `firewheel`
+inside that system's own tmux, of which a picture was taken. Those systems had no sound
+card, and nobody listened.
 
 Inside tmux:
 
@@ -290,6 +330,15 @@ Inside tmux:
   file is under it.
 - tmux leaves out characters that the C library of the system does not know. On Debian 12
   those are the octants, so edm draws with sextants there.
+- tmux 3.4 and newer, where built with sixel, answer the question of what the terminal is
+  in a way that no notcurses up to 3.0.18 knows, and a program on notcurses then waits
+  for good as it starts:
+  [notcurses issue 2736](https://github.com/dankamongmen/notcurses/issues/2736). Of the
+  systems above, the tmux of Debian 13, Ubuntu 24.04 and 26.04, Fedora 45 and Arch answer
+  that way, and those of Debian 12 and Ubuntu 22.04 do not. The notcurses that
+  `tools/install-deps.sh` builds has the fix from that issue put in, and edm built with
+  it started in all of them. edm built on a notcurses without the fix, as every one of a
+  distribution is, does not: on Arch and on Ubuntu 26.04 that was seen.
 
 `--blitter` picks the glyphs to draw with: `half`, `quad`, `sex` or `oct`, for two, four,
 six or eight dots to a cell.

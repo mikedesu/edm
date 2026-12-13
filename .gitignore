@@ -9,3 +9,6 @@ reference/*.mkv
 # Added by cargo
 
 /target
+
+# notcurses, where tools/install-deps.sh builds it
+/deps

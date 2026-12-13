@@ -19,8 +19,21 @@
 ## builds nothing itself, so that nothing is ever built as root. `make uninstall` with
 ## the same PREFIX removes it from there. DESTDIR goes in front of the PREFIX, for
 ## those who make packages, and with a DESTDIR alone the PREFIX is /usr/local.
+##
+## What edm needs to be built, tools/install-deps.sh installs.
 
 CARGO ?= cargo
+
+# notcurses as tools/install-deps.sh builds it into this folder. pkg-config is told to look
+# there first. Its headers are then not in a folder of the system, where a clang of 16 or
+# newer stops at what notcurses.h does with strdup: the bindings are made under
+# _XOPEN_SOURCE alone, which leaves strdup undeclared. clang 14 only warns of it, and so
+# does a newer one with the flag below.
+NOTCURSES_PC := $(patsubst %/,%,$(dir $(abspath $(firstword $(MAKEFILE_LIST)))))/deps/notcurses/lib/pkgconfig
+ifneq ($(wildcard $(NOTCURSES_PC)/notcurses.pc),)
+export PKG_CONFIG_PATH := $(NOTCURSES_PC)$(if $(PKG_CONFIG_PATH),:$(PKG_CONFIG_PATH))
+export BINDGEN_EXTRA_CLANG_ARGS := $(strip $(BINDGEN_EXTRA_CLANG_ARGS) -Wno-error=implicit-function-declaration)
+endif
 
 # Where cargo builds: `target` in this folder, unless the environment names another.
 BIN := $(or $(CARGO_TARGET_DIR),target)/release/edm
