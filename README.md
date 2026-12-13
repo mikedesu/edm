@@ -268,7 +268,7 @@ What is named on the command line is looked at before it is let in:
   is, and is found out when its tags are read: then it stays in the list, with the reason
   on its line, and is passed over.
 - An address of anything that is not a video or a playlist of YouTube. An address of
-  Spotify is known for what it is, and cannot be played yet.
+  Spotify is known for what it is, and is not played yet.
 
 ```
 $ edm notes.txt cover.png 'https://example.com/song.mp3'
@@ -310,6 +310,23 @@ is named on the bottom line does what that key does.
 While edm has the mouse, the terminal does not select text with it. In terminator, as in
 most terminals, holding shift gives the mouse back to the terminal for as long as it is
 held. `--no-mouse` leaves it there for good.
+
+### Between one file and the next
+
+One file runs into the next with no gap put between them by the player, and for WAV and
+FLAC the join is exact to the sample. Beyond that:
+
+- `n`, `p` and `enter` are not such a join. They cut the sound off where it stands and
+  start the other file a moment later.
+- The player joins what the decoder hands it, and for some kinds of file that is more
+  than the sound. AAC in an `.m4a` comes out of FFmpeg filled up to whole frames of 1024
+  samples, which leaves up to 21 ms of fading or silence at the end of each file. Ogg
+  Vorbis made by FFmpeg starts 3 ms late. MP3 from LAME, and Opus, come out at the right
+  length, a little rough in the few milliseconds either side of the join.
+- A file shorter than a tenth of a second or so is still followed by a gap.
+
+All of that was measured, by recording what the player sends to a sound server. None of
+it is a judgement by ear.
 
 ## Where it has been tried
 
@@ -362,34 +379,24 @@ Inside tmux:
 `--blitter` picks the glyphs to draw with: `half`, `quad`, `sex` or `oct`, for two, four,
 six or eight dots to a cell.
 
-## What it cannot do
+## Still to come
 
-- Shuffle, or repeat. It plays the playlist in order and stays open at the end of it.
-- Take back a removal, or anything else.
-- Seek in a video, or put one in a playlist. A video plays alone, and `--start` says where
-  it begins.
-- Keep settings. There is no file of them: what is to be other than usual is said on the
-  command line each time.
-- Play from Spotify. Its addresses are read and told for what they are, a track or a
-  list, and that is as far as it goes.
-- Play from any site but YouTube, or a file or a station by its address on the web.
-- Show a video of YouTube. Its sound is played, as music of the playlist.
-- Go into a playlist of YouTube that a playlist file names. Such a line is left out, and
-  counted. A video in a playlist file is taken.
+What edm is to do, and does not do yet:
 
-About the join of one file and the next:
-
-- `n`, `p` and `enter` are not such a join. They cut the sound off where it stands and
-  start the other file a moment later.
-- The player joins what the decoder hands it, and for some kinds of file that is more
-  than the sound. AAC in an `.m4a` comes out of FFmpeg filled up to whole frames of 1024
-  samples, which leaves up to 21 ms of fading or silence at the end of each file. Ogg
-  Vorbis made by FFmpeg starts 3 ms late. MP3 from LAME, and Opus, come out at the right
-  length, a little rough in the few milliseconds either side of the join.
-- A file shorter than a tenth of a second or so is still followed by a gap.
-
-All of that was measured, by recording what the player sends to a sound server. None of
-it is a judgement by ear.
+- Shuffle, and repeat. For now it plays the playlist in order and stays open at the end
+  of it.
+- Taking back a removal, or anything else.
+- Seeking in a video, and videos in a playlist. For now a video plays alone, and
+  `--start` says where it begins.
+- Settings that are kept. For now, what is to be other than usual is said on the command
+  line each time.
+- Playing from Spotify. Its addresses are read and told for what they are already, a
+  track or a list.
+- Playing from sites other than YouTube, and files and stations by their address on the
+  web.
+- Showing a video of YouTube. For now its sound is played, as music of the playlist.
+- Going into a playlist of YouTube that a playlist file names. For now such a line is
+  left out, and counted. A video in a playlist file is taken.
 
 ## How it is put together
 

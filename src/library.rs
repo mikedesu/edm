@@ -1305,15 +1305,15 @@ mod tests {
                 "{written}"
             );
         }
-        // What is known and cannot be played, and what is not known, each says so.
+        // What is known and not played yet, and what is not known, each says so.
         for (written, why) in [
             (
                 "spotify:track:4cOdK2wGLETKBW3PvgPWqT",
-                "edm cannot play from Spotify yet",
+                "edm does not play from Spotify yet",
             ),
             (
                 "https://open.spotify.com/album/1DFixLWuPkv3KT3TnV35m3",
-                "edm cannot play from Spotify yet",
+                "edm does not play from Spotify yet",
             ),
             (
                 "https://www.youtube.com/@jawed",
@@ -1358,7 +1358,7 @@ mod tests {
         );
         assert_eq!(
             gathered.said,
-            ["spotify:track:4cOdK2wGLETKBW3PvgPWqT: edm cannot play from Spotify yet"]
+            ["spotify:track:4cOdK2wGLETKBW3PvgPWqT: edm does not play from Spotify yet"]
         );
         assert!(gathered.lists.is_empty());
     }

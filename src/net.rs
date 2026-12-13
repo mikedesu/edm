@@ -201,7 +201,7 @@ impl Address {
     /// sound is still to be written.
     pub fn trouble(&self) -> Option<String> {
         match self.site {
-            Site::Spotify => Some(format!("{NAME} cannot play from Spotify yet")),
+            Site::Spotify => Some(format!("{NAME} does not play from Spotify yet")),
             Site::YouTube => None,
         }
     }
@@ -1269,7 +1269,7 @@ mod tests {
             assert_eq!((found.site, found.kind), (Site::Spotify, Kind::Track));
             assert_eq!(
                 found.trouble().as_deref(),
-                Some("edm cannot play from Spotify yet")
+                Some("edm does not play from Spotify yet")
             );
             assert_eq!(found.picture(), None);
         }

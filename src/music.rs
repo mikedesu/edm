@@ -3920,7 +3920,7 @@ mod tests {
             ),
             (
                 "spotify:track:4cOdK2wGLETKBW3PvgPWqT",
-                "edm cannot play from Spotify yet",
+                "edm does not play from Spotify yet",
             ),
             // One that will do, and one after it that will not.
             (
