@@ -8,8 +8,8 @@ or videos of YouTube. Pictures are drawn as truecolour Unicode block glyphs thro
 
 ![The visual bars3d, with the bar that says what is playing](docs/bars3d.png)
 
-It is written in Rust and is at version 0.1.0. It has been built and used on one machine:
-see [where it has been tried](#where-it-has-been-tried).
+It is written in Rust and is at version 0.1.0. It has been used on one machine, and built
+from nothing on seven systems: see [where it has been tried](#where-it-has-been-tried).
 
 ## What it does
 
@@ -48,6 +48,25 @@ A video:
 These pictures show what the program sends to the terminal. They were made with the tools
 in [`tools/`](#how-it-is-tested), which paint it with the text in the Terminus console
 font. They are not photographs of a terminal, where the font is whatever yours is.
+
+## From nothing
+
+On Debian, Ubuntu, Fedora, Arch and the systems made from them:
+
+```sh
+git clone https://github.com/mikedesu/edm.git
+cd edm
+tools/install-deps.sh
+[ -f ~/.cargo/env ] && . ~/.cargo/env
+make install
+edm ~/Music
+```
+
+The script installs what is missing, once it has said what and asked. The line after it
+puts the Rust that rustup may just have installed on the PATH of this shell, as a new
+terminal would. `make install` builds edm and puts it in `~/.cargo/bin`, and the last line
+plays a folder of music. What the script installs, and what edm needs elsewhere, is under
+[What it needs](#what-it-needs). More ways to start it are under [Using it](#using-it).
 
 ## What it needs
 
