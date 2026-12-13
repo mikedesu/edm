@@ -3,6 +3,7 @@
 //! Nothing here knows of sound or of the terminal.
 
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::library::Saved;
 
@@ -14,6 +15,15 @@ const MARGIN: usize = 2;
 #[derive(Debug, Default)]
 pub struct Playlist {
     tracks: Vec<PathBuf>,
+    /// The order the files play in when they are shuffled: every place in `tracks` once, in
+    /// its turn. It is made with the playlist and kept as files are added, removed and
+    /// moved, so that the shuffle is there the moment it is turned on, and the files still to
+    /// come are the ones they were.
+    shuffled: Vec<usize>,
+    /// The turn in `shuffled` of each place in `tracks`: the same, the other way round.
+    turns: Vec<usize>,
+    /// What shuffles the files in.
+    dice: Dice,
     /// Which file is playing, as its place in `tracks`.
     playing: Option<usize>,
     /// The name it goes by and the file that holds it, once it has been saved or if it was
@@ -27,8 +37,18 @@ pub struct Playlist {
 impl Playlist {
     /// A playlist of `tracks`, which was read from the file in `saved` if there is one.
     pub fn new(tracks: Vec<PathBuf>, saved: Option<Saved>) -> Self {
+        let mut dice = Dice::new();
+        let mut shuffled: Vec<usize> = (0..tracks.len()).collect();
+        // Fisher and Yates: from the last turn down, each takes one of the places not yet
+        // taken.
+        for turn in (1..shuffled.len()).rev() {
+            shuffled.swap(turn, dice.below(turn + 1));
+        }
         Self {
             tracks,
+            turns: turns_of(&shuffled),
+            shuffled,
+            dice,
             playing: None,
             saved,
             changed: false,
@@ -64,10 +84,19 @@ impl Playlist {
     }
 
     /// Put `files` at the end of the list. Returns the place of the first of them.
+    ///
+    /// In the shuffle each comes at a turn of its own among those after the file playing,
+    /// so that it is heard before the shuffle comes round again.
     pub fn add(&mut self, files: Vec<PathBuf>) -> usize {
         let first = self.tracks.len();
         self.changed |= !files.is_empty();
         self.tracks.extend(files);
+        let after = self.playing.map_or(0, |playing| self.turns[playing] + 1);
+        for place in first..self.tracks.len() {
+            let turn = after + self.dice.below(self.shuffled.len() - after + 1);
+            self.shuffled.insert(turn, place);
+        }
+        self.turns = turns_of(&self.shuffled);
         first
     }
 
@@ -84,6 +113,14 @@ impl Playlist {
             playing => playing,
         };
         self.changed = true;
+        // Its turn in the shuffle goes with it, and the others keep theirs.
+        self.shuffled.retain(|&place| place != index);
+        for place in &mut self.shuffled {
+            if *place > index {
+                *place -= 1;
+            }
+        }
+        self.turns = turns_of(&self.shuffled);
         Some(self.tracks.remove(index))
     }
 
@@ -97,6 +134,11 @@ impl Playlist {
             index.checked_sub(1).filter(|_| index < self.tracks.len())?
         };
         self.tracks.swap(index, to);
+        // Each of the two files keeps its turn in the shuffle at its new place.
+        let (moved, other) = (self.turns[index], self.turns[to]);
+        self.shuffled[moved] = to;
+        self.shuffled[other] = index;
+        self.turns.swap(index, to);
         self.changed = true;
         self.playing = match self.playing {
             Some(playing) if playing == index => Some(to),
@@ -114,6 +156,66 @@ impl Playlist {
     /// Note which file is playing. A place past the end of the list is taken as none.
     pub fn set_playing(&mut self, playing: Option<usize>) {
         self.playing = playing.filter(|&index| index < self.tracks.len());
+    }
+
+    /// When the file at `place` comes, counted from nought, in the order the files play in:
+    /// its place itself, or with them `shuffled` its turn in the shuffle.
+    pub fn turn(&self, place: usize, shuffled: bool) -> usize {
+        if shuffled { self.turns[place] } else { place }
+    }
+
+    /// The place of the file whose `turn` it is in the order the files play in, which is
+    /// the turn itself unless they are `shuffled`.
+    pub fn at_turn(&self, turn: usize, shuffled: bool) -> usize {
+        if shuffled { self.shuffled[turn] } else { turn }
+    }
+
+    /// Make the file at `place` the first of the shuffle, with the others after it as they
+    /// were shuffled, from there on and round. A shuffle begun from a file then goes through
+    /// all the others before it comes back to it.
+    pub fn shuffle_from(&mut self, place: usize) {
+        if let Some(&turn) = self.turns.get(place) {
+            self.shuffled.rotate_left(turn);
+            self.turns = turns_of(&self.shuffled);
+        }
+    }
+}
+
+/// The turn of each place in a shuffle, from the places in their turns.
+fn turns_of(shuffled: &[usize]) -> Vec<usize> {
+    let mut turns = vec![0; shuffled.len()];
+    for (turn, &place) in shuffled.iter().enumerate() {
+        turns[place] = turn;
+    }
+    turns
+}
+
+/// Numbers with no pattern to them, to shuffle with: SplitMix64, which any seed will do for.
+#[derive(Debug, Default)]
+struct Dice(u64);
+
+impl Dice {
+    /// Seeded from the time of day, so that each run shuffles differently. Under test it
+    /// shuffles the same way every time.
+    fn new() -> Self {
+        if cfg!(test) {
+            return Self(0x5EED_F00D);
+        }
+        let since = SystemTime::now().duration_since(UNIX_EPOCH);
+        Self(since.map_or(0, |since| since.as_nanos() as u64))
+    }
+
+    fn roll(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// A number from 0 up to but not including `bound`, which is above 0.
+    fn below(&mut self, bound: usize) -> usize {
+        ((u128::from(self.roll()) * bound as u128) >> 64) as usize
     }
 }
 
@@ -580,6 +682,149 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The names of the files in the order of the shuffle.
+    fn shuffled(playlist: &Playlist) -> Vec<String> {
+        (0..playlist.len())
+            .map(|turn| playlist.at_turn(turn, true))
+            .map(|place| playlist.tracks[place].file_stem().unwrap())
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Whether the shuffle has every place of the list once, and each place its turn.
+    fn is_a_shuffle(playlist: &Playlist) -> bool {
+        let mut seen = vec![false; playlist.len()];
+        playlist.shuffled.len() == playlist.len()
+            && playlist.turns.len() == playlist.len()
+            && playlist.shuffled.iter().enumerate().all(|(turn, &place)| {
+                place < playlist.len()
+                    && !std::mem::replace(&mut seen[place], true)
+                    && playlist.turns[place] == turn
+            })
+    }
+
+    #[test]
+    fn a_shuffle_has_every_file_once_and_is_not_the_playlist_s_own_order() {
+        for count in 0..30 {
+            assert!(is_a_shuffle(&list(count)), "{count} files");
+        }
+        // Twenty files in their own order would be one shuffle in some 2 * 10^18.
+        let playlist = list(20);
+        assert_ne!(playlist.shuffled, (0..20).collect::<Vec<_>>());
+        for place in 0..20 {
+            assert_eq!(playlist.at_turn(playlist.turn(place, true), true), place);
+            // Not shuffled, a turn is a place.
+            assert_eq!(playlist.turn(place, false), place);
+            assert_eq!(playlist.at_turn(place, false), place);
+        }
+    }
+
+    #[test]
+    fn the_dice_fall_evenly_and_never_off_the_board() {
+        let mut dice = Dice(42);
+        let mut counts = [0usize; 6];
+        for _ in 0..60_000 {
+            counts[dice.below(6)] += 1;
+        }
+        for count in counts {
+            assert!((9_000..11_000).contains(&count), "{counts:?}");
+        }
+        assert_eq!(dice.below(1), 0);
+        // Another seed, other numbers.
+        let (mut one, mut other) = (Dice(1), Dice(2));
+        assert!((0..4).all(|_| one.roll() != other.roll()));
+    }
+
+    #[test]
+    fn files_added_are_shuffled_in_after_the_one_playing() {
+        let mut playlist = list(10);
+        playlist.set_playing(Some(4));
+        let playing = playlist.turn(4, true);
+        let before = shuffled(&playlist);
+        let new = |count: usize| (0..count).map(|n| PathBuf::from(format!("/n/new{n}.mp3")));
+        playlist.add(new(5).collect());
+        assert!(is_a_shuffle(&playlist));
+        for place in 10..15 {
+            assert!(
+                playlist.turn(place, true) > playing,
+                "{place} comes too soon"
+            );
+        }
+        // The others keep their turns among themselves, the one playing its own.
+        let mut old = shuffled(&playlist);
+        old.retain(|name| !name.starts_with("new"));
+        assert_eq!(old, before);
+        assert_eq!(playlist.turn(4, true), playing);
+
+        // One at a time, each comes after the file playing, and it keeps its turn.
+        let mut playlist = list(1);
+        playlist.set_playing(Some(0));
+        for (count, one) in new(30).enumerate() {
+            playlist.add(vec![one]);
+            assert_eq!(playlist.turn(0, true), 0, "after {count}");
+        }
+        assert!(is_a_shuffle(&playlist));
+
+        // After the last of the shuffle, they can only come after it.
+        let mut playlist = list(4);
+        let last = playlist.at_turn(3, true);
+        playlist.set_playing(Some(last));
+        playlist.add(new(3).collect());
+        assert!(is_a_shuffle(&playlist));
+        assert_eq!(playlist.turn(last, true), 3);
+
+        // With nothing playing, they come anywhere, before the first file as well.
+        let mut playlist = list(1);
+        for one in new(30) {
+            playlist.add(vec![one]);
+        }
+        assert!(is_a_shuffle(&playlist));
+        assert_ne!(playlist.turn(0, true), 0);
+        assert_ne!(playlist.turn(0, true), 30, "and after the last one as well");
+    }
+
+    #[test]
+    fn a_file_removed_leaves_the_others_their_order_in_the_shuffle() {
+        let mut playlist = list(8);
+        let mut before = shuffled(&playlist);
+        playlist.remove(3);
+        assert!(is_a_shuffle(&playlist));
+        before.retain(|name| name != "3");
+        assert_eq!(shuffled(&playlist), before);
+        // Down to nothing, and past it.
+        while playlist.len() > 0 {
+            playlist.remove(playlist.len() / 2);
+            assert!(is_a_shuffle(&playlist));
+        }
+        assert_eq!(playlist.remove(0), None);
+    }
+
+    #[test]
+    fn a_file_moved_keeps_its_turn_in_the_shuffle() {
+        let mut playlist = list(6);
+        let before = shuffled(&playlist);
+        playlist.shift(2, true);
+        playlist.shift(5, false);
+        playlist.shift(0, false);
+        assert!(is_a_shuffle(&playlist));
+        assert_eq!(shuffled(&playlist), before);
+    }
+
+    #[test]
+    fn a_shuffle_begun_from_a_file_has_it_first_and_the_rest_round_from_there() {
+        let mut playlist = list(9);
+        let mut round = shuffled(&playlist);
+        let place = playlist.at_turn(5, true);
+        playlist.shuffle_from(place);
+        assert_eq!(playlist.at_turn(0, true), place);
+        assert!(is_a_shuffle(&playlist));
+        round.rotate_left(5);
+        assert_eq!(shuffled(&playlist), round);
+        // A place there is no file at changes nothing.
+        playlist.shuffle_from(9);
+        assert_eq!(shuffled(&playlist), round);
     }
 
     #[test]

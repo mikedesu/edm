@@ -39,7 +39,7 @@ use clock::Clock;
 use layout::Layout;
 use library::{Named, Saved};
 use media::{VideoInfo, VideoPipe};
-use music::Start;
+use music::{Looping, Start};
 use term::{Blitter, Caps, Key, Term};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -85,11 +85,14 @@ Options:
       --no-audio        Play without sound
       --no-mouse        Leave the mouse to the terminal while music plays
       --no-cover        Show no cover of the album behind the playlist
+      --shuffle         Play the files in the order of a shuffle
+      --loop <WHAT>     Play again what is over: all, the whole playlist, or one,
+                        the file playing
       --stats           Show the frame rate while playing
   -h, --help            Print this help
   -V, --version         Print the version
 
-Keys while a video plays: q quit, space pause, s show the frame rate
+Keys while a video plays: q quit, space pause, f show the frame rate
 Keys while music plays: ? lists them all, and they are these.
 ";
 
@@ -168,6 +171,10 @@ struct Options {
     mouse: bool,
     /// Whether the cover of the album lies behind the playlist while a file of it plays.
     cover: bool,
+    /// Whether the files play in the order of a shuffle from the start.
+    shuffle: bool,
+    /// What plays again once it is over, from the start.
+    looping: Looping,
     stats: bool,
 }
 
@@ -197,6 +204,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Asked> {
         audio: true,
         mouse: true,
         cover: true,
+        shuffle: false,
+        looping: Looping::Off,
         stats: false,
     };
 
@@ -261,6 +270,16 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Asked> {
             "--no-audio" => options.audio = false,
             "--no-mouse" => options.mouse = false,
             "--no-cover" => options.cover = false,
+            "--shuffle" => options.shuffle = true,
+            "--loop" => {
+                options.looping = match value()?.as_str() {
+                    "all" => Looping::All,
+                    "one" => Looping::One,
+                    other => {
+                        return Err(format!("--loop takes all or one, and not '{other}'").into());
+                    }
+                }
+            }
             "--stats" => options.stats = true,
             option if option.starts_with('-') => {
                 return Err(format!("unknown option '{option}'").into());
@@ -565,7 +584,7 @@ fn play_video(
                         clock.resume()
                     }
                 }
-                Key::Char('s' | 'S') => {
+                Key::Char('f' | 'F') => {
                     meter.visible = !meter.visible;
                     term.erase(); // the line may sit outside the picture, where no frame overwrites it
                     picture_up = false;
@@ -876,9 +895,30 @@ mod tests {
             audio: true,
             mouse: true,
             cover: true,
+            shuffle: false,
+            looping: Looping::Off,
             stats: false,
         };
         assert_eq!(options, defaults);
+    }
+
+    #[test]
+    fn loop_takes_all_or_one() {
+        let options = parse(&["--loop", "all", "a.mp3"])
+            .unwrap()
+            .expect("not help");
+        assert_eq!(options.looping, Looping::All);
+        let error = parse(&["--loop", "twice", "a.mp3"])
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "--loop takes all or one, and not 'twice'");
+        let error = parse(&["a.mp3", "--loop"]).unwrap_err().to_string();
+        assert_eq!(error, "--loop needs a value");
+        assert!(USAGE.contains("\n      --shuffle "));
+        assert!(USAGE.contains("\n      --loop <WHAT> "));
+        assert!(
+            usage().contains("\n  s             shuffle, and the playlist's own order again\n")
+        );
     }
 
     #[test]
@@ -897,6 +937,9 @@ mod tests {
             "--no-audio",
             "--no-mouse",
             "--no-cover",
+            "--shuffle",
+            "--loop",
+            "one",
             "--stats",
             "a.mp4",
         ];
@@ -909,6 +952,8 @@ mod tests {
         assert!(!options.audio);
         assert!(!options.mouse);
         assert!(!options.cover);
+        assert!(options.shuffle);
+        assert_eq!(options.looping, Looping::One);
         assert!(options.stats);
         assert_eq!(options.paths, [PathBuf::from("a.mp4")]);
     }

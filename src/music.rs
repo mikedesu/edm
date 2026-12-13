@@ -59,6 +59,11 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
             ("n  p", "next file, previous file"),
             ("← →", "seek back and forward"),
             ("-  +", "volume down, up"),
+            ("s", "shuffle, and the playlist's own order again"),
+            (
+                "l",
+                "loop the playlist, then the file playing, then neither",
+            ),
             ("tab", "show a visual, and the playlist again"),
             ("?", "list these keys"),
             ("q", "quit"),
@@ -98,7 +103,7 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
             ("a", "let the visual change by itself"),
             ("↑ ↓", "volume up, down"),
             ("i", "keep the bar with the title up"),
-            ("s", "show the frame rate"),
+            ("f", "show the frame rate"),
             ("esc", "back to the playlist"),
         ],
     ),
@@ -140,6 +145,8 @@ const LIST_KEYS: &[(&str, &str)] = &[
     ("q", "quit"),
     ("w", "save"),
     ("o", "open"),
+    ("s", "shuffle"),
+    ("l", "loop"),
 ];
 
 /// What the keys do while the list of keys is up.
@@ -539,6 +546,43 @@ struct Player {
     /// When the window of the terminal came to the front, until the next click has been
     /// looked at. A terminal that does not tell leaves this empty.
     front_since: Option<Instant>,
+    /// The files play in the order of the playlist's shuffle, and not in its own.
+    shuffle: bool,
+    /// What plays again once it is over.
+    looping: Looping,
+}
+
+/// What plays again once it is over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Looping {
+    /// Nothing: the playing stops at the end of the playlist.
+    #[default]
+    Off,
+    /// The whole playlist: after the last file comes the first again.
+    All,
+    /// The file playing, over and over. `n` and `p` still go on to the others.
+    One,
+}
+
+impl Looping {
+    /// What the key that loops goes on to from this: the whole playlist, then the file
+    /// playing, then nothing again.
+    fn after(self) -> Self {
+        match self {
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
+        }
+    }
+
+    /// What the bar says of it, if anything.
+    fn shown(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::All => Some("loop all"),
+            Self::One => Some("loop one"),
+        }
+    }
 }
 
 /// The place in the file held by the mouse: the left button went down on the line of the
@@ -636,6 +680,8 @@ impl Player {
             grab: None,
             scrub: None,
             front_since: None,
+            shuffle: false,
+            looping: Looping::Off,
         }
     }
 
@@ -777,7 +823,7 @@ impl Player {
         let first = self.list.add(files);
         self.scroll.cursor = first;
         if self.deck.loaded.is_none() {
-            self.start_from(first as isize, 1, 0.0);
+            self.begin(first, 0.0);
         }
         self.changed = true;
     }
@@ -1056,7 +1102,7 @@ impl Player {
             self.sift_in_place();
         }
         if first && self.deck.loaded.is_none() {
-            self.start_from(at as isize, 1, 0.0);
+            self.begin(at, 0.0);
         }
         self.changed = true;
     }
@@ -1238,7 +1284,9 @@ impl Player {
         self.filter.clear();
         self.shown = None;
         self.scroll = Scroll::default();
-        self.start_from(0, 1, 0.0);
+        if let Some(first) = self.first() {
+            self.begin(first, 0.0);
+        }
         self.changed = true;
     }
 
@@ -1259,6 +1307,12 @@ impl Player {
             return;
         };
         let was_playing = self.list.playing() == Some(track);
+        // What comes after it in the order the files play in, while it is there to count
+        // from. A looped file is no longer there to loop.
+        let after = match was_playing {
+            true => self.onward(track, 1).next(),
+            false => None,
+        };
         let Some(path) = self.list.remove(track) else {
             return;
         };
@@ -1266,7 +1320,8 @@ impl Player {
         // where the next file has come to be.
         self.sift();
         self.scroll.cursor = row.min(self.rows().saturating_sub(1));
-        if was_playing && !self.start_from(track as isize, 1, 0.0) {
+        let after = after.map(|place| if place > track { place - 1 } else { place });
+        if was_playing && !after.is_some_and(|place| self.start_at(place, 0.0)) {
             self.stop();
         }
         self.say(format!("removed {}", self.tags.title(&path)));
@@ -1366,15 +1421,44 @@ impl Player {
     }
 
     /// The place in the playlist of the file that comes after the one playing: the next
-    /// one that shows. It is the one that starts when this one is over, if it will play.
+    /// one that shows, in the order the files play in, or the one playing itself where that
+    /// is looped. It is the one that starts when this one is over, if it will play.
     fn coming(&self) -> Option<usize> {
-        let after = self.list.playing()? + 1;
-        match &self.shown {
-            Some(shown) => shown
-                .get(shown.partition_point(|&place| place < after))
-                .copied(),
-            None => (after < self.list.len()).then_some(after),
+        let playing = self.list.playing()?;
+        if self.looping == Looping::One {
+            return Some(playing);
         }
+        self.onward(playing, 1).next()
+    }
+
+    /// The places of the files after the one at `place` in the order the files play in, the
+    /// playlist's own or its shuffle, `step` at a time: 1 goes on, -1 goes back. Only those
+    /// that show are there. With the whole playlist looped they go round, each of the
+    /// others once; else they end at the end of the order.
+    fn onward(&self, place: usize, step: isize) -> impl Iterator<Item = usize> + '_ {
+        let len = match place < self.list.len() {
+            true => self.list.len() as isize,
+            false => 0,
+        };
+        let round = self.looping == Looping::All;
+        let from = match len {
+            0 => 0,
+            _ => self.list.turn(place, self.shuffle) as isize,
+        };
+        (1..len)
+            .map(move |far| from + far * step)
+            .map_while(move |turn| match round {
+                true => Some(turn.rem_euclid(len)),
+                false => (0..len).contains(&turn).then_some(turn),
+            })
+            .map(move |turn| self.list.at_turn(turn as usize, self.shuffle))
+            .filter(move |&place| self.row_of(place).is_some())
+    }
+
+    /// The place of the file that comes first in the order the files play in, if there is
+    /// any file.
+    fn first(&self) -> Option<usize> {
+        (self.list.len() > 0).then(|| self.list.at_turn(0, self.shuffle))
     }
 
     /// See to it that the file which comes next follows the one playing with no gap. Near
@@ -1424,19 +1508,67 @@ impl Player {
         }
     }
 
-    /// Start the nearest file that will play, trying `from` first and going on `step` files
-    /// at a time. Only `from` itself starts at `at` seconds. Returns `false` when no file that
-    /// way will play. With a filter on, only the files that show are played.
-    fn start_from(&mut self, from: isize, step: isize, mut at: f64) -> bool {
-        let mut index = from;
-        while (0..self.list.len() as isize).contains(&index) {
-            if self.row_of(index as usize).is_some() && self.start(index as usize, at) {
-                return true;
-            }
-            index += step;
-            at = 0.0;
+    /// Start the file at `place` at `at` seconds, or if it will not play, the nearest after
+    /// it that will, in the order the files play in, from their starts. Returns `false` when
+    /// none will. With a filter on, only the files that show are played.
+    fn start_at(&mut self, place: usize, at: f64) -> bool {
+        if self.row_of(place).is_some() && self.start(place, at) {
+            return true;
         }
-        false
+        self.start_after(place, 1)
+    }
+
+    /// Start the nearest file after the one at `place` that will play, in the order the
+    /// files play in, going `step` files at a time: 1 on, -1 back. Returns `false` when no
+    /// file that way will play.
+    fn start_after(&mut self, place: usize, step: isize) -> bool {
+        let places: Vec<usize> = self.onward(place, step).collect();
+        places.into_iter().any(|place| self.start(place, 0.0))
+    }
+
+    /// Start the file at `place` at `at` seconds, by hand: the nearest that will play, as
+    /// `start_at` has it. A shuffle begins from it, so that every other file follows it
+    /// before the shuffle comes round again.
+    fn begin(&mut self, place: usize, at: f64) -> bool {
+        if self.shuffle {
+            self.list.shuffle_from(place);
+        }
+        self.start_at(place, at)
+    }
+
+    /// Shuffle the order the files play in, or put the playlist's own order back. Turned
+    /// on while a file plays, the shuffle begins from that file. Whatever was lined up to
+    /// follow it is let go of for what follows it now, before the join.
+    fn toggle_shuffle(&mut self) {
+        self.shuffle = !self.shuffle;
+        if self.shuffle
+            && let Some(playing) = self.list.playing()
+        {
+            self.list.shuffle_from(playing);
+        }
+        self.say(format!(
+            "shuffle {}",
+            if self.shuffle { "on" } else { "off" }
+        ));
+    }
+
+    /// Loop the whole playlist, then the file playing, then nothing again.
+    fn change_looping(&mut self) {
+        self.looping = self.looping.after();
+        self.say(self.looping.shown().unwrap_or("loop off").into());
+    }
+
+    /// What the bar says after the time: the shuffle and the loop, where they are on, and
+    /// the volume.
+    fn details(&self) -> String {
+        let mut details = String::new();
+        if self.shuffle {
+            details += "shuffle   ";
+        }
+        if let Some(looping) = self.looping.shown() {
+            details += &format!("{looping}   ");
+        }
+        details + &format!("vol {}", self.deck.volume)
     }
 
     /// Say that the file at `path` would not play and why, and keep it for the report.
@@ -1474,6 +1606,10 @@ impl Player {
             let path = path.to_path_buf();
             self.tags.forget(&path);
         }
+        // Picked by hand: a shuffle begins from it.
+        if self.shuffle {
+            self.list.shuffle_from(index);
+        }
         if self.start(index, 0.0) {
             self.deck.set_paused(false);
         }
@@ -1485,14 +1621,15 @@ impl Player {
         if self.deck.loaded.is_some() {
             self.deck.set_paused(!self.deck.paused);
         } else if let Some(track) = self.under_cursor() {
-            self.start_from(track as isize, 1, 0.0);
+            self.begin(track, 0.0);
         }
     }
 
-    /// Go to the next file that will play. Returns `false` when there is none.
+    /// Go to the next file that will play, in the order the files play in. Returns `false`
+    /// when there is none. A file that is looped is left for the next all the same.
     fn next(&mut self) -> bool {
         match self.list.playing() {
-            Some(playing) => self.start_from(playing as isize + 1, 1, 0.0),
+            Some(playing) => self.start_after(playing, 1),
             None => false,
         }
     }
@@ -1502,15 +1639,22 @@ impl Player {
         let Some(playing) = self.list.playing() else {
             return;
         };
-        if self.deck.position() < RESTART_AFTER && self.start_from(playing as isize - 1, -1, 0.0) {
+        if self.deck.position() < RESTART_AFTER && self.start_after(playing, -1) {
             return;
         }
         self.deck.seek_by(f64::NEG_INFINITY);
     }
 
-    /// The file that was playing is over: go on to the next, and stop if there is none.
+    /// The file that was playing is over: play it again where it is looped, else go on to
+    /// the next, and stop if there is none. A looped file plays again even where a filter
+    /// has come to hide it, as it does when it follows itself with no gap.
     fn go_on(&mut self) {
-        if self.next() {
+        let again = self.looping == Looping::One
+            && self
+                .list
+                .playing()
+                .is_some_and(|playing| self.start(playing, 0.0));
+        if again || self.next() {
             return;
         }
         // The list has been played through. A cursor that came along with the playing goes
@@ -2238,7 +2382,7 @@ fn draw_playlist(
     };
     views::draw_note(term, &frame, &note);
     if frame.bar {
-        let details = format!("vol {}", player.deck.volume);
+        let details = player.details();
         views::draw_bar(term, bar, &player.deck.bar(&details));
     } else {
         term.hide_panel(bar);
@@ -2284,7 +2428,7 @@ fn draw_browser(term: &mut Term, bar: PanelId, player: &mut Player) {
     debug_assert!(std::ptr::eq(BROWSER_KEYS, player.keys_for()));
     views::draw_note(term, &frame, &note);
     if frame.bar {
-        let details = format!("vol {}", player.deck.volume);
+        let details = player.details();
         views::draw_bar(term, bar, &player.deck.bar(&details));
     } else {
         term.hide_panel(bar);
@@ -2331,7 +2475,7 @@ fn draw_picker(term: &mut Term, bar: PanelId, player: &mut Player) {
     debug_assert!(std::ptr::eq(PICKER_KEYS, player.keys_for()));
     views::draw_note(term, &frame, &note);
     if frame.bar {
-        let details = format!("vol {}", player.deck.volume);
+        let details = player.details();
         views::draw_bar(term, bar, &player.deck.bar(&details));
     } else {
         term.hide_panel(bar);
@@ -2384,7 +2528,7 @@ fn draw_help(term: &mut Term, bar: PanelId, player: &mut Player) {
     views::draw_help(term, &frame, &columns, top);
     views::draw_note(term, &frame, &Note::Keys(player.keys_for()));
     if frame.bar {
-        let details = format!("vol {}", player.deck.volume);
+        let details = player.details();
         views::draw_bar(term, bar, &player.deck.bar(&details));
     } else {
         term.hide_panel(bar);
@@ -2394,7 +2538,7 @@ fn draw_help(term: &mut Term, bar: PanelId, player: &mut Player) {
 /// What comes after the time in the bar while a visual shows: the volume, the visual, and
 /// the place in the playlist of the file that is playing.
 fn visual_details(player: &Player, visual: &str) -> String {
-    let mut details = format!("vol {}   {visual}", player.deck.volume);
+    let mut details = format!("{}   {visual}", player.details());
     if let Some(playing) = player.list.playing()
         && player.list.len() > 1
     {
@@ -2767,7 +2911,11 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
     // The playlist is what the player shows. A visual shows from the start only when the
     // command line asked for one.
     player.visual = options.effect.is_some() || options.auto.is_some();
-    player.start_from(0, 1, options.start);
+    player.shuffle = options.shuffle;
+    player.looping = options.looping;
+    if let Some(first) = player.first() {
+        player.begin(first, options.start);
+    }
     // What went wrong with finding the files is worth more than a file that was skipped.
     if !start.said.is_empty() {
         player.say(start.said.join("; "));
@@ -2860,6 +3008,8 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
             match (key, player.at()) {
                 // Keys that mean the same whatever is showing.
                 (Key::Char('q' | 'Q'), _) => break 'play,
+                (Key::Char('s' | 'S'), _) => player.toggle_shuffle(),
+                (Key::Char('l' | 'L'), _) => player.change_looping(),
                 (Key::Char(' '), _) => player.toggle(),
                 (Key::Char('n' | 'N'), _) => {
                     player.next();
@@ -2888,7 +3038,7 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
                 (Key::Up, At::Visual) => player.deck.change_volume(true),
                 (Key::Down, At::Visual) => player.deck.change_volume(false),
                 (Key::Char('i' | 'I'), At::Visual) => bar_pinned = !bar_pinned,
-                (Key::Char('s' | 'S'), At::Visual) => show_pace = !show_pace,
+                (Key::Char('f' | 'F'), At::Visual) => show_pace = !show_pace,
 
                 (Key::Up | Key::Char('k'), At::List) => player.step_cursor(false),
                 (Key::Down | Key::Char('j'), At::List) => player.step_cursor(true),
@@ -3154,7 +3304,7 @@ mod tests {
     #[test]
     fn the_first_file_that_will_play_is_the_one_that_starts() {
         let mut player = player(&["bad1", "bad2", "c", "d"]);
-        assert!(player.start_from(0, 1, 0.0));
+        assert!(player.start_at(0, 0.0));
         assert_eq!(player.list.playing(), Some(2));
         assert_eq!(loaded(&player), Some("C"));
         assert_eq!(player.scroll.cursor, 2, "the cursor is not on what plays");
@@ -3174,7 +3324,7 @@ mod tests {
     #[test]
     fn an_empty_playlist_plays_nothing_whatever_is_pressed() {
         let mut player = player(&[]);
-        assert!(!player.start_from(0, 1, 0.0));
+        assert!(!player.start_at(0, 0.0));
         player.toggle();
         player.play(0);
         player.previous();
@@ -3226,7 +3376,7 @@ mod tests {
     #[test]
     fn the_cursor_goes_along_with_what_plays_only_while_it_is_on_it() {
         let mut player = player(&["a", "b", "c", "d", "e"]);
-        player.start_from(0, 1, 0.0);
+        player.start_at(0, 0.0);
         assert!(player.next());
         assert_eq!((player.list.playing(), player.scroll.cursor), (Some(1), 1));
         // Once the cursor has been moved off the file that plays, it stays where it was put.
@@ -3242,7 +3392,7 @@ mod tests {
     #[test]
     fn next_passes_over_what_will_not_play_and_stays_put_at_the_end() {
         let mut player = player(&["a", "bad", "c", "bad too"]);
-        player.start_from(0, 1, 0.0);
+        player.start_at(0, 0.0);
         assert!(player.next());
         assert_eq!(loaded(&player), Some("C"));
         assert!(!player.next(), "there is nothing after it that plays");
@@ -3315,7 +3465,7 @@ mod tests {
     #[test]
     fn a_file_that_turns_out_to_have_no_sound_is_remembered_as_bad() {
         let mut player = player(&["a", "b"]);
-        player.start_from(0, 1, 0.0);
+        player.start_at(0, 0.0);
         player.give_up_on_playing();
         assert_eq!(loaded(&player), Some("B"));
         let reason = "ffmpeg found no sound to decode";
@@ -4189,6 +4339,264 @@ mod tests {
         assert_eq!(player.heard.len(), 3);
     }
 
+    /// The title of the file at `place`, as the made-up tags have it.
+    fn title_of(player: &Player, place: usize) -> String {
+        tags::stem(player.list.get(place).unwrap()).to_uppercase()
+    }
+
+    /// The places of the files in the turns of the shuffle.
+    fn turns(player: &Player) -> Vec<usize> {
+        let order = (0..player.list.len()).map(|turn| player.list.at_turn(turn, true));
+        order.collect()
+    }
+
+    /// Play on with `n` from the file playing until there is no next, and return the
+    /// places that played, the first one with them.
+    fn played_through(player: &mut Player) -> Vec<usize> {
+        let mut played = Vec::from_iter(player.list.playing());
+        while player.next() {
+            played.push(player.list.playing().unwrap());
+        }
+        played
+    }
+
+    #[test]
+    fn turning_the_shuffle_on_and_off_lines_up_what_follows_now() {
+        let mut player = near_the_end(&["a", "b", "c", "d", "e", "f", "g", "h"]);
+        player.follow();
+        assert_eq!(lined_up(&player), Some("B"));
+        player.toggle_shuffle();
+        assert_eq!(news(&player), Some("shuffle on"));
+        // The shuffle begins from the file playing.
+        assert_eq!(player.list.at_turn(0, true), 0);
+        let next = title_of(&player, player.list.at_turn(1, true));
+        assert_ne!(next, "B", "the shuffle would have changed nothing here");
+        // What was lined up is let go of, and what follows now is lined up in its place.
+        player.follow();
+        assert_eq!(lined_up(&player), None);
+        player.follow();
+        assert_eq!(lined_up(&player), Some(next.as_str()));
+        // Off again, and it is the next in the playlist once more.
+        player.toggle_shuffle();
+        assert_eq!(news(&player), Some("shuffle off"));
+        player.follow();
+        player.follow();
+        assert_eq!(lined_up(&player), Some("B"));
+        // On again: the same shuffle, from the same file.
+        player.toggle_shuffle();
+        player.follow();
+        player.follow();
+        assert_eq!(lined_up(&player), Some(next.as_str()));
+        // And the sound goes over to it with nothing between.
+        player.deck.audio.hand_over(100.0);
+        player.deck.clock.seek(100.0);
+        player.follow();
+        assert_eq!(loaded(&player), Some(next.as_str()));
+        assert_eq!(player.list.playing(), Some(player.list.at_turn(1, true)));
+    }
+
+    #[test]
+    fn a_shuffle_plays_every_file_once_from_the_one_picked_and_back() {
+        let mut player = player(&["a", "b", "c", "d", "e", "f"]);
+        read_tags(&mut player);
+        player.toggle_shuffle();
+        player.play(3);
+        let played = played_through(&mut player);
+        assert_eq!(played, turns(&player));
+        assert_eq!(played[0], 3);
+        assert_ne!(played, [3, 4, 5, 0, 1, 2], "not shuffled");
+        // Back from near the start of each, the same way back.
+        for &place in played.iter().rev().skip(1) {
+            player.previous();
+            assert_eq!(player.list.playing(), Some(place));
+        }
+        // The first of the shuffle has none before it: it starts again.
+        player.previous();
+        assert_eq!(player.list.playing(), Some(3));
+        // Picked by hand, another file begins the shuffle in its turn.
+        player.play(0);
+        assert_eq!(played_through(&mut player).len(), 6);
+    }
+
+    #[test]
+    fn a_looped_playlist_goes_round_and_back_round() {
+        let mut player = player(&["a", "b", "bad", "c"]);
+        read_tags(&mut player);
+        player.change_looping();
+        assert_eq!(player.looping, Looping::All);
+        assert_eq!(news(&player), Some("loop all"));
+        player.play(3);
+        assert!(player.next(), "on round to the first");
+        assert_eq!(player.list.playing(), Some(0));
+        player.previous();
+        assert_eq!(player.list.playing(), Some(3), "back round to the last");
+        player.previous();
+        assert_eq!(player.list.playing(), Some(1), "past what will not play");
+        // The end of the last file goes on to the first as well.
+        player.play(3);
+        player.go_on();
+        assert_eq!(player.list.playing(), Some(0));
+        // Shuffled, it goes round the shuffle.
+        player.toggle_shuffle();
+        let order = turns(&player);
+        for &place in order.iter().skip(1).chain(&order[..1]) {
+            if place == 2 {
+                continue;
+            }
+            assert!(player.next());
+            assert_eq!(player.list.playing(), Some(place));
+        }
+        // With nothing that will play, round once and no more.
+        let mut bad = self::player(&["bad1", "bad2"]);
+        bad.change_looping();
+        assert!(!bad.start_at(0, 0.0));
+        assert_eq!(bad.skipped, 2);
+    }
+
+    #[test]
+    fn a_looped_file_plays_again_and_n_still_goes_on() {
+        let mut player = near_the_end(&["a", "b", "c"]);
+        player.change_looping();
+        player.change_looping();
+        assert_eq!(player.looping, Looping::One);
+        assert_eq!(news(&player), Some("loop one"));
+        // It follows itself with no gap.
+        player.follow();
+        assert_eq!(lined_up(&player), Some("A"));
+        player.deck.audio.hand_over(100.0);
+        player.deck.clock.seek(100.0);
+        player.follow();
+        assert_eq!(loaded(&player), Some("A"));
+        assert_eq!(player.list.playing(), Some(0));
+        // Over without a join, it starts again as well.
+        player.go_on();
+        assert_eq!(player.list.playing(), Some(0));
+        // n and p go on to others all the same.
+        assert!(player.next());
+        assert_eq!(player.list.playing(), Some(1));
+        player.previous();
+        assert_eq!(player.list.playing(), Some(0));
+        // The key goes round to nothing again.
+        player.change_looping();
+        assert_eq!(player.looping, Looping::Off);
+        assert_eq!(news(&player), Some("loop off"));
+    }
+
+    #[test]
+    fn the_file_playing_removed_in_a_shuffle_gives_way_to_the_next_in_it() {
+        let mut player = player(&["a", "b", "c", "d", "e"]);
+        read_tags(&mut player);
+        player.toggle_shuffle();
+        player.play(2);
+        let next = title_of(&player, player.list.at_turn(1, true));
+        assert_eq!(player.scroll.cursor, 2);
+        player.remove_under_cursor();
+        assert_eq!(loaded(&player), Some(next.as_str()));
+        // A file looped gives way the same.
+        player.looping = Looping::One;
+        let playing = player.list.playing().unwrap();
+        let next = title_of(&player, player.list.at_turn(1, true));
+        player.scroll.cursor = playing;
+        player.remove_under_cursor();
+        assert_eq!(loaded(&player), Some(next.as_str()));
+        // The last one gone, nothing plays.
+        let mut alone = self::player(&["a"]);
+        read_tags(&mut alone);
+        alone.toggle_shuffle();
+        alone.play(0);
+        alone.remove_under_cursor();
+        assert_eq!(loaded(&alone), None);
+    }
+
+    #[test]
+    fn a_shuffle_plays_only_the_files_that_pass_the_filter() {
+        let mut player = player(&["a1", "b", "a2", "c", "a3"]);
+        read_tags(&mut player);
+        type_filter(&mut player, "a");
+        player.toggle_shuffle();
+        player.play(0);
+        let mut played = played_through(&mut player);
+        played.sort_unstable();
+        assert_eq!(played, [0, 2, 4]);
+    }
+
+    #[test]
+    fn the_bar_says_what_is_shuffled_and_looped() {
+        let mut player = player(&["a"]);
+        assert_eq!(player.details(), "vol 100");
+        player.toggle_shuffle();
+        assert_eq!(player.details(), "shuffle   vol 100");
+        player.change_looping();
+        assert_eq!(player.details(), "shuffle   loop all   vol 100");
+        player.change_looping();
+        player.toggle_shuffle();
+        assert_eq!(player.details(), "loop one   vol 100");
+    }
+
+    #[test]
+    fn s_and_l_typed_into_the_filter_are_letters_of_it() {
+        let mut player = player(&["a"]);
+        type_filter(&mut player, "sl");
+        assert_eq!(player.filter, "sl");
+        assert!(!player.shuffle);
+        assert_eq!(player.looping, Looping::Off);
+    }
+
+    #[test]
+    fn a_file_the_filter_hides_is_passed_over_for_the_next_that_shows() {
+        let mut player = player(&["a1", "b", "a2", "c"]);
+        read_tags(&mut player);
+        type_filter(&mut player, "a");
+        assert!(player.start_at(1, 0.0));
+        assert_eq!(player.list.playing(), Some(2));
+        // Shuffled, the next that shows in the shuffle.
+        player.shuffle = true;
+        player.list.shuffle_from(3);
+        let next = turns(&player).into_iter().find(|&place| place % 2 == 0);
+        assert!(player.start_at(3, 0.0));
+        assert_eq!(player.list.playing(), next);
+    }
+
+    #[test]
+    fn a_looped_file_the_filter_hides_plays_again_all_the_same() {
+        let mut player = near_the_end(&["a", "b", "c"]);
+        player.looping = Looping::One;
+        type_filter(&mut player, "b");
+        // With no gap, it follows itself.
+        player.follow();
+        assert_eq!(lined_up(&player), Some("A"));
+        // Over without a join, it starts again.
+        player.go_on();
+        assert_eq!(player.list.playing(), Some(0));
+        assert_eq!(loaded(&player), Some("A"));
+    }
+
+    #[test]
+    fn the_space_bar_begins_a_shuffle_from_the_file_under_the_cursor() {
+        let mut player = player(&["a", "b", "c", "d", "e", "f"]);
+        read_tags(&mut player);
+        player.toggle_shuffle();
+        player.scroll.cursor = 4;
+        player.toggle();
+        assert_eq!(player.list.playing(), Some(4));
+        assert_eq!(player.list.at_turn(0, true), 4);
+        assert_eq!(played_through(&mut player).len(), 6);
+        // From a place there is no file at, nothing starts, shuffled or not.
+        assert!(!player.start_at(6, 0.0));
+        player.shuffle = false;
+        assert!(!player.start_at(6, 0.0));
+    }
+
+    #[test]
+    fn the_first_file_is_the_first_of_the_shuffle_where_there_is_one() {
+        let mut player = player(&["a", "b", "c", "d"]);
+        assert_eq!(player.first(), Some(0));
+        player.shuffle = true;
+        assert_eq!(player.first(), Some(player.list.at_turn(0, true)));
+        assert_eq!(player.first(), Some(turns(&player)[0]));
+        assert_eq!(self::player(&[]).first(), None);
+    }
+
     #[test]
     fn a_pause_holds_through_the_change_of_file() {
         let mut player = near_the_end(&["a", "b"]);
@@ -4943,7 +5351,19 @@ mod tests {
         assert_eq!(wide(77), Some(Key::Char('q')));
         assert_eq!(wide(86), Some(Key::Char('w')));
         assert_eq!(wide(95), Some(Key::Char('o')));
-        assert_eq!(wide(110), None);
+        assert_eq!(wide(104), Some(Key::Char('s')));
+        assert_eq!(wide(112), Some(Key::Char('s')));
+        // "l loop" would end past the 120th column.
+        assert_eq!(wide(117), None);
+        let wider = Mouse {
+            did: left,
+            x: 117,
+            y: 12,
+        };
+        assert_eq!(
+            player.mouse(wider, (140, SIZE.1), true),
+            Some(Key::Char('l'))
+        );
         // Letting go there, and the right button, come to nothing.
         assert_eq!(mouse(&mut player, MouseDid::Up(Button::Left), 2, 12), None);
         assert_eq!(
@@ -5379,7 +5799,7 @@ mod tests {
     fn music_added_while_a_file_plays_goes_to_the_end_and_waits_its_turn() {
         let scratch = Scratch::new();
         let mut player = player_at_home(&scratch, &["a", "b"]);
-        player.start_from(0, 1, 0.0);
+        player.start_at(0, 0.0);
         // Enter plays in a playlist that has files, so another key brings up the folders.
         player.enter();
         assert_eq!(player.at(), At::List);
@@ -5472,7 +5892,7 @@ mod tests {
     #[test]
     fn a_file_that_is_removed_leaves_the_cursor_on_the_one_that_came_after() {
         let mut player = player(&["a", "b", "c", "d"]);
-        player.start_from(0, 1, 0.0);
+        player.start_at(0, 0.0);
         player.move_cursor(2);
         player.remove_under_cursor();
         assert_eq!(names(&player), ["a", "b", "d"]);
@@ -5783,7 +6203,7 @@ mod tests {
     #[test]
     fn with_a_filter_on_only_what_shows_is_played() {
         let mut player = player(&["a1", "b", "a2", "c", "a3", "d"]);
-        player.start_from(1, 1, 0.0);
+        player.start_at(1, 0.0);
         type_filter(&mut player, "a");
         player.filter_key(Key::Enter);
         // From `b`, which does not show, the next is the first after it that does.
@@ -6182,7 +6602,7 @@ mod tests {
         let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
         names.push("good");
         let mut player = player(&names);
-        assert!(player.start_from(0, 1, 0.0));
+        assert!(player.start_at(0, 0.0));
         assert_eq!(loaded(&player), Some("GOOD"));
         assert_eq!(player.skipped, 40);
         assert_eq!(player.notes.len(), SKIPS_NAMED);
@@ -6192,7 +6612,7 @@ mod tests {
     fn the_heading_adds_up_the_lengths_once_every_one_is_known() {
         let mut player = player(&["a", "bad", "c"]);
         assert_eq!(player.summary(), "3 files");
-        player.start_from(0, 1, 0.0);
+        player.start_at(0, 0.0);
         assert_eq!(player.summary(), "3 files", "one length is not known yet");
         player.next();
         player.next();
@@ -6206,7 +6626,7 @@ mod tests {
         let mut player = player(&["a", "b"]);
         assert!(player.take_changed(), "nothing has been drawn yet");
         assert!(!player.take_changed());
-        player.start_from(0, 1, 0.0);
+        player.start_at(0, 0.0);
         assert!(player.take_changed());
         assert!(!player.take_changed());
         player.say("something happened".into());
@@ -6465,7 +6885,7 @@ mod review_fuzz {
                     player.tags.get_now(&path);
                 }
             }
-            player.start_from(0, 1, 0.0);
+            player.start_at(0, 0.0);
             Self {
                 player,
                 rng,

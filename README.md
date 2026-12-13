@@ -17,7 +17,7 @@ from nothing on seven systems: see [where it has been tried](#where-it-has-been-
   and start to play. A folder stands for the music in it and in the folders in it, and an
   `.m3u8` or `.m3u` file for the files it names. More music is added from a browser of
   folders. Files are moved, removed and filtered, and a playlist is saved and opened
-  again.
+  again. It plays in its own order or shuffled, and loops the whole of it or one file.
 - **From YouTube**, by the address of a video or of a playlist, on the command line or
   typed into the player. The sound of the video is played like any file of the playlist,
   with its title, its length, a place in it to go to, and its picture behind the list.
@@ -175,6 +175,7 @@ edm 'https://www.youtube.com/playlist?list=...'      # a playlist of YouTube
 edm -e plasma an-album      # open on a visual in place of the playlist
 edm --auto 30 an-album      # a visual, and another one every 30 seconds
 edm --no-cover an-album     # the playlist with no cover behind it
+edm --shuffle --loop all ~/Music    # shuffled, and round again at the end
 edm film.mkv                # a video
 ```
 
@@ -185,6 +186,8 @@ edm film.mkv                # a video
 | --- | --- |
 | `space` | start and stop the sound |
 | `n` `p` | next file, previous file |
+| `s` | shuffle, and the playlist's own order again |
+| `l` | loop the playlist, then the file playing, then neither |
 | `←` `→` | back and forward five seconds |
 | `-` `+` | volume down and up |
 | `enter` | play the file under the cursor |
@@ -201,7 +204,7 @@ edm film.mkv                # a video
 A playlist is not kept unless it is saved. Saved ones are `.m3u8` files in
 `~/.local/share/edm/playlists`, or under `$XDG_DATA_HOME` where that is set.
 
-While a video plays there are three keys: `q` quits, `space` stops and starts it, and `s`
+While a video plays there are three keys: `q` quits, `space` stops and starts it, and `f`
 shows the frame rate.
 
 ### From YouTube
@@ -383,8 +386,6 @@ six or eight dots to a cell.
 
 What edm is to do, and does not do yet:
 
-- Shuffle, and repeat. For now it plays the playlist in order and stays open at the end
-  of it.
 - Taking back a removal, or anything else.
 - Seeking in a video, and videos in a playlist. For now a video plays alone, and
   `--start` says where it begins.
@@ -421,7 +422,7 @@ YouTube, `yt-dlp` names a stream, and that same `ffmpeg` reads it from the net.
 | `src/canvas.rs` | the picture a visual draws on, and its colours |
 | `src/layout.rs` | where a picture goes on the grid of cells |
 | `src/term.rs` | the terminal: cells, glyphs, keys, mouse |
-| `src/playlist.rs` | the files to play and their order |
+| `src/playlist.rs` | the files to play, their order and their shuffle |
 | `src/library.rs` | music as it lies on disk: folders, playlists, where things are kept, and what a thing named stands for |
 | `src/browser.rs` | the way through the folders to pick music from |
 | `src/tags.rs` | titles and lengths, read in the background |
