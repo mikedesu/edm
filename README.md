@@ -17,7 +17,9 @@ from nothing on seven systems: see [where it has been tried](#where-it-has-been-
   and start to play. A folder stands for the music in it and in the folders in it, and an
   `.m3u8` or `.m3u` file for the files it names. More music is added from a browser of
   folders. Files are moved, removed and filtered, and a playlist is saved and opened
-  again. It plays in its own order or shuffled, and loops the whole of it or one file.
+  again. What was added, removed, moved or opened is [taken back](#taking-back) with a key,
+  and made again. It plays in its own order or shuffled, and loops the whole of it or one
+  file.
 - **From YouTube**, by the address of a video or of a playlist, on the command line or
   typed into the player. The sound of the video is played like any file of the playlist,
   with its title, its length, a place in it to go to, and its picture behind the list.
@@ -195,6 +197,7 @@ edm film.mkv                # a video
 | `u` | add a video or a playlist of YouTube by its address |
 | `d` | remove the file under the cursor |
 | `J` `K` | move it down, up |
+| `z` `Z` | take back the last change to the playlist, make it again |
 | `/` | show only the files with what is typed in title or path |
 | `w` `o` | save the playlist under a name, open a saved one |
 | `tab` | show a visual, and the playlist again |
@@ -206,6 +209,29 @@ A playlist is not kept unless it is saved. Saved ones are `.m3u8` files in
 
 While a video plays there are three keys: `q` quits, `space` stops and starts it, and `f`
 shows the frame rate.
+
+### Taking back
+
+`z` takes back the last change to the playlist, and `Z` makes again what was taken back:
+an undo and a redo. What was taken back can be made again until another change is made.
+A thousand changes are kept, as many as vim keeps.
+
+- A change is a file removed, a file moved, music added, or a saved playlist opened in
+  place of this one. A file carried along with `J`, `K` or the mouse is one change,
+  however far it went, and all that came in by one `a` or one `u` is one change.
+- What plays plays on. Where what is taken back or made again takes out the file that
+  plays, the next one plays in its place, as with `d`, and with none to come the sound
+  stops.
+- The playlist that was there before one was opened comes back as it was: the file that
+  played in it plays on from the place it had got to, with the cursor where it was.
+  Opened again with `Z`, the other comes back the same way.
+- A playlist of YouTube that is still coming in when it is taken back stops coming in.
+  Made again, it is read on from where it had got to.
+- A file put back is in its old place, and in its old turn in the shuffle.
+- A saved playlist that says `(changed)` beside its name says it no longer when what was
+  done to it since it was saved is taken back.
+- The filter, the shuffle, the loop and the volume are no changes to the playlist. Their
+  own keys put them back.
 
 ### From YouTube
 
@@ -386,7 +412,6 @@ six or eight dots to a cell.
 
 What edm is to do, and does not do yet:
 
-- Taking back a removal, or anything else.
 - Seeking in a video, and videos in a playlist. For now a video plays alone, and
   `--start` says where it begins.
 - Settings that are kept. For now, what is to be other than usual is said on the command
@@ -422,7 +447,7 @@ YouTube, `yt-dlp` names a stream, and that same `ffmpeg` reads it from the net.
 | `src/canvas.rs` | the picture a visual draws on, and its colours |
 | `src/layout.rs` | where a picture goes on the grid of cells |
 | `src/term.rs` | the terminal: cells, glyphs, keys, mouse |
-| `src/playlist.rs` | the files to play, their order and their shuffle |
+| `src/playlist.rs` | the files to play, their order and their shuffle, and what was done to them, to be taken back |
 | `src/library.rs` | music as it lies on disk: folders, playlists, where things are kept, and what a thing named stands for |
 | `src/browser.rs` | the way through the folders to pick music from |
 | `src/tags.rs` | titles and lengths, read in the background |

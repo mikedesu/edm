@@ -1,7 +1,9 @@
-//! The playlist: the files to play, in the order they play in, and which of them is playing.
+//! The playlist: the files to play, in the order they play in, which of them is playing,
+//! and the changes made to it, to be taken back and made again.
 //!
 //! Nothing here knows of sound or of the terminal.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,10 +13,17 @@ use crate::library::Saved;
 /// so that what comes next can be seen before the cursor gets there.
 const MARGIN: usize = 2;
 
+/// How many changes are kept to be taken back, as many as vim keeps. When another is made,
+/// the oldest is let go of.
+const KEPT: usize = 1000;
+
 /// The files to play. A file can be in it more than once.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Playlist {
     tracks: Vec<PathBuf>,
+    /// The addition each file came in, by the number of that change: 0 for none that can be
+    /// taken back, as for the files it began with and those read in for them.
+    came_in: Vec<u64>,
     /// The order the files play in when they are shuffled: every place in `tracks` once, in
     /// its turn. It is made with the playlist and kept as files are added, removed and
     /// moved, so that the shuffle is there the moment it is turned on, and the files still to
@@ -29,29 +38,113 @@ pub struct Playlist {
     /// The name it goes by and the file that holds it, once it has been saved or if it was
     /// opened from a file. Until then it has no name and is kept nowhere.
     saved: Option<Saved>,
-    /// It is no longer what its file holds: files have been added, removed or moved since
-    /// it was read or written.
-    changed: bool,
+    /// The change after which it is what its file holds, by its number, 0 for as it began.
+    /// `None` once it has changed in a way that taking back does not undo.
+    clean: Option<u64>,
+    /// The changes made to it, the last last: what taking back takes back.
+    done: VecDeque<Change>,
+    /// The changes taken back, the last of them last: what making again makes again. Any
+    /// change made lets go of them.
+    undone: Vec<Change>,
+    /// The number of the last change made. Each is one more than the one before.
+    made: u64,
+    /// The number of the last change let go of for want of room, 0 for none. Taking back
+    /// stops at what the playlist was after it.
+    forgotten: u64,
+}
+
+/// A change made to a playlist, to be taken back, and made again.
+#[derive(Debug)]
+struct Change {
+    number: u64,
+    edit: Edit,
+}
+
+#[derive(Debug)]
+enum Edit {
+    /// The file `path` was taken out from `place`, where it had the turn `turn` in the
+    /// shuffle and had come in the addition `came_in`.
+    Removed {
+        place: usize,
+        path: PathBuf,
+        turn: usize,
+        came_in: u64,
+    },
+    /// A file went from `from` to `to`, a place at a time.
+    Moved { from: usize, to: usize },
+    /// Files came in, each marked with the number of this change, at once or by and by.
+    /// Taken back, they are kept in `out` with their places and turns, in the order they
+    /// were taken out in, to be put back the other way round.
+    Added { out: Vec<(usize, PathBuf, usize)> },
+    /// Another playlist was opened in place of this one, which is kept in `other`.
+    Opened { other: Box<Content> },
+}
+
+/// A playlist as a whole, as it is put away when another is opened in its place.
+#[derive(Debug)]
+struct Content {
+    tracks: Vec<PathBuf>,
+    came_in: Vec<u64>,
+    shuffled: Vec<usize>,
+    turns: Vec<usize>,
+    playing: Option<usize>,
+    saved: Option<Saved>,
+    clean: Option<u64>,
+    here: Here,
+}
+
+/// Where the one playing a playlist was in it: the place of the file under the cursor,
+/// and how far into the file playing, in seconds. A playlist that is put away keeps it, for
+/// when it comes back.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Here {
+    pub cursor: usize,
+    pub at: f64,
+}
+
+/// What taking back a change did, or making it again.
+#[derive(Debug, PartialEq)]
+pub enum Stepped {
+    /// A file that was removed was put back, or taken out again: the file, and its place.
+    Removal { path: PathBuf, place: usize },
+    /// A file that was moved went back, or the same way again: the file, and its place now.
+    Move { path: PathBuf, place: usize },
+    /// The files of an addition were taken out, or put back: how many, the place of the
+    /// first of them, and the number of the addition, which they were marked with.
+    Addition {
+        count: usize,
+        place: usize,
+        number: u64,
+    },
+    /// The playlist that was there before another was opened came back, or the one
+    /// opened did: where the one playing it was in it.
+    Opening { here: Here },
+}
+
+impl Default for Playlist {
+    fn default() -> Self {
+        Self::new(Vec::new(), None)
+    }
 }
 
 impl Playlist {
     /// A playlist of `tracks`, which was read from the file in `saved` if there is one.
     pub fn new(tracks: Vec<PathBuf>, saved: Option<Saved>) -> Self {
         let mut dice = Dice::new();
-        let mut shuffled: Vec<usize> = (0..tracks.len()).collect();
-        // Fisher and Yates: from the last turn down, each takes one of the places not yet
-        // taken.
-        for turn in (1..shuffled.len()).rev() {
-            shuffled.swap(turn, dice.below(turn + 1));
-        }
+        let shuffled = shuffle(tracks.len(), &mut dice);
         Self {
+            came_in: vec![0; tracks.len()],
             tracks,
             turns: turns_of(&shuffled),
             shuffled,
             dice,
             playing: None,
             saved,
-            changed: false,
+            clean: Some(0),
+            done: VecDeque::new(),
+            undone: Vec::new(),
+            made: 0,
+            forgotten: 0,
         }
     }
 
@@ -60,15 +153,17 @@ impl Playlist {
         self.saved.as_ref()
     }
 
-    /// Whether it has been changed since it was read or written.
+    /// Whether it has been changed since it was read or written: whether it is anything
+    /// other than what its file holds. Taking back what was done since makes it the same
+    /// again.
     pub fn changed(&self) -> bool {
-        self.changed
+        self.clean != Some(self.state())
     }
 
     /// Note that it has just been written to the file in `saved`, under the name there.
     pub fn set_saved(&mut self, saved: Saved) {
         self.saved = Some(saved);
-        self.changed = false;
+        self.clean = Some(self.state());
     }
 
     pub fn len(&self) -> usize {
@@ -83,13 +178,26 @@ impl Playlist {
         self.tracks.get(index).map(PathBuf::as_path)
     }
 
-    /// Put `files` at the end of the list. Returns the place of the first of them.
+    /// Make an addition: a change that files come in by, with [`Self::add_to`], at once or
+    /// by and by. Taken back, it takes out every file that came in by it. Returns its
+    /// number, for the files to go by.
+    pub fn addition(&mut self) -> u64 {
+        self.record(Edit::Added { out: Vec::new() })
+    }
+
+    /// Put `files` at the end of the list, as part of the addition numbered `addition`:
+    /// 0 for none that can be taken back. Returns the place of the first of them.
     ///
     /// In the shuffle each comes at a turn of its own among those after the file playing,
     /// so that it is heard before the shuffle comes round again.
-    pub fn add(&mut self, files: Vec<PathBuf>) -> usize {
+    pub fn add_to(&mut self, addition: u64, files: Vec<PathBuf>) -> usize {
         let first = self.tracks.len();
-        self.changed |= !files.is_empty();
+        // What the file holds is no longer what the playlist is after any change of which
+        // these are part.
+        if !files.is_empty() && self.clean.is_some_and(|clean| clean >= addition) {
+            self.clean = None;
+        }
+        self.came_in.resize(first + files.len(), addition);
         self.tracks.extend(files);
         let after = self.playing.map_or(0, |playing| self.turns[playing] + 1);
         for place in first..self.tracks.len() {
@@ -107,45 +215,186 @@ impl Playlist {
         if index >= self.tracks.len() {
             return None;
         }
-        self.playing = match self.playing {
-            Some(playing) if playing == index => None,
-            Some(playing) if playing > index => Some(playing - 1),
-            playing => playing,
+        let (path, turn, came_in) = self.take(index);
+        let edit = Edit::Removed {
+            place: index,
+            path: path.clone(),
+            turn,
+            came_in,
         };
-        self.changed = true;
-        // Its turn in the shuffle goes with it, and the others keep theirs.
-        self.shuffled.retain(|&place| place != index);
-        for place in &mut self.shuffled {
-            if *place > index {
-                *place -= 1;
-            }
-        }
-        self.turns = turns_of(&self.shuffled);
-        Some(self.tracks.remove(index))
+        self.record(edit);
+        Some(path)
     }
 
     /// Move the file at place `index` one place down the list, or up it. Returns its new
     /// place, or `None` if it is at the end of the list that way already. The file that is
     /// playing goes on being the one playing, wherever it ends up.
+    ///
+    /// The moves of one file one after another are one change, so that a file carried off
+    /// with the mouse or the keys goes back in one go, wherever it went on the way.
     pub fn shift(&mut self, index: usize, down: bool) -> Option<usize> {
         let to = if down {
             index.checked_add(1).filter(|&to| to < self.tracks.len())?
         } else {
             index.checked_sub(1).filter(|_| index < self.tracks.len())?
         };
-        self.tracks.swap(index, to);
-        // Each of the two files keeps its turn in the shuffle at its new place.
-        let (moved, other) = (self.turns[index], self.turns[to]);
-        self.shuffled[moved] = to;
-        self.shuffled[other] = index;
-        self.turns.swap(index, to);
-        self.changed = true;
-        self.playing = match self.playing {
-            Some(playing) if playing == index => Some(to),
-            Some(playing) if playing == to => Some(index),
-            playing => playing,
-        };
+        self.swap_places(index, to);
+        // Not across a save: what its file holds is a state to come back to.
+        match self.done.pop_back() {
+            Some(Change {
+                number,
+                edit: Edit::Moved { from, to: last },
+            }) if last == index && self.clean != Some(number) => {
+                self.undone.clear();
+                // Back where it began, it is no change at all.
+                if from != to {
+                    self.made += 1;
+                    let edit = Edit::Moved { from, to };
+                    self.done.push_back(Change {
+                        number: self.made,
+                        edit,
+                    });
+                }
+            }
+            top => {
+                self.done.extend(top);
+                self.record(Edit::Moved { from: index, to });
+            }
+        }
         Some(to)
+    }
+
+    /// Put another playlist in place of this one: `tracks`, as read from the file in
+    /// `saved`. Taking that back puts this one back, with `here`, where the one playing it
+    /// was in it.
+    pub fn open(&mut self, tracks: Vec<PathBuf>, saved: Option<Saved>, here: Here) {
+        let shuffled = shuffle(tracks.len(), &mut self.dice);
+        let mut other = Box::new(Content {
+            came_in: vec![0; tracks.len()],
+            tracks,
+            turns: turns_of(&shuffled),
+            shuffled,
+            playing: None,
+            saved,
+            clean: None,
+            here: Here::default(),
+        });
+        self.swap(&mut other, here);
+        self.clean = Some(self.record(Edit::Opened { other }));
+    }
+
+    /// The places of the files that taking back the last change would take out of the
+    /// list, or with `back` false making again the last change taken back, from the first:
+    /// those of an addition, or a file that was removed.
+    pub fn taking_out(&self, back: bool) -> Vec<usize> {
+        match (back, self.done.back(), self.undone.last()) {
+            (
+                true,
+                Some(Change {
+                    number,
+                    edit: Edit::Added { .. },
+                }),
+                _,
+            ) => self.marked(*number),
+            (
+                false,
+                _,
+                Some(Change {
+                    edit: Edit::Removed { place, .. },
+                    ..
+                }),
+            ) => vec![*place],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Take back the last change made, or with `back` false make again the last one taken
+    /// back. `here` is where the one playing the playlist is in it, which a playlist that
+    /// is put away keeps. Returns what was done, or `None` when there is nothing to do.
+    pub fn step(&mut self, back: bool, here: Here) -> Option<Stepped> {
+        let mut change = match back {
+            true => self.done.pop_back()?,
+            false => self.undone.pop()?,
+        };
+        let number = change.number;
+        let stepped = match &mut change.edit {
+            Edit::Removed {
+                place,
+                path,
+                turn,
+                came_in,
+            } => {
+                if back {
+                    self.put(*place, path.clone(), *turn, *came_in);
+                } else {
+                    self.take(*place);
+                }
+                let (path, place) = (path.clone(), *place);
+                Stepped::Removal { path, place }
+            }
+            Edit::Moved { from, to } => {
+                let (from, place) = if back { (*to, *from) } else { (*from, *to) };
+                self.carry(from, place);
+                let path = self.tracks[place].clone();
+                Stepped::Move { path, place }
+            }
+            Edit::Added { out } if back => {
+                let places = self.marked(number);
+                let place = places.first().copied().unwrap_or(self.tracks.len());
+                for &place in places.iter().rev() {
+                    let (path, turn, _) = self.take(place);
+                    out.push((place, path, turn));
+                }
+                let count = places.len();
+                Stepped::Addition {
+                    count,
+                    place,
+                    number,
+                }
+            }
+            Edit::Added { out } => {
+                let count = out.len();
+                let place = out.last().map_or(self.tracks.len(), |(place, ..)| *place);
+                for (place, path, turn) in out.drain(..).rev() {
+                    self.put(place, path, turn, number);
+                }
+                Stepped::Addition {
+                    count,
+                    place,
+                    number,
+                }
+            }
+            Edit::Opened { other } => Stepped::Opening {
+                here: self.swap(other, here),
+            },
+        };
+        match back {
+            true => self.undone.push(change),
+            false => self.done.push_back(change),
+        }
+        Some(stepped)
+    }
+
+    /// Let go of the last change made while it is an addition that no file has come in by,
+    /// and none is still to come in by: `coming` says which are to have more, by their
+    /// numbers. Taking back has nothing to do for such a one, and it stands in the way of
+    /// the change before.
+    pub fn drop_empty(&mut self, coming: impl Fn(u64) -> bool) {
+        while let Some(Change {
+            number,
+            edit: Edit::Added { .. },
+        }) = self.done.back()
+        {
+            let number = *number;
+            if coming(number) || self.came_in.contains(&number) {
+                return;
+            }
+            self.done.pop_back();
+            // It made no difference: the file holds what was there before it as well.
+            if self.clean == Some(number) {
+                self.clean = Some(self.state());
+            }
+        }
     }
 
     /// The place in the list of the file that is playing, if one is.
@@ -179,6 +428,134 @@ impl Playlist {
             self.turns = turns_of(&self.shuffled);
         }
     }
+
+    /// The number of the change after which the playlist is what it is, 0 for none.
+    fn state(&self) -> u64 {
+        self.done
+            .back()
+            .map_or(self.forgotten, |change| change.number)
+    }
+
+    /// Note a change that has just been made, as the last there is to take back. What was
+    /// taken back can no longer be made again. Returns its number.
+    fn record(&mut self, edit: Edit) -> u64 {
+        self.undone.clear();
+        self.made += 1;
+        self.done.push_back(Change {
+            number: self.made,
+            edit,
+        });
+        if self.done.len() > KEPT
+            && let Some(oldest) = self.done.pop_front()
+        {
+            self.forgotten = oldest.number;
+        }
+        self.made
+    }
+
+    /// The places of the files that came in by the addition numbered `addition`, from the
+    /// first.
+    fn marked(&self, addition: u64) -> Vec<usize> {
+        let places = 0..self.tracks.len();
+        places
+            .filter(|&place| self.came_in[place] == addition)
+            .collect()
+    }
+
+    /// Take the file at `place` out of the list, and return it, with the turn it had in the
+    /// shuffle and the addition it came in. Its turn goes with it, and the others keep
+    /// theirs. If it was the one playing, none is after this.
+    fn take(&mut self, place: usize) -> (PathBuf, usize, u64) {
+        self.playing = match self.playing {
+            Some(playing) if playing == place => None,
+            Some(playing) if playing > place => Some(playing - 1),
+            playing => playing,
+        };
+        let turn = self.turns[place];
+        self.shuffled.remove(turn);
+        for other in &mut self.shuffled {
+            if *other > place {
+                *other -= 1;
+            }
+        }
+        self.turns = turns_of(&self.shuffled);
+        (self.tracks.remove(place), turn, self.came_in.remove(place))
+    }
+
+    /// Put `path` in at `place`, and at `turn` in the shuffle, as a file that came in the
+    /// addition `came_in`. The one playing goes on being the one playing.
+    ///
+    /// Both are where the file was when it was taken out, and changes are taken back from
+    /// the last, so that both are there to be had: what came in since came at the end.
+    fn put(&mut self, place: usize, path: PathBuf, turn: usize, came_in: u64) {
+        self.tracks.insert(place, path);
+        self.came_in.insert(place, came_in);
+        for other in &mut self.shuffled {
+            if *other >= place {
+                *other += 1;
+            }
+        }
+        self.shuffled.insert(turn, place);
+        self.turns = turns_of(&self.shuffled);
+        if let Some(playing) = &mut self.playing
+            && *playing >= place
+        {
+            *playing += 1;
+        }
+    }
+
+    /// Change the places of the files at `index` and `to`. Each keeps its turn in the
+    /// shuffle, and the one playing goes on being the one playing.
+    fn swap_places(&mut self, index: usize, to: usize) {
+        self.tracks.swap(index, to);
+        self.came_in.swap(index, to);
+        let (moved, other) = (self.turns[index], self.turns[to]);
+        self.shuffled[moved] = to;
+        self.shuffled[other] = index;
+        self.turns.swap(index, to);
+        self.playing = match self.playing {
+            Some(playing) if playing == index => Some(to),
+            Some(playing) if playing == to => Some(index),
+            playing => playing,
+        };
+    }
+
+    /// Move the file at `from` to `to`, a place at a time, as `shift` moves it.
+    fn carry(&mut self, from: usize, to: usize) {
+        let mut at = from;
+        while at < to {
+            self.swap_places(at, at + 1);
+            at += 1;
+        }
+        while at > to {
+            self.swap_places(at, at - 1);
+            at -= 1;
+        }
+    }
+
+    /// Put `other` in place of what the playlist holds, and what it held in `other`, with
+    /// `here`, where the one playing it was in it. Returns where they were in what comes
+    /// back.
+    fn swap(&mut self, other: &mut Content, here: Here) -> Here {
+        std::mem::swap(&mut self.tracks, &mut other.tracks);
+        std::mem::swap(&mut self.came_in, &mut other.came_in);
+        std::mem::swap(&mut self.shuffled, &mut other.shuffled);
+        std::mem::swap(&mut self.turns, &mut other.turns);
+        std::mem::swap(&mut self.playing, &mut other.playing);
+        std::mem::swap(&mut self.saved, &mut other.saved);
+        std::mem::swap(&mut self.clean, &mut other.clean);
+        std::mem::replace(&mut other.here, here)
+    }
+}
+
+/// A shuffle of `count` places, by Fisher and Yates: from the last turn down, each takes
+/// one of the places not yet taken.
+fn shuffle(count: usize, dice: &mut Dice) -> Vec<usize> {
+    let mut shuffled: Vec<usize> = (0..count).collect();
+    for turn in (1..count).rev() {
+        shuffled.swap(turn, dice.below(turn + 1));
+    }
+    shuffled
 }
 
 /// The turn of each place in a shuffle, from the places in their turns.
@@ -319,6 +696,15 @@ impl Scroll {
 mod tests {
     use super::*;
 
+    impl Playlist {
+        /// Put `files` at the end of the list, as an addition of their own. Returns the
+        /// place of the first of them.
+        fn add(&mut self, files: Vec<PathBuf>) -> usize {
+            let addition = self.addition();
+            self.add_to(addition, files)
+        }
+    }
+
     fn list(count: usize) -> Playlist {
         let tracks = (0..count).map(|n| PathBuf::from(format!("/m/{n}.mp3")));
         Playlist::new(tracks.collect(), None)
@@ -401,7 +787,7 @@ mod tests {
         assert!(!playlist.changed());
         // Nothing of these changes it.
         playlist.set_playing(Some(1));
-        playlist.add(Vec::new());
+        playlist.add_to(0, Vec::new());
         assert_eq!(playlist.remove(7), None);
         assert_eq!(playlist.shift(0, false), None);
         assert!(!playlist.changed());
@@ -455,7 +841,7 @@ mod tests {
         assert_eq!(playlist.get(2), Some(Path::new("/n/a.ogg")));
         // A file can be in the list twice.
         assert_eq!(playlist.get(3), playlist.get(0));
-        assert_eq!(playlist.add(Vec::new()), 4);
+        assert_eq!(playlist.add_to(0, Vec::new()), 4);
     }
 
     fn names(playlist: &Playlist) -> Vec<&str> {
@@ -825,6 +1211,398 @@ mod tests {
         // A place there is no file at changes nothing.
         playlist.shuffle_from(9);
         assert_eq!(shuffled(&playlist), round);
+    }
+
+    /// Where the one playing was, for a step that has nothing to keep it for.
+    const HERE: Here = Here { cursor: 0, at: 0.0 };
+
+    fn back(playlist: &mut Playlist) -> Option<Stepped> {
+        playlist.step(true, HERE)
+    }
+
+    fn again(playlist: &mut Playlist) -> Option<Stepped> {
+        playlist.step(false, HERE)
+    }
+
+    /// What a step says of the file of this name, at this place, that was removed.
+    fn removal(name: &str, place: usize) -> Option<Stepped> {
+        let path = PathBuf::from(format!("/m/{name}.mp3"));
+        Some(Stepped::Removal { path, place })
+    }
+
+    fn chill() -> Saved {
+        Saved {
+            name: "chill".into(),
+            path: "/lists/chill.m3u8".into(),
+        }
+    }
+
+    #[test]
+    fn a_file_removed_is_put_back_where_it_was_in_its_turn_and_taken_out_again() {
+        let mut playlist = list(6);
+        playlist.set_playing(Some(4));
+        let before = shuffled(&playlist);
+        playlist.remove(2);
+        assert_eq!(playlist.playing(), Some(3));
+        assert_eq!(back(&mut playlist), removal("2", 2));
+        assert_eq!(names(&playlist), ["0", "1", "2", "3", "4", "5"]);
+        assert_eq!(shuffled(&playlist), before);
+        assert_eq!(
+            playlist.playing(),
+            Some(4),
+            "another file is the one playing"
+        );
+        // There is nothing before it to take back.
+        assert_eq!(back(&mut playlist), None);
+        assert_eq!(again(&mut playlist), removal("2", 2));
+        assert_eq!(names(&playlist), ["0", "1", "3", "4", "5"]);
+        assert_eq!(playlist.playing(), Some(3));
+        assert!(is_a_shuffle(&playlist));
+        assert_eq!(again(&mut playlist), None, "there is no more to make again");
+        // The one playing came right after it.
+        playlist.set_playing(Some(2));
+        back(&mut playlist);
+        assert_eq!(playlist.playing(), Some(3));
+        again(&mut playlist);
+        // Put back in a shuffle begun meanwhile from another file, and taken out again
+        // while it plays.
+        playlist.shuffle_from(4);
+        back(&mut playlist);
+        assert!(is_a_shuffle(&playlist));
+        playlist.set_playing(Some(2));
+        again(&mut playlist);
+        assert_eq!(playlist.playing(), None);
+        assert!(is_a_shuffle(&playlist));
+    }
+
+    #[test]
+    fn changes_are_taken_back_from_the_last_and_made_again_in_their_order() {
+        let mut playlist = list(5);
+        fn state(playlist: &Playlist) -> (Vec<String>, Vec<String>) {
+            let names = names(playlist).into_iter().map(String::from).collect();
+            (names, shuffled(playlist))
+        }
+        let mut seen = vec![state(&playlist)];
+        playlist.remove(1);
+        seen.push(state(&playlist));
+        playlist.shift(0, true);
+        seen.push(state(&playlist));
+        playlist.add(vec!["/m/x.mp3".into(), "/m/y.mp3".into()]);
+        seen.push(state(&playlist));
+        playlist.remove(4);
+        seen.push(state(&playlist));
+        for before in seen.iter().rev().skip(1) {
+            assert!(back(&mut playlist).is_some());
+            assert_eq!(&state(&playlist), before);
+            assert!(is_a_shuffle(&playlist));
+        }
+        assert_eq!(back(&mut playlist), None);
+        for after in &seen[1..] {
+            assert!(again(&mut playlist).is_some());
+            assert_eq!(&state(&playlist), after);
+        }
+        assert_eq!(again(&mut playlist), None);
+        // A change made after some were taken back is the last now, and they can no longer
+        // be made again.
+        back(&mut playlist);
+        back(&mut playlist);
+        playlist.remove(0);
+        assert_eq!(again(&mut playlist), None);
+        assert!(back(&mut playlist).is_some());
+        assert_eq!(state(&playlist), seen[2]);
+    }
+
+    #[test]
+    fn the_moves_of_one_file_one_after_another_are_one_change() {
+        let mut playlist = list(5);
+        let before = shuffled(&playlist);
+        playlist.shift(1, true);
+        playlist.shift(2, true);
+        playlist.shift(3, true);
+        playlist.shift(4, false);
+        assert_eq!(names(&playlist), ["0", "2", "3", "1", "4"]);
+        let path = PathBuf::from("/m/1.mp3");
+        let moved = |place| {
+            Some(Stepped::Move {
+                path: path.clone(),
+                place,
+            })
+        };
+        assert_eq!(back(&mut playlist), moved(1));
+        assert_eq!(names(&playlist), ["0", "1", "2", "3", "4"]);
+        assert_eq!(shuffled(&playlist), before);
+        assert_eq!(back(&mut playlist), None);
+        assert_eq!(again(&mut playlist), moved(3));
+        assert_eq!(names(&playlist), ["0", "2", "3", "1", "4"]);
+        // Another file moved is another change, and so is the first one moved after it.
+        playlist.shift(0, true);
+        playlist.shift(3, false);
+        assert_eq!(names(&playlist), ["2", "0", "1", "3", "4"]);
+        back(&mut playlist);
+        assert_eq!(names(&playlist), ["2", "0", "3", "1", "4"]);
+        back(&mut playlist);
+        assert_eq!(names(&playlist), ["0", "2", "3", "1", "4"]);
+
+        // Moved back where it began, a file has made no change at all.
+        let mut playlist = list(3);
+        playlist.shift(0, true);
+        playlist.shift(1, false);
+        assert!(!playlist.changed());
+        assert_eq!(back(&mut playlist), None);
+        // Nor does what was taken back stay to be made again.
+        playlist.remove(2);
+        back(&mut playlist);
+        playlist.shift(0, true);
+        playlist.shift(1, false);
+        assert_eq!(again(&mut playlist), None);
+        // A move that joins the one before is a change all the same: what was taken back
+        // since is no longer there to be made again.
+        playlist.shift(0, true);
+        playlist.remove(2);
+        back(&mut playlist);
+        playlist.shift(1, true);
+        assert_eq!(again(&mut playlist), None);
+        assert_eq!(names(&playlist), ["1", "2", "0"]);
+
+        // A move that joins one made before another that was taken back is a change of
+        // its own, and not the one taken back, whatever was saved.
+        let mut playlist = list(4);
+        playlist.shift(0, true);
+        playlist.shift(2, true);
+        playlist.set_saved(chill());
+        back(&mut playlist);
+        playlist.shift(1, true);
+        assert_eq!(names(&playlist), ["1", "2", "0", "3"]);
+        assert!(playlist.changed());
+
+        // Saved between two moves, the file goes back to where it was saved first.
+        let mut playlist = list(3);
+        playlist.shift(0, true);
+        playlist.set_saved(chill());
+        playlist.shift(1, true);
+        assert_eq!(names(&playlist), ["1", "2", "0"]);
+        back(&mut playlist);
+        assert_eq!(names(&playlist), ["1", "0", "2"]);
+        assert!(!playlist.changed());
+        back(&mut playlist);
+        assert_eq!(names(&playlist), ["0", "1", "2"]);
+    }
+
+    #[test]
+    fn an_addition_taken_back_takes_out_every_file_that_came_in_by_it() {
+        let mut playlist = list(3);
+        let addition = playlist.addition();
+        playlist.add_to(addition, vec!["/m/x.mp3".into(), "/m/y.mp3".into()]);
+        // Something comes in between for no addition, as for a playlist the command line
+        // named, and more by and by for this one.
+        playlist.add_to(0, vec!["/m/c.mp3".into()]);
+        playlist.add_to(addition, vec!["/m/z.mp3".into()]);
+        playlist.set_playing(Some(3));
+        let full = shuffled(&playlist);
+        assert_eq!(playlist.taking_out(true), [3, 4, 6]);
+        assert_eq!(playlist.taking_out(false), []);
+        let stepped = Some(Stepped::Addition {
+            count: 3,
+            place: 3,
+            number: addition,
+        });
+        assert_eq!(back(&mut playlist), stepped);
+        assert_eq!(names(&playlist), ["0", "1", "2", "c"]);
+        assert_eq!(playlist.playing(), None, "the one playing went with them");
+        let mut rest = full.clone();
+        rest.retain(|name| !["x", "y", "z"].contains(&name.as_str()));
+        assert_eq!(shuffled(&playlist), rest);
+        assert!(is_a_shuffle(&playlist));
+        assert_eq!(playlist.taking_out(false), []);
+        assert_eq!(again(&mut playlist), stepped);
+        assert_eq!(names(&playlist), ["0", "1", "2", "x", "y", "c", "z"]);
+        assert_eq!(shuffled(&playlist), full);
+        // A file of it that was moved, and removed and put back, is still one of it.
+        playlist.shift(4, false);
+        playlist.remove(3);
+        back(&mut playlist);
+        back(&mut playlist);
+        back(&mut playlist);
+        assert_eq!(names(&playlist), ["0", "1", "2", "c"]);
+        // Nothing of it in the list, and nothing taken out.
+        let addition = playlist.addition();
+        let none = Stepped::Addition {
+            count: 0,
+            place: 4,
+            number: addition,
+        };
+        assert_eq!(back(&mut playlist), Some(none));
+    }
+
+    #[test]
+    fn taking_out_names_what_a_step_would_take_out_of_the_list() {
+        let mut playlist = list(3);
+        assert_eq!(playlist.taking_out(true), []);
+        assert_eq!(playlist.taking_out(false), []);
+        playlist.remove(1);
+        assert_eq!(
+            playlist.taking_out(true),
+            [],
+            "a removal taken back puts a file in"
+        );
+        back(&mut playlist);
+        assert_eq!(playlist.taking_out(false), [1]);
+        playlist.shift(0, true);
+        assert_eq!(playlist.taking_out(true), []);
+        back(&mut playlist);
+        assert_eq!(playlist.taking_out(false), []);
+    }
+
+    #[test]
+    fn the_playlist_is_what_its_file_holds_again_once_what_was_done_since_is_taken_back() {
+        let mut playlist = list(4);
+        playlist.set_saved(chill());
+        playlist.remove(0);
+        assert!(playlist.changed());
+        back(&mut playlist);
+        assert!(!playlist.changed());
+        again(&mut playlist);
+        assert!(playlist.changed());
+        playlist.set_saved(chill());
+        back(&mut playlist);
+        assert!(playlist.changed(), "the file is without it");
+        again(&mut playlist);
+        assert!(!playlist.changed());
+        // Read in by an addition made before the playlist was saved, more is more than the
+        // file holds, whatever is taken back.
+        let addition = playlist.addition();
+        playlist.add_to(addition, vec!["/m/x.mp3".into()]);
+        playlist.set_saved(chill());
+        playlist.add_to(addition, vec!["/m/y.mp3".into()]);
+        assert!(playlist.changed());
+        back(&mut playlist);
+        again(&mut playlist);
+        assert!(playlist.changed());
+        // An addition made after it was saved is taken back whole, and leaves it the same.
+        playlist.set_saved(chill());
+        let addition = playlist.addition();
+        playlist.add_to(addition, vec!["/m/z.mp3".into()]);
+        assert!(playlist.changed());
+        back(&mut playlist);
+        assert!(!playlist.changed());
+        // What comes in for no addition at all is there for good.
+        playlist.add_to(0, vec!["/m/c.mp3".into()]);
+        assert!(playlist.changed());
+        again(&mut playlist);
+        back(&mut playlist);
+        assert!(playlist.changed());
+    }
+
+    #[test]
+    fn a_playlist_opened_in_place_of_another_gives_way_to_it_again_as_it_was() {
+        let mut playlist = list(4);
+        playlist.set_playing(Some(2));
+        playlist.remove(0);
+        let before = shuffled(&playlist);
+        let opened = vec!["/m/a.mp3".into(), "/m/b.mp3".into()];
+        let left = Here {
+            cursor: 1,
+            at: 42.0,
+        };
+        playlist.open(opened, Some(chill()), left);
+        assert_eq!(names(&playlist), ["a", "b"]);
+        assert_eq!(playlist.saved(), Some(&chill()));
+        assert!(!playlist.changed());
+        assert_eq!(playlist.playing(), None);
+        assert!(is_a_shuffle(&playlist));
+        // What is added to it is taken back from it.
+        playlist.add(vec!["/m/c.mp3".into()]);
+        back(&mut playlist);
+        assert_eq!(names(&playlist), ["a", "b"]);
+        playlist.drop_empty(|_| false);
+        let mine = shuffled(&playlist);
+        playlist.set_playing(Some(1));
+        let here = Here { cursor: 0, at: 7.5 };
+        let stepped = playlist.step(true, here);
+        assert_eq!(stepped, Some(Stepped::Opening { here: left }));
+        assert_eq!(names(&playlist), ["1", "2", "3"]);
+        assert_eq!(shuffled(&playlist), before);
+        assert_eq!(playlist.saved(), None);
+        assert!(playlist.changed());
+        assert_eq!(playlist.playing(), Some(1));
+        let there = Here { cursor: 1, at: 3.0 };
+        assert_eq!(playlist.step(false, there), Some(Stepped::Opening { here }));
+        assert_eq!(names(&playlist), ["a", "b"]);
+        assert_eq!(shuffled(&playlist), mine);
+        assert_eq!(playlist.saved(), Some(&chill()));
+        assert!(!playlist.changed());
+        assert_eq!(playlist.playing(), Some(1));
+        // Taken back again, it is where it was this time, and taking back goes on into
+        // what was done to the one before.
+        let stepped = playlist.step(true, here);
+        assert_eq!(stepped, Some(Stepped::Opening { here: there }));
+        assert_eq!(back(&mut playlist), removal("0", 0));
+        assert_eq!(names(&playlist), ["0", "1", "2", "3"]);
+    }
+
+    #[test]
+    fn an_addition_that_nothing_came_in_by_is_let_go_of() {
+        let mut playlist = list(3);
+        playlist.remove(0);
+        let addition = playlist.addition();
+        // While something is to come in by it, it stays.
+        playlist.drop_empty(|number| number == addition);
+        let empty = Some(Stepped::Addition {
+            count: 0,
+            place: 2,
+            number: addition,
+        });
+        assert_eq!(back(&mut playlist), empty);
+        again(&mut playlist);
+        playlist.set_saved(chill());
+        playlist.drop_empty(|_| false);
+        assert!(
+            !playlist.changed(),
+            "it made no difference to what the file holds"
+        );
+        assert_eq!(back(&mut playlist), removal("0", 0));
+        // One that a file came in by stays.
+        let addition = playlist.addition();
+        playlist.add_to(addition, vec!["/m/x.mp3".into()]);
+        playlist.drop_empty(|_| false);
+        assert!(matches!(
+            back(&mut playlist),
+            Some(Stepped::Addition { count: 1, .. })
+        ));
+        // Several in a row go, as far as a change that was something, and what the file
+        // holds is still what was saved before that.
+        playlist.set_saved(chill());
+        playlist.remove(0);
+        playlist.addition();
+        playlist.addition();
+        playlist.drop_empty(|_| false);
+        assert!(playlist.changed());
+        assert_eq!(back(&mut playlist), removal("0", 0));
+        assert!(!playlist.changed());
+    }
+
+    #[test]
+    fn only_so_many_changes_are_kept_to_be_taken_back() {
+        let mut playlist = list(1);
+        for n in 0..KEPT + 3 {
+            playlist.add(vec![PathBuf::from(format!("/n/{n}.mp3"))]);
+        }
+        let mut taken = 0;
+        while back(&mut playlist).is_some() {
+            taken += 1;
+        }
+        assert_eq!(taken, KEPT);
+        assert_eq!(playlist.len(), 4, "the three made first are there for good");
+        assert!(
+            playlist.changed(),
+            "as it began is further back than what is kept"
+        );
+        let mut made = 0;
+        while again(&mut playlist).is_some() {
+            made += 1;
+        }
+        assert_eq!(made, KEPT);
+        assert_eq!(playlist.len(), KEPT + 4);
     }
 
     #[test]

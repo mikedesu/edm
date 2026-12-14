@@ -19,7 +19,7 @@ use crate::effects::{self, Scene};
 use crate::library::{self, Places, Saved};
 use crate::media;
 use crate::net::{self, Address, Kind, Listed, Net};
-use crate::playlist::{self, Playlist, Scroll};
+use crate::playlist::{self, Here, Playlist, Scroll, Stepped};
 use crate::tags::{self, Tag, Tags};
 use crate::term::{Blitter, Button, Key, Mouse, MouseDid, PanelId, Term};
 use crate::views::{self, Bar, Frame, HelpLine, Note};
@@ -79,6 +79,7 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
             ("u", "add a video or a playlist of YouTube by its address"),
             ("d", "remove the file under the cursor"),
             ("J  K", "move it down, up"),
+            ("z  Z", "take back a change to the playlist, make it again"),
             ("/", "show only files with what is typed in title or path"),
             ("esc", "end the filter"),
             ("w", "save the playlist under a name"),
@@ -147,6 +148,7 @@ const LIST_KEYS: &[(&str, &str)] = &[
     ("o", "open"),
     ("s", "shuffle"),
     ("l", "loop"),
+    ("z", "undo"),
 ];
 
 /// What the keys do while the list of keys is up.
@@ -170,6 +172,7 @@ const FILTERED_KEYS: &[(&str, &str)] = &[
     ("/", "change the filter"),
     ("tab", "visual"),
     ("q", "quit"),
+    ("z", "undo"),
 ];
 
 /// What the keys do while the browser is up.
@@ -510,6 +513,9 @@ struct Player {
     lost: usize,
     /// The playlists on the net that are being read, each on a thread of its own.
     reading: Vec<Reading>,
+    /// Playlists on the net that were still being read when the addition they came in by
+    /// was taken back. Made again, it reads them on from where they had got to.
+    held: Vec<Asked>,
     /// What was typed to show only some of the playlist. Empty when all of it shows.
     filter: String,
     /// The places in the playlist of the files that pass the filter, in order. `None`
@@ -663,6 +669,7 @@ impl Player {
             net,
             lost: 0,
             reading: Vec::new(),
+            held: Vec::new(),
             filter: String::new(),
             shown: None,
             scroll: Scroll::default(),
@@ -813,14 +820,21 @@ impl Player {
         }
     }
 
-    /// Put `files` at the end of the playlist, with the cursor on the first of them. If
-    /// nothing is playing, the first of them that will play starts. A filter ends: what
-    /// was added is to be seen.
+    /// Put `files` at the end of the playlist, as an addition that can be taken back, with
+    /// the cursor on the first of them. If nothing is playing, the first of them that will
+    /// play starts. A filter ends: what was added is to be seen.
     fn add(&mut self, files: Vec<PathBuf>) {
+        let addition = self.list.addition();
+        self.add_to(addition, files);
+    }
+
+    /// Put `files` at the end of the playlist as part of the addition numbered `addition`,
+    /// as `add` puts them.
+    fn add_to(&mut self, addition: u64, files: Vec<PathBuf>) {
         self.tags.want(files.iter().map(PathBuf::as_path));
         self.filter.clear();
         self.shown = None;
-        let first = self.list.add(files);
+        let first = self.list.add_to(addition, files);
         self.scroll.cursor = first;
         if self.deck.loaded.is_none() {
             self.begin(first, 0.0);
@@ -873,10 +887,15 @@ impl Player {
     fn sift_in_place(&mut self) {
         let on = self.under_cursor();
         self.sift();
-        self.scroll.cursor = match (on, &self.shown) {
-            (Some(track), Some(shown)) => shown.partition_point(|&place| place < track),
-            (Some(track), None) => track,
-            (None, _) => 0,
+        self.cursor_to(on.unwrap_or(0));
+    }
+
+    /// Put the cursor on the file at place `track`, or where the filter hides it, on the
+    /// next one that shows. Past the end of what shows, it is on the last line.
+    fn cursor_to(&mut self, track: usize) {
+        self.scroll.cursor = match &self.shown {
+            Some(shown) => shown.partition_point(|&place| place < track),
+            None => track,
         };
         self.scroll.cursor = self.scroll.cursor.min(self.rows().saturating_sub(1));
     }
@@ -982,18 +1001,25 @@ impl Player {
         let (lists, tracks): (Vec<Address>, Vec<Address>) = found
             .into_iter()
             .partition(|found| found.kind == Kind::List);
+        // All that was typed is one addition, what is read in by and by as well.
+        let addition = self.list.addition();
         let mut news = Vec::new();
         if !tracks.is_empty() {
             news.push(format!("added {}", count_of(tracks.len(), "file")));
-            self.add(tracks.iter().map(Address::as_path).collect());
+            self.add_to(addition, tracks.iter().map(Address::as_path).collect());
         }
         match lists.len() {
             0 => {}
             1 => news.push("reading a playlist of YouTube".into()),
             count => news.push(format!("reading {count} playlists of YouTube")),
         }
-        for list in lists {
-            self.read_list(list);
+        for address in lists {
+            let asked = Asked {
+                address,
+                addition,
+                had: 0,
+            };
+            self.read(asked);
         }
         self.say(news.join("; "));
     }
@@ -1009,19 +1035,37 @@ impl Player {
         }
     }
 
-    /// Read the playlist on the net at `address`, on a thread of its own. What it holds
-    /// goes to the end of this playlist as it comes in: `take_in` sees to that.
+    /// Read the playlist on the net at `address`, on a thread of its own, for no addition
+    /// that can be taken back: the command line asked for it.
     fn read_list(&mut self, address: Address) {
+        self.read(Asked {
+            address,
+            addition: 0,
+            had: 0,
+        });
+    }
+
+    /// Read a playlist on the net that was asked for, on a thread of its own, past the
+    /// tracks of it that came in already. What it holds goes to the end of this playlist as
+    /// it comes in: `take_in` sees to that.
+    fn read(&mut self, asked: Asked) {
         let (send, came) = mpsc::channel();
         let net = Arc::clone(&self.net);
+        let (address, had) = (asked.address.clone(), asked.had);
         thread::spawn(move || {
-            // If nobody listens any more, the player has ended, and so does this.
+            let mut passed = 0;
+            // If nobody listens any more, the player has ended, or the playlist was taken
+            // back, and so does this.
             let read = net.list(&address, &mut |listed| {
-                let _ = send.send(Came::Track(listed));
+                if passed < had {
+                    passed += 1;
+                } else {
+                    let _ = send.send(Came::Track(listed));
+                }
             });
             let _ = send.send(Came::Done(read));
         });
-        self.reading.push(Reading { came, begun: false });
+        self.reading.push(Reading { came, asked });
     }
 
     /// Take in what the playlists on the net that are being read have handed over since
@@ -1036,6 +1080,7 @@ impl Player {
             return;
         }
         let mut reading = std::mem::take(&mut self.reading);
+        let mut ended = false;
         reading.retain_mut(|reading| {
             let mut tracks = Vec::new();
             let mut done = None;
@@ -1052,12 +1097,15 @@ impl Player {
                 }
             }
             if !tracks.is_empty() {
-                self.arrive(tracks, !reading.begun);
-                reading.begun = true;
+                let asked = &mut reading.asked;
+                let first = asked.had == 0;
+                asked.had += tracks.len();
+                self.arrive(tracks, first, asked.addition);
             }
             let Some(read) = done else {
                 return true;
             };
+            ended = true;
             let news = match read {
                 Ok(read) if read.tracks == 0 => "there is nothing to play in that playlist".into(),
                 Ok(read) => {
@@ -1082,12 +1130,16 @@ impl Player {
         // A playlist that was begun on meanwhile is being read too.
         reading.append(&mut self.reading);
         self.reading = reading;
+        // One that has come to nothing leaves nothing to take back.
+        if ended {
+            self.drop_empty();
+        }
     }
 
-    /// Put tracks that a playlist on the net handed over at the end of this playlist. If
-    /// they are the `first` of their playlist and nothing is loaded, the first of them
-    /// that will play starts.
-    fn arrive(&mut self, tracks: Vec<Listed>, first: bool) {
+    /// Put tracks that a playlist on the net handed over at the end of this playlist, as
+    /// part of the addition numbered `addition`. If they are the `first` of their playlist
+    /// and nothing is loaded, the first of them that will play starts.
+    fn arrive(&mut self, tracks: Vec<Listed>, first: bool, addition: u64) {
         let mut paths = Vec::with_capacity(tracks.len());
         for track in tracks {
             let path = track.address.as_path();
@@ -1097,7 +1149,7 @@ impl Player {
             }
             paths.push(path);
         }
-        let at = self.list.add(paths);
+        let at = self.list.add_to(addition, paths);
         if self.shown.is_some() {
             self.sift_in_place();
         }
@@ -1276,11 +1328,13 @@ impl Player {
         }
     }
 
-    /// Put another playlist in the place of this one, and play it from the top.
+    /// Put another playlist in the place of this one, and play it from the top. Taking
+    /// that back puts this one back, and what played in it plays on where it was.
     fn replace(&mut self, tracks: Vec<PathBuf>, saved: Option<Saved>) {
-        self.stop();
         self.tags.want(tracks.iter().map(PathBuf::as_path));
-        self.list = Playlist::new(tracks, saved);
+        let here = self.here();
+        self.list.open(tracks, saved, here);
+        self.stop();
         self.filter.clear();
         self.shown = None;
         self.scroll = Scroll::default();
@@ -1340,6 +1394,169 @@ impl Player {
         if let Some(to) = self.list.shift(self.scroll.cursor, down) {
             self.scroll.cursor = to;
             self.changed = true;
+        }
+    }
+
+    /// Where the one playing is in the playlist: the file under the cursor, and how far
+    /// into the file playing.
+    fn here(&self) -> Here {
+        Here {
+            cursor: self.under_cursor().unwrap_or(0),
+            at: self.deck.position(),
+        }
+    }
+
+    /// Let go of the last change to the playlist while it is an addition that nothing has
+    /// come in by, and nothing is still being read for.
+    fn drop_empty(&mut self) {
+        let reading = &self.reading;
+        let coming = |addition| {
+            reading
+                .iter()
+                .any(|reading| reading.asked.addition == addition)
+        };
+        self.list.drop_empty(coming);
+    }
+
+    /// Take back the last change to the playlist, or with `back` false make again the last
+    /// one taken back. What plays plays on. Where it is taken out, the next file plays in
+    /// its place, as when it is removed, and with none to come the playing stops. A
+    /// playlist that comes back in place of another plays on where it was.
+    fn step(&mut self, back: bool) {
+        if back {
+            self.drop_empty();
+        }
+        // What comes after the file playing if that is to go, while it is there to count
+        // from.
+        let out = self.list.taking_out(back);
+        let gone = self.list.playing().filter(|playing| out.contains(playing));
+        let after = gone.and_then(|gone| self.onward(gone, 1).find(|place| !out.contains(place)));
+        let Some(stepped) = self.list.step(back, self.here()) else {
+            let nothing = match back {
+                true => "there is nothing to take back",
+                false => "there is nothing to make again",
+            };
+            return self.say(nothing.into());
+        };
+        let news = match stepped {
+            Stepped::Removal { path, place } => {
+                self.sift();
+                self.cursor_to(place);
+                let title = self.tags.title(&path);
+                match back {
+                    true => format!("put back {title}"),
+                    false => format!("removed {title} again"),
+                }
+            }
+            Stepped::Move { path, place } => {
+                self.sift();
+                self.cursor_to(place);
+                let way = if back { "back" } else { "again" };
+                format!("moved {} {way}", self.tags.title(&path))
+            }
+            Stepped::Addition {
+                count,
+                place,
+                number,
+            } => self.stepped_addition(back, count, place, number),
+            Stepped::Opening { here } => {
+                self.reopened(here);
+                match (back, self.list.saved()) {
+                    (true, Some(saved)) => format!("back to {}", saved.name),
+                    (true, None) => "back to the playlist from before".into(),
+                    (false, Some(saved)) => format!("opened {} again", saved.name),
+                    (false, None) => "opened the playlist again".into(),
+                }
+            }
+        };
+        if gone.is_some() {
+            // Every file after one taken out is a place further up now.
+            let after = after.map(|place| place - out.partition_point(|&out| out < place));
+            if !after.is_some_and(|place| self.start_at(place, 0.0)) {
+                self.stop();
+            }
+        }
+        self.say(news);
+    }
+
+    /// The rest of taking back an addition of `count` files from `place` on, or of making
+    /// it again: the cursor, and the playlists on the net that were being read for it.
+    /// Returns what is to be said of it.
+    fn stepped_addition(&mut self, back: bool, count: usize, place: usize, number: u64) -> String {
+        let lists = |count: usize| match count {
+            1 => "the playlist of YouTube".to_string(),
+            count => format!("the {count} playlists of YouTube"),
+        };
+        let mut said = Vec::new();
+        if back {
+            self.sift();
+            self.cursor_to(place);
+            if count > 0 {
+                said.push(format!("took out the {} added", count_of(count, "file")));
+            }
+            let held = self.hold(number);
+            if held > 0 {
+                said.push(format!("stopped reading {}", lists(held)));
+            }
+        } else {
+            // As when they came in: a filter ends, so that they can be seen.
+            self.filter.clear();
+            self.shown = None;
+            self.cursor_to(place);
+            if count > 0 {
+                said.push(format!("added {} again", count_of(count, "file")));
+            }
+            let again = self.read_again(number);
+            if again > 0 {
+                said.push(format!("reading {} again", lists(again)));
+            }
+        }
+        match said.is_empty() {
+            true => "an addition of nothing".into(),
+            false => said.join("; "),
+        }
+    }
+
+    /// Stop reading the playlists on the net whose tracks come in by the addition numbered
+    /// `addition`, which has been taken back, and keep them for when it is made again.
+    /// Returns how many there were.
+    fn hold(&mut self, addition: u64) -> usize {
+        let reading = std::mem::take(&mut self.reading);
+        let (held, going): (Vec<Reading>, Vec<Reading>) = reading
+            .into_iter()
+            .partition(|reading| reading.asked.addition == addition);
+        self.reading = going;
+        let count = held.len();
+        self.held
+            .extend(held.into_iter().map(|reading| reading.asked));
+        count
+    }
+
+    /// Read on in the playlists on the net that were being read for the addition numbered
+    /// `addition` when it was taken back, from where they had got to. Returns how many there
+    /// are.
+    fn read_again(&mut self, addition: u64) -> usize {
+        let held = std::mem::take(&mut self.held);
+        let (again, held): (Vec<Asked>, Vec<Asked>) = held
+            .into_iter()
+            .partition(|asked| asked.addition == addition);
+        self.held = held;
+        let count = again.len();
+        for asked in again {
+            self.read(asked);
+        }
+        count
+    }
+
+    /// A playlist has come back in place of another: all of it shows, with the cursor
+    /// where it was, and what played in it plays on, where it was.
+    fn reopened(&mut self, here: Here) {
+        self.filter.clear();
+        self.shown = None;
+        self.cursor_to(here.cursor);
+        match self.list.playing() {
+            Some(playing) if self.start_at(playing, here.at) => {}
+            _ => self.stop(),
         }
     }
 
@@ -2566,8 +2783,17 @@ enum Over {
 struct Reading {
     /// What its reader hands over.
     came: Receiver<Came>,
-    /// Some of it has come in already.
-    begun: bool,
+    asked: Asked,
+}
+
+/// A playlist on the net that was asked for: where it is, the addition its tracks come in
+/// by, and how many of them have come in.
+struct Asked {
+    address: Address,
+    /// The number of the addition, or 0 for none that can be taken back: the command line
+    /// asked for it.
+    addition: u64,
+    had: usize,
 }
 
 /// What the reader of a playlist on the net hands over.
@@ -3051,6 +3277,8 @@ pub fn run(options: &Options, start: Start, mut notes: Vec<String>) -> Result<Re
                 (Key::Char('d') | Key::Delete, At::List) => player.remove_under_cursor(),
                 (Key::Char('J'), At::List) => player.shift_under_cursor(true),
                 (Key::Char('K'), At::List) => player.shift_under_cursor(false),
+                (Key::Char('z'), At::List) => player.step(true),
+                (Key::Char('Z'), At::List) => player.step(false),
                 (Key::Char('/'), At::List) => player.over = Over::Filter,
                 (Key::Escape, At::List) => player.end_filter(),
                 (Key::Char('u'), At::List) => player.ask_for_address(),
@@ -4236,6 +4464,148 @@ mod tests {
     }
 
     #[test]
+    fn what_was_typed_is_taken_back_whole_with_all_that_came_in_for_it() {
+        let mut player = player_of(&["/m/a.mp3"], net_with_a_playlist());
+        player.play(0);
+        player.ask_for_address();
+        type_address(&mut player, &format!("{ZOO} {CHILL}"));
+        player.address_key(Key::Enter);
+        read_to_the_end(&mut player);
+        assert_eq!(player.list.len(), 5);
+        player.step(true);
+        assert_eq!(player.list.tracks(), [PathBuf::from("/m/a.mp3")]);
+        assert_eq!(news(&player), Some("took out the 4 files added"));
+        assert_eq!(loaded(&player), Some("A"));
+        player.step(false);
+        assert_eq!(player.list.len(), 5);
+        assert_eq!(news(&player), Some("added 4 files again"));
+        assert!(player.reading.is_empty(), "all of it had come in");
+    }
+
+    /// The address of the first video in the playlist that `net_with_a_playlist` knows, as
+    /// it comes in from there.
+    fn space_trip() -> Listed {
+        let address = "https://www.youtube.com/watch?v=wOMwO5T3yT4";
+        Listed {
+            address: net::address(address).unwrap().unwrap(),
+            title: Some("SPACE TRIP".into()),
+            duration: Some(2247.0),
+        }
+    }
+
+    #[test]
+    fn a_playlist_still_coming_in_when_taken_back_stops_and_made_again_is_read_on() {
+        let mut player = player_of(&["/m/a.mp3"], net_with_a_playlist());
+        player.play(0);
+        // The first of it has come in, and the rest is on its way.
+        let address = net::address(CHILL).unwrap().unwrap();
+        let addition = player.list.addition();
+        let (send, came) = mpsc::channel();
+        let had = 0;
+        let asked = Asked {
+            address,
+            addition,
+            had,
+        };
+        player.reading.push(Reading { came, asked });
+        send.send(Came::Track(space_trip())).unwrap();
+        player.take_in();
+        assert_eq!(player.list.len(), 2);
+        player.step(true);
+        assert_eq!(player.list.len(), 1);
+        assert_eq!(
+            news(&player),
+            Some("took out the 1 file added; stopped reading the playlist of YouTube")
+        );
+        assert!(player.reading.is_empty());
+        assert!(
+            send.send(Came::Track(space_trip())).is_err(),
+            "it is still listened to"
+        );
+        player.stop();
+        player.step(false);
+        assert_eq!(
+            news(&player),
+            Some("added 1 file again; reading the playlist of YouTube again")
+        );
+        read_to_the_end(&mut player);
+        // The rest of it, and not the first a second time.
+        let ids: Vec<String> = player.list.tracks()[1..]
+            .iter()
+            .map(|path| {
+                path.to_string_lossy()
+                    .replace("https://www.youtube.com/watch?v=", "")
+            })
+            .collect();
+        assert_eq!(ids, ["wOMwO5T3yT4", "GBUCmMxmup0", "WI4-HUn8dFc"]);
+        assert_eq!(
+            loaded(&player),
+            None,
+            "the rest of a playlist starts nothing"
+        );
+        // Taken back now, all of it goes, and there is nothing to stop.
+        player.step(true);
+        assert_eq!(player.list.len(), 1);
+        assert_eq!(news(&player), Some("took out the 3 files added"));
+
+        // Taken back before any of it came in, it is only stopped, and made again it is
+        // read from its start.
+        let mut player = player_of(&["/m/a.mp3"], net_with_a_playlist());
+        player.ask_for_address();
+        type_address(&mut player, CHILL);
+        player.address_key(Key::Enter);
+        player.step(true);
+        assert_eq!(
+            news(&player),
+            Some("stopped reading the playlist of YouTube")
+        );
+        assert!(player.reading.is_empty());
+        assert_eq!(player.list.len(), 1);
+        player.step(false);
+        assert_eq!(news(&player), Some("reading the playlist of YouTube again"));
+        read_to_the_end(&mut player);
+        assert_eq!(player.list.len(), 4);
+        // Nothing was playing, and the first of it plays as it comes in.
+        assert_eq!(loaded(&player), Some("SPACE TRIP"));
+    }
+
+    #[test]
+    fn a_playlist_of_youtube_that_came_to_nothing_leaves_nothing_to_take_back() {
+        let mut player = player_of(&["/m/a.mp3", "/m/b.mp3"], net_with_a_playlist());
+        let gone = "https://www.youtube.com/playlist?list=PLgone";
+        // A file is removed while it is being read, and put back once it has been: the
+        // removal before it is next to be put back.
+        player.remove_under_cursor();
+        player.ask_for_address();
+        type_address(&mut player, gone);
+        player.address_key(Key::Enter);
+        player.remove_under_cursor();
+        read_to_the_end(&mut player);
+        player.step(true);
+        assert_eq!(news(&player), Some("put back b"));
+        player.step(true);
+        assert_eq!(news(&player), Some("put back a"));
+        assert_eq!(player.list.len(), 2);
+
+        // Read to its end while nothing came after it, it is gone at once.
+        let mut player = player_of(&["/m/a.mp3", "/m/b.mp3"], net_with_a_playlist());
+        player.remove_under_cursor();
+        let saved = Saved {
+            name: "mine".into(),
+            path: "/lists/mine.m3u8".into(),
+        };
+        player.list.set_saved(saved);
+        player.ask_for_address();
+        type_address(&mut player, gone);
+        player.address_key(Key::Enter);
+        read_to_the_end(&mut player);
+        assert!(!player.list.changed(), "nothing came of it");
+        player.step(true);
+        assert_eq!(news(&player), Some("put back a"));
+        assert_eq!(player.list.len(), 2);
+    }
+
+    #[test]
     fn an_empty_playlist_says_what_is_to_be_done_or_what_is_on_its_way() {
         let mut player = player_of(&[], net_with_a_playlist());
         assert_eq!(player.says_when_empty(), EMPTY_LIST);
@@ -5364,6 +5734,15 @@ mod tests {
             player.mouse(wider, (140, SIZE.1), true),
             Some(Key::Char('l'))
         );
+        let widest = Mouse {
+            did: left,
+            x: 127,
+            y: 12,
+        };
+        assert_eq!(
+            player.mouse(widest, (140, SIZE.1), true),
+            Some(Key::Char('z'))
+        );
         // Letting go there, and the right button, come to nothing.
         assert_eq!(mouse(&mut player, MouseDid::Up(Button::Left), 2, 12), None);
         assert_eq!(
@@ -5987,6 +6366,200 @@ mod tests {
     }
 
     #[test]
+    fn z_puts_back_a_file_that_was_removed_and_shift_z_takes_it_out_again() {
+        let mut player = player(&["a", "b", "c", "d"]);
+        player.start_at(0, 0.0);
+        player.move_cursor(2);
+        player.remove_under_cursor();
+        player.move_cursor(-2);
+        player.step(true);
+        assert_eq!(names(&player), ["a", "b", "c", "d"]);
+        assert_eq!(
+            player.under_cursor(),
+            Some(2),
+            "the cursor is not on what came back"
+        );
+        assert_eq!(news(&player), Some("put back c"));
+        assert_eq!(loaded(&player), Some("A"), "what was playing was cut off");
+        assert_eq!(player.list.playing(), Some(0));
+        player.step(true);
+        assert_eq!(news(&player), Some("there is nothing to take back"));
+        player.move_cursor(-2);
+        player.step(false);
+        assert_eq!(names(&player), ["a", "b", "d"]);
+        assert_eq!(player.under_cursor(), Some(2));
+        assert_eq!(news(&player), Some("removed c again"));
+        player.step(false);
+        assert_eq!(news(&player), Some("there is nothing to make again"));
+        assert_eq!(loaded(&player), Some("A"));
+    }
+
+    #[test]
+    fn the_file_playing_comes_back_to_wait_its_turn_and_taken_out_again_gives_way() {
+        let mut player = player(&["a", "b", "c"]);
+        player.play(1);
+        player.remove_under_cursor();
+        assert_eq!(loaded(&player), Some("C"));
+        player.step(true);
+        assert_eq!(names(&player), ["a", "b", "c"]);
+        assert_eq!(loaded(&player), Some("C"), "what plays plays on");
+        assert_eq!(player.list.playing(), Some(2));
+        // Played again, and taken out again: the next plays in its place, as with d.
+        player.play(1);
+        player.step(false);
+        assert_eq!(names(&player), ["a", "c"]);
+        assert_eq!(loaded(&player), Some("C"));
+        assert_eq!(player.list.playing(), Some(1));
+
+        // With nothing to come after it, the playing stops.
+        let mut player = self::player(&["a", "b"]);
+        player.play(1);
+        player.remove_under_cursor();
+        player.step(true);
+        assert_eq!(loaded(&player), None, "it is put back, not played");
+        player.play(1);
+        player.step(false);
+        assert_eq!(names(&player), ["a"]);
+        assert_eq!(loaded(&player), None);
+        assert_eq!(player.list.playing(), None);
+    }
+
+    #[test]
+    fn a_file_put_back_after_the_one_playing_is_lined_up_to_follow_it() {
+        let mut player = near_the_end(&["a", "b", "c"]);
+        player.follow();
+        assert_eq!(lined_up(&player), Some("B"));
+        player.move_cursor(1);
+        player.remove_under_cursor();
+        player.follow();
+        player.follow();
+        assert_eq!(lined_up(&player), Some("C"));
+        player.step(true);
+        player.follow();
+        player.follow();
+        assert_eq!(lined_up(&player), Some("B"));
+    }
+
+    #[test]
+    fn music_added_is_taken_out_whole_and_what_played_of_it_gives_way() {
+        let scratch = Scratch::new();
+        let mut player = player_at_home(&scratch, &["a", "b"]);
+        player.play(0);
+        player.open_browser();
+        keys(&mut player, &[Key::Enter]);
+        assert_eq!(names(&player), ["a", "b", "1 one", "2 two", "bad"]);
+        player.step(true);
+        assert_eq!(names(&player), ["a", "b"]);
+        assert_eq!(news(&player), Some("took out the 3 files added"));
+        assert_eq!(player.under_cursor(), Some(1));
+        assert_eq!(loaded(&player), Some("A"));
+        player.move_cursor(-1);
+        player.step(false);
+        assert_eq!(names(&player), ["a", "b", "1 one", "2 two", "bad"]);
+        assert_eq!(news(&player), Some("added 3 files again"));
+        assert_eq!(
+            player.under_cursor(),
+            Some(2),
+            "the cursor is on the first of them"
+        );
+        assert_eq!(loaded(&player), Some("A"));
+        // With a filter on, what is left shows, and made again they all show.
+        type_filter(&mut player, "two");
+        player.filter_key(Key::Enter);
+        player.step(true);
+        assert_eq!(player.rows(), 0);
+        assert_eq!(player.filter, "two");
+        player.step(false);
+        assert_eq!(player.rows(), 5);
+        assert_eq!(player.filter, "");
+        // One of them playing goes with them, and what comes after them all plays: the
+        // whole playlist is looped.
+        player.looping = Looping::All;
+        player.play(2);
+        player.step(true);
+        assert_eq!(loaded(&player), Some("A"));
+        assert_eq!(player.list.playing(), Some(0));
+        // Not looped, nothing comes after them, and the playing stops.
+        player.step(false);
+        player.looping = Looping::Off;
+        player.play(3);
+        player.step(true);
+        assert_eq!(loaded(&player), None);
+        assert_eq!(player.list.playing(), None);
+    }
+
+    #[test]
+    fn a_file_carried_off_goes_back_in_one_go_whichever_way_it_went() {
+        let mut player = player(&["a", "b", "c", "d", "e"]);
+        player.page = 10;
+        player.play(0);
+        for _ in 0..3 {
+            player.shift_under_cursor(true);
+        }
+        assert_eq!(names(&player), ["b", "c", "d", "a", "e"]);
+        player.step(true);
+        assert_eq!(names(&player), ["a", "b", "c", "d", "e"]);
+        assert_eq!(player.under_cursor(), Some(0));
+        assert_eq!(news(&player), Some("moved A back"));
+        assert_eq!(player.list.playing(), Some(0));
+        player.step(false);
+        assert_eq!(names(&player), ["b", "c", "d", "a", "e"]);
+        assert_eq!(news(&player), Some("moved A again"));
+        assert_eq!(player.under_cursor(), Some(3));
+        // With the mouse: down on the second file, over two lines, and up.
+        let left = Button::Left;
+        mouse(&mut player, MouseDid::Down(left), 10, 3);
+        mouse(&mut player, MouseDid::Dragged(left), 10, 4);
+        mouse(&mut player, MouseDid::Dragged(left), 10, 5);
+        mouse(&mut player, MouseDid::Up(left), 10, 5);
+        assert_eq!(names(&player), ["b", "d", "a", "c", "e"]);
+        player.step(true);
+        assert_eq!(names(&player), ["b", "c", "d", "a", "e"]);
+        assert_eq!(player.under_cursor(), Some(1));
+        player.step(true);
+        assert_eq!(names(&player), ["a", "b", "c", "d", "e"]);
+        assert_eq!(loaded(&player), Some("A"));
+    }
+
+    #[test]
+    fn with_a_filter_on_a_file_put_back_shows_if_it_passes() {
+        let mut player = player(&["a1", "a2", "b", "a3"]);
+        type_filter(&mut player, "a");
+        player.filter_key(Key::Enter);
+        player.move_cursor(1);
+        player.remove_under_cursor();
+        assert_eq!(showing(&player), ["a1", "a3"]);
+        player.step(true);
+        assert_eq!(showing(&player), ["a1", "a2", "a3"]);
+        assert_eq!(player.scroll.cursor, 1, "the cursor is not on it");
+        assert_eq!(player.filter, "a", "the filter stays");
+        // One that the filter hides comes back hidden, with the cursor on the next file
+        // that shows.
+        player.end_filter();
+        player.scroll.cursor = 2;
+        player.remove_under_cursor();
+        type_filter(&mut player, "a");
+        player.filter_key(Key::Enter);
+        player.step(true);
+        assert_eq!(names(&player), ["a1", "a2", "b", "a3"]);
+        assert_eq!(showing(&player), ["a1", "a2", "a3"]);
+        assert_eq!(player.under_cursor(), Some(3));
+
+        // A move taken back with a filter on: what shows is what passes, where it is now.
+        let mut player = self::player(&["a1", "b", "a2", "c"]);
+        player.shift_under_cursor(true);
+        player.shift_under_cursor(true);
+        assert_eq!(names(&player), ["b", "a2", "a1", "c"]);
+        type_filter(&mut player, "a");
+        player.filter_key(Key::Enter);
+        assert_eq!(showing(&player), ["a2", "a1"]);
+        player.step(true);
+        assert_eq!(names(&player), ["a1", "b", "a2", "c"]);
+        assert_eq!(showing(&player), ["a1", "a2"]);
+        assert_eq!(player.under_cursor(), Some(0));
+    }
+
+    #[test]
     fn the_cursor_goes_round_at_the_top_and_the_bottom_of_the_playlist() {
         let mut player = player(&["a", "b", "c", "d"]);
         player.page = 10;
@@ -6519,6 +7092,80 @@ mod tests {
         // It is there to be filled: Enter brings up the folders, as in any empty playlist.
         player.enter();
         assert_eq!(player.at(), At::Browser);
+    }
+
+    #[test]
+    fn a_playlist_opened_is_taken_back_and_what_played_before_plays_on_where_it_was() {
+        let scratch = Scratch::new();
+        let mut player = player_at_home(&scratch, &["x", "y", "z"]);
+        let folder = scratch.path().join("data/playlists");
+        let files = [PathBuf::from("/m/p.mp3"), PathBuf::from("/m/q.mp3")];
+        library::write_list(&folder.join("mix.m3u8"), &files, &|_| None).unwrap();
+        let mine = Saved {
+            name: "mine".into(),
+            path: folder.join("mine.m3u8"),
+        };
+        player.list.set_saved(mine);
+        player.play(1);
+        player.deck.clock.seek(30.0);
+        player.move_cursor(1);
+        type_filter(&mut player, "y");
+        player.filter_key(Key::Enter);
+        player.open_picker();
+        player.picker_key(Key::Enter);
+        assert_eq!(names(&player), ["p", "q"]);
+        assert_eq!(loaded(&player), Some("P"));
+        // A filter on the one opened goes with it.
+        type_filter(&mut player, "q");
+        player.filter_key(Key::Enter);
+        player.deck.clock.seek(12.0);
+        player.step(true);
+        assert_eq!(names(&player), ["x", "y", "z"]);
+        assert_eq!(loaded(&player), Some("Y"));
+        assert!(
+            (position(&player) - 30.0).abs() < 0.5,
+            "at {}",
+            position(&player)
+        );
+        assert_eq!(player.list.playing(), Some(1));
+        assert_eq!(player.shown, None, "all of it shows");
+        assert_eq!(player.filter, "");
+        assert_eq!(player.under_cursor(), Some(1));
+        assert_eq!(player.list.saved().unwrap().name, "mine");
+        assert!(!player.list.changed());
+        assert_eq!(news(&player), Some("back to mine"));
+        // Made again, the one opened plays on where it was, a pause and all.
+        player.toggle();
+        player.step(false);
+        assert_eq!(names(&player), ["p", "q"]);
+        assert_eq!(loaded(&player), Some("P"));
+        assert!(
+            (position(&player) - 12.0).abs() < 0.5,
+            "at {}",
+            position(&player)
+        );
+        assert!(player.deck.paused);
+        assert_eq!(player.list.saved().unwrap().name, "mix");
+        assert!(!player.list.changed());
+        assert_eq!(news(&player), Some("opened mix again"));
+
+        // Where nothing played, nothing plays when it comes back, and one with no name is
+        // the one from before.
+        let mut player = player_at_home(&scratch, &["x"]);
+        player.open_picker();
+        player.picker_key(Key::Enter);
+        assert_eq!(loaded(&player), Some("P"));
+        player.step(true);
+        assert_eq!(names(&player), ["x"]);
+        assert_eq!(loaded(&player), None);
+        assert_eq!(player.list.playing(), None);
+        assert_eq!(news(&player), Some("back to the playlist from before"));
+        // One with no name is said to be the playlist.
+        player.replace(vec![PathBuf::from("/m/n.mp3")], None);
+        player.step(true);
+        player.step(false);
+        assert_eq!(news(&player), Some("opened the playlist again"));
+        assert_eq!(names(&player), ["n"]);
     }
 
     #[test]
@@ -7065,6 +7712,23 @@ mod review_fuzz {
                         .collect();
                     self.say(|| format!("opened {files:?}"));
                     self.player.replace(files, None);
+                }
+                93..=95 => {
+                    self.say(|| "key: z".into());
+                    let before = self.player.list.tracks().to_vec();
+                    self.player.step(true);
+                    let news = self.player.news.as_ref().map(|(news, _)| news.as_str());
+                    let took = news != Some("there is nothing to take back");
+                    if took && self.rng.below(3) == 0 {
+                        self.say(|| "key: Z, at once".into());
+                        self.player.step(false);
+                        let after = self.player.list.tracks();
+                        assert_eq!(after, before, "z and Z changed the playlist");
+                    }
+                }
+                96..=97 => {
+                    self.say(|| "key: Z".into());
+                    self.player.step(false);
                 }
                 _ => {
                     let tracks = self.player.list.tracks();
